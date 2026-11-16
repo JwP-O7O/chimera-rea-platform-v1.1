@@ -1,0 +1,29 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chimera-harness"
+version = "1.0.0"
+description = "Chimera Autonomous AI Harness: 7-Layer Core Runtime for Linux and Android/Termux"
+readme = "ARCHITECTURE_DESIGN.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "Chimera Harness", email = "chimera@local.termux"},
+]
+keywords = ["ai-harness", "reverse-engineering", "rea", "hermes", "termux", "autonomous-agents"]
+dependencies = []
+
+[project.scripts]
+chimera-harness = "chimera.cli:main"
+
+[tool.setuptools]
+packages = ["chimera"]
+
+[tool.chimera]
+architecture_ref = "CHIMERA-ARCH-2026-001"
+rea_compatibility = ">=6.9.0"
+max_local_model_billions = 1.5
+max_rss_mb = 250
+test_command = "python3 -m unittest discover -s tests -v"
