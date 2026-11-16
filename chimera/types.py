@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -17,10 +19,10 @@ OBLIGATION_ID_PATTERN: str = r"^obl_[a-f0-9]{8,64}$"
 UNKNOWN_ID_PATTERN: str = r"^unk_[a-f0-9]{64}$"
 SHA256_HEX_PATTERN: str = r"^[a-f0-9]{64}$"
 
-EVIDENCE_ID_RE: re.Pattern[str] = re.compile(EVIDENCE_ID_PATTERN)
-OBLIGATION_ID_RE: re.Pattern[str] = re.compile(OBLIGATION_ID_PATTERN)
-UNKNOWN_ID_RE: re.Pattern[str] = re.compile(UNKNOWN_ID_PATTERN)
-SHA256_HEX_RE: re.Pattern[str] = re.compile(SHA256_HEX_PATTERN)
+EVIDENCE_ID_RE: re.Pattern[str] = re.compile(r"^ev_[a-f0-9]{64}\Z")
+OBLIGATION_ID_RE: re.Pattern[str] = re.compile(r"^obl_[a-f0-9]{8,64}\Z")
+UNKNOWN_ID_RE: re.Pattern[str] = re.compile(r"^unk_[a-f0-9]{64}\Z")
+SHA256_HEX_RE: re.Pattern[str] = re.compile(r"^[a-f0-9]{64}\Z")
 
 # Architectural Bounds (ARCHITECTURE_DESIGN.md § 4.2, § 7)
 MAX_TOOL_RESULT_BYTES: int = 16384
@@ -129,17 +131,34 @@ def mint_evidence_id(payload: Union[bytes, str]) -> tuple[str, str]:
     return f"ev_{digest}", digest
 
 
+def _require_non_bool_int(value: Any, field_name: str) -> int:
+    """Validate that value is a genuine int and strictly not a bool."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} must be an integer (not bool), got {value!r}")
+    return int(value)
+
+
 def mint_obligation_id(boundary: str, claim: str) -> str:
-    """Mint deterministic obligation ID matching ^obl_[a-f0-9]{8,64}$."""
-    digest = hashlib.sha256(f"{boundary}:{claim}".encode("utf-8")).hexdigest()[:16]
+    """Mint deterministic collision-free obligation ID matching ^obl_[a-f0-9]{8,64}$."""
+    if not isinstance(boundary, str) or not isinstance(claim, str):
+        raise TypeError("boundary and claim must be strings")
+    canonical = json.dumps([boundary, claim], separators=(",", ":"), ensure_ascii=False)
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
     return f"obl_{digest}"
 
 
 def mint_unknown_id(obligation_id: str, boundary: str, reason: str) -> str:
-    """Mint deterministic ResidualUnknown ID matching ^unk_[a-f0-9]{64}$."""
-    digest = hashlib.sha256(
-        f"{obligation_id}:{boundary}:{reason}".encode("utf-8")
-    ).hexdigest()
+    """Mint deterministic collision-free ResidualUnknown ID matching ^unk_[a-f0-9]{64}$."""
+    if (
+        not isinstance(obligation_id, str)
+        or not isinstance(boundary, str)
+        or not isinstance(reason, str)
+    ):
+        raise TypeError("obligation_id, boundary, and reason must be strings")
+    canonical = json.dumps(
+        [obligation_id, boundary, reason], separators=(",", ":"), ensure_ascii=False
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return f"unk_{digest}"
 
 
@@ -165,8 +184,15 @@ class Message:
             else ProvenanceLevel.USER_DIRECT
         )
         self.provenance = ProvenanceLevel.coerce(self.provenance, default_prov)
-        self.tool_calls = [dict(tc) for tc in (self.tool_calls or [])]
-        self.metadata = dict(self.metadata or {})
+        if self.evidence_id is not None:
+            if not isinstance(self.evidence_id, str) or not EVIDENCE_ID_RE.match(
+                self.evidence_id
+            ):
+                raise ValueError(
+                    f"Invalid evidence_id {self.evidence_id!r}; expected {EVIDENCE_ID_PATTERN}"
+                )
+        self.tool_calls = [copy.deepcopy(dict(tc)) for tc in (self.tool_calls or [])]
+        self.metadata = copy.deepcopy(dict(self.metadata or {}))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -298,22 +324,32 @@ class ToolSpec:
         if not self.name:
             raise ValueError("ToolSpec.name must be non-empty")
         self.description = "" if self.description is None else str(self.description)
-        self.parameters = (
-            dict(self.parameters)
-            if isinstance(self.parameters, Mapping)
-            else {"type": "object", "properties": {}}
-        )
+        if self.parameters is None:
+            self.parameters = {"type": "object", "properties": {}}
+        elif isinstance(self.parameters, Mapping):
+            self.parameters = copy.deepcopy(dict(self.parameters))
+        else:
+            raise ValueError(
+                f"ToolSpec.parameters must be a mapping, got {type(self.parameters).__name__}"
+            )
         self.source = str(self.source or "builtin")
         self.transport = str(self.transport or "inprocess")
-        self.metadata = dict(self.metadata or {})
+        self.metadata = copy.deepcopy(dict(self.metadata or {}))
         if self.metadata.get("polling") is True:
             self.is_polling = True
         else:
             self.is_polling = bool(self.is_polling)
         if self.is_polling:
             self.metadata.setdefault("polling", True)
-        if isinstance(self.timeout_sec, bool) or float(self.timeout_sec) <= 0.0:
-            raise ValueError(f"ToolSpec.timeout_sec must be > 0, got {self.timeout_sec!r}")
+        if (
+            isinstance(self.timeout_sec, bool)
+            or not isinstance(self.timeout_sec, (int, float))
+            or not math.isfinite(self.timeout_sec)
+            or float(self.timeout_sec) <= 0.0
+        ):
+            raise ValueError(
+                f"ToolSpec.timeout_sec must be a finite number > 0, got {self.timeout_sec!r}"
+            )
         self.timeout_sec = float(self.timeout_sec)
 
     def to_schema_dict(self) -> dict[str, Any]:
@@ -377,6 +413,7 @@ class ToolSpec:
         if handler is None and data.get("handler_path") is not None:
             handler = str(data["handler_path"])
         is_polling = bool(data.get("is_polling", False) or meta.get("polling") is True)
+        raw_timeout: Any = data["timeout_sec"] if "timeout_sec" in data else 60.0
         return cls(
             name=str(data["name"]),
             description=str(data.get("description", "")),
@@ -384,7 +421,7 @@ class ToolSpec:
             source=str(data.get("source", "builtin")),
             transport=str(data.get("transport", "inprocess")),
             is_polling=is_polling,
-            timeout_sec=float(data.get("timeout_sec", 60.0)),
+            timeout_sec=raw_timeout,
             handler=handler,
             metadata=meta,
         )
@@ -414,18 +451,34 @@ class ToolResult:
         self.success = bool(self.success)
         self.stdout = "" if self.stdout is None else str(self.stdout)
         self.stderr = "" if self.stderr is None else str(self.stderr)
-        self.exit_code = int(self.exit_code)
+        self.exit_code = _require_non_bool_int(self.exit_code, "ToolResult.exit_code")
         self.timed_out = bool(self.timed_out)
-        self.killed_pgid = int(self.killed_pgid) if self.killed_pgid is not None else None
+        self.killed_pgid = (
+            _require_non_bool_int(self.killed_pgid, "ToolResult.killed_pgid")
+            if self.killed_pgid is not None
+            else None
+        )
         self.retryable = bool(self.retryable)
         self.truncated = bool(self.truncated)
+        if self.evidence_id is not None:
+            if not isinstance(self.evidence_id, str) or not EVIDENCE_ID_RE.match(
+                self.evidence_id
+            ):
+                raise ValueError(
+                    f"Invalid evidence_id {self.evidence_id!r}; expected {EVIDENCE_ID_PATTERN}"
+                )
         self.provenance = ProvenanceLevel.coerce(
             self.provenance, ProvenanceLevel.UNTRUSTED_TAINTED
         )
-        if self.byte_length == 0 and self.stdout:
+        raw_byte_len = _require_non_bool_int(self.byte_length, "ToolResult.byte_length")
+        if raw_byte_len < 0:
+            raise ValueError(
+                f"ToolResult.byte_length must be >= 0, got {raw_byte_len!r}"
+            )
+        if raw_byte_len == 0 and self.stdout:
             self.byte_length = len(self.stdout.encode("utf-8", errors="replace"))
         else:
-            self.byte_length = int(self.byte_length)
+            self.byte_length = raw_byte_len
 
     @property
     def content(self) -> str:
@@ -475,17 +528,19 @@ class ToolResult:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ToolResult":
+        raw_exit: Any = data["exit_code"] if "exit_code" in data else 0
+        raw_bytes: Any = data["byte_length"] if "byte_length" in data else 0
         return cls(
             tool_name=str(data["tool_name"]),
             success=bool(data["success"]),
             stdout="" if data.get("stdout") is None else str(data.get("stdout", "")),
             stderr="" if data.get("stderr") is None else str(data.get("stderr", "")),
-            exit_code=int(data.get("exit_code", 0)),
+            exit_code=raw_exit,
             timed_out=bool(data.get("timed_out", False)),
             killed_pgid=data.get("killed_pgid"),
             retryable=bool(data.get("retryable", False)),
             truncated=bool(data.get("truncated", False)),
-            byte_length=int(data.get("byte_length", 0)),
+            byte_length=raw_bytes,
             evidence_id=data.get("evidence_id"),
             provenance=ProvenanceLevel.coerce(
                 data.get("provenance"), ProvenanceLevel.UNTRUSTED_TAINTED
@@ -554,13 +609,13 @@ class EvidenceRecord:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        self.evidence_id = str(self.evidence_id)
-        self.sha256 = str(self.sha256)
-        if not EVIDENCE_ID_RE.match(self.evidence_id):
+        if not isinstance(self.evidence_id, str) or not EVIDENCE_ID_RE.match(
+            self.evidence_id
+        ):
             raise ValueError(
                 f"Invalid evidence_id {self.evidence_id!r}; expected {EVIDENCE_ID_PATTERN}"
             )
-        if not SHA256_HEX_RE.match(self.sha256):
+        if not isinstance(self.sha256, str) or not SHA256_HEX_RE.match(self.sha256):
             raise ValueError(
                 f"Invalid sha256 {self.sha256!r}; expected {SHA256_HEX_PATTERN}"
             )
@@ -574,13 +629,20 @@ class EvidenceRecord:
             )
         self.operation = str(self.operation or "generic")
         self.payload_text = "" if self.payload_text is None else str(self.payload_text)
-        if self.byte_length == 0 and self.payload_text:
+        raw_byte_len = _require_non_bool_int(
+            self.byte_length, "EvidenceRecord.byte_length"
+        )
+        if raw_byte_len < 0:
+            raise ValueError(
+                f"EvidenceRecord.byte_length must be >= 0, got {raw_byte_len!r}"
+            )
+        if raw_byte_len == 0 and self.payload_text:
             self.byte_length = len(self.payload_text.encode("utf-8", errors="replace"))
         else:
-            self.byte_length = int(self.byte_length)
+            self.byte_length = raw_byte_len
         if not self.created_at:
             self.created_at = utc_now_iso()
-        self.metadata = dict(self.metadata or {})
+        self.metadata = copy.deepcopy(dict(self.metadata or {}))
 
     @property
     def authority_rank(self) -> int:
@@ -622,15 +684,16 @@ class EvidenceRecord:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "EvidenceRecord":
+        raw_bytes: Any = data["byte_length"] if "byte_length" in data else 0
         return cls(
-            evidence_id=str(data["evidence_id"]),
-            sha256=str(data["sha256"]),
+            evidence_id=data["evidence_id"],
+            sha256=data["sha256"],
             authority=str(data.get("authority", "shipped-artifact")),
             confidence=str(data.get("confidence", "observed")),
             operation=str(data.get("operation", "generic")),
             subject_path=data.get("subject_path"),
             payload_text=str(data.get("payload_text", "")),
-            byte_length=int(data.get("byte_length", 0)),
+            byte_length=raw_bytes,
             created_at=str(data.get("created_at", "")),
             metadata=copy.deepcopy(dict(data.get("metadata") or {})),
         )
@@ -651,8 +714,9 @@ class ObligationRecord:
     artifact_sha256: Optional[str] = None
 
     def __post_init__(self) -> None:
-        self.obligation_id = str(self.obligation_id)
-        if not OBLIGATION_ID_RE.match(self.obligation_id):
+        if not isinstance(self.obligation_id, str) or not OBLIGATION_ID_RE.match(
+            self.obligation_id
+        ):
             raise ValueError(
                 f"Invalid obligation_id {self.obligation_id!r}; expected {OBLIGATION_ID_PATTERN}"
             )
@@ -672,14 +736,31 @@ class ObligationRecord:
             raise ValueError(
                 f"Invalid status {self.status!r}; expected one of {VALID_OBLIGATION_STATUSES}"
             )
-        self.supporting_evidence = [str(e) for e in (self.supporting_evidence or [])]
-        self.residual_unknowns = [str(u) for u in (self.residual_unknowns or [])]
-        if self.artifact_sha256 is not None and not SHA256_HEX_RE.match(
-            str(self.artifact_sha256)
-        ):
-            raise ValueError(
-                f"Invalid artifact_sha256 {self.artifact_sha256!r}; expected 64 lowercase hex chars"
-            )
+        validated_ev: list[str] = []
+        for ev in self.supporting_evidence or []:
+            if not isinstance(ev, str) or not EVIDENCE_ID_RE.match(ev):
+                raise ValueError(
+                    f"Invalid supporting_evidence ID {ev!r}; expected {EVIDENCE_ID_PATTERN}"
+                )
+            validated_ev.append(ev)
+        self.supporting_evidence = validated_ev
+
+        validated_unk: list[str] = []
+        for unk in self.residual_unknowns or []:
+            if not isinstance(unk, str) or not UNKNOWN_ID_RE.match(unk):
+                raise ValueError(
+                    f"Invalid residual_unknowns ID {unk!r}; expected {UNKNOWN_ID_PATTERN}"
+                )
+            validated_unk.append(unk)
+        self.residual_unknowns = validated_unk
+
+        if self.artifact_sha256 is not None:
+            if not isinstance(self.artifact_sha256, str) or not SHA256_HEX_RE.match(
+                self.artifact_sha256
+            ):
+                raise ValueError(
+                    f"Invalid artifact_sha256 {self.artifact_sha256!r}; expected 64 lowercase hex chars"
+                )
 
     def to_schema_dict(self, include_internal: bool = False) -> dict[str, Any]:
         """Emit the canonical 7-key Section 6.3 Obligation Ledger Record."""
@@ -708,7 +789,7 @@ class ObligationRecord:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ObligationRecord":
         return cls(
-            obligation_id=str(data["obligation_id"]),
+            obligation_id=data["obligation_id"],
             boundary=str(data["boundary"]),
             claim=str(data["claim"]),
             required_authority=str(data.get("required_authority", "shipped-artifact")),
@@ -733,13 +814,15 @@ class ResidualUnknown:
     resolved_by_evidence: Optional[str] = None
 
     def __post_init__(self) -> None:
-        self.unknown_id = str(self.unknown_id)
-        self.obligation_id = str(self.obligation_id)
-        if not UNKNOWN_ID_RE.match(self.unknown_id):
+        if not isinstance(self.unknown_id, str) or not UNKNOWN_ID_RE.match(
+            self.unknown_id
+        ):
             raise ValueError(
                 f"Invalid unknown_id {self.unknown_id!r}; expected {UNKNOWN_ID_PATTERN}"
             )
-        if not OBLIGATION_ID_RE.match(self.obligation_id):
+        if not isinstance(self.obligation_id, str) or not OBLIGATION_ID_RE.match(
+            self.obligation_id
+        ):
             raise ValueError(
                 f"Invalid obligation_id {self.obligation_id!r}; expected {OBLIGATION_ID_PATTERN}"
             )
@@ -759,8 +842,9 @@ class ResidualUnknown:
                 f"expected one of {VALID_UNKNOWN_STATUSES}"
             )
         if self.resolved_by_evidence is not None:
-            self.resolved_by_evidence = str(self.resolved_by_evidence)
-            if not EVIDENCE_ID_RE.match(self.resolved_by_evidence):
+            if not isinstance(
+                self.resolved_by_evidence, str
+            ) or not EVIDENCE_ID_RE.match(self.resolved_by_evidence):
                 raise ValueError(
                     f"Invalid resolved_by_evidence {self.resolved_by_evidence!r}; "
                     f"expected {EVIDENCE_ID_PATTERN}"
@@ -783,8 +867,8 @@ class ResidualUnknown:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ResidualUnknown":
         return cls(
-            unknown_id=str(data["unknown_id"]),
-            obligation_id=str(data["obligation_id"]),
+            unknown_id=data["unknown_id"],
+            obligation_id=data["obligation_id"],
             boundary=str(data["boundary"]),
             reason=str(data["reason"]),
             recommended_probe=str(data.get("recommended_probe", "ExplorerSubagent")),

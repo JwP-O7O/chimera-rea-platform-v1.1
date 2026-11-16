@@ -33,8 +33,10 @@ from .types import (
 )
 
 _MICRO_COMMIT_RE = re.compile(
-    r"^feat\([^)\r\n]+\):\s+[^\r\n]+\s+\[ev:(?:ev_)?[a-f0-9]{8,64}\]$"
+    r"^feat\(\s*[^()\s][^()\r\n]*\):\s+\S(?:[^\r\n]*\S)?\s+\[ev:(?:ev_)?[a-f0-9]{64}\]\Z"
 )
+_TRUNCATED_EV_RE = re.compile(r"ev_[a-f0-9]{64}")
+_UNSET: Any = object()
 
 
 def is_termux_environment(
@@ -133,11 +135,13 @@ class QualityGateController:
         local_model_params_billions: float = 0.0,
         max_rss_mb: int = TERMUX_DEFAULT_MAX_RSS_MB,
         allow_override: bool = False,
+        max_workers: int = TERMUX_MAX_WORKERS,
         is_termux: Optional[bool] = None,
     ) -> None:
         self.local_model_params_billions = local_model_params_billions
         self.max_rss_mb = max_rss_mb
         self.allow_override = allow_override
+        self.max_workers = max_workers
         self.is_termux = (
             is_termux_environment() if is_termux is None else bool(is_termux)
         )
@@ -145,16 +149,17 @@ class QualityGateController:
         self._latest_verdicts: dict[str, GateVerdict] = {}
 
     def _record_verdict(self, verdict: GateVerdict) -> GateVerdict:
+        stored = copy.deepcopy(verdict)
         ts = utc_now_iso()
-        verdict.details.setdefault("evaluated_at", ts)
+        stored.details.setdefault("evaluated_at", ts)
         entry = {
             "seq": len(self._audit_trail) + 1,
             "timestamp": ts,
-            **verdict.to_dict(),
+            **stored.to_dict(),
         }
         self._audit_trail.append(entry)
-        self._latest_verdicts[verdict.gate_id] = verdict
-        return verdict
+        self._latest_verdicts[stored.gate_id] = stored
+        return copy.deepcopy(stored)
 
     @property
     def audit_trail(self) -> list[dict[str, Any]]:
@@ -162,7 +167,10 @@ class QualityGateController:
 
     @property
     def latest_verdicts(self) -> dict[str, GateVerdict]:
-        return dict(self._latest_verdicts)
+        return {
+            gate_id: copy.deepcopy(verdict)
+            for gate_id, verdict in self._latest_verdicts.items()
+        }
 
     def get_gate_summary(self) -> dict[str, dict[str, Any]]:
         return {
@@ -181,15 +189,24 @@ class QualityGateController:
 
     def validate_termux_deployment_config(
         self,
-        local_model_params_billions: float = 0.0,
-        max_rss_mb: int = TERMUX_DEFAULT_MAX_RSS_MB,
-        allow_override: bool = False,
+        local_model_params_billions: Any = _UNSET,
+        max_rss_mb: Any = _UNSET,
+        allow_override: Any = _UNSET,
         *,
         current_rss_mb: Optional[float] = None,
-        max_workers: int = TERMUX_MAX_WORKERS,
+        max_workers: Any = _UNSET,
         is_termux: Optional[bool] = None,
     ) -> tuple[bool, list[str]]:
         """Validate Termux edge hardware invariants (<=1.5B local ceiling, <250MB RSS budget)."""
+        if local_model_params_billions is _UNSET:
+            local_model_params_billions = self.local_model_params_billions
+        if max_rss_mb is _UNSET:
+            max_rss_mb = self.max_rss_mb
+        if allow_override is _UNSET:
+            allow_override = self.allow_override
+        if max_workers is _UNSET:
+            max_workers = self.max_workers
+
         errors: list[str] = []
 
         if not isinstance(allow_override, bool):
@@ -429,8 +446,8 @@ class QualityGateController:
                     else str(msg.get("content", "") or "")
                 )
                 byte_len = len(content.encode("utf-8", errors="replace"))
-                has_trunc_marker = (
-                    "[OUTPUT TRUNCATED:" in content and "ev_" in content
+                has_trunc_marker = "[OUTPUT TRUNCATED:" in content and (
+                    _TRUNCATED_EV_RE.search(content) is not None
                 )
                 allowed_ceiling = (
                     max_tool_result_bytes + 256
@@ -534,11 +551,16 @@ class QualityGateController:
                 "(transient backpressure)."
             )
 
-        if rea_target_path is not None and os.path.islink(rea_target_path):
-            reasons.append(
-                f"REA target path {rea_target_path!r} is an unresolved symlink; "
-                "apply os.path.realpath() before tool dispatch."
+        if rea_target_path is not None:
+            is_unresolved_symlink = os.path.islink(rea_target_path) or (
+                os.path.exists(rea_target_path)
+                and os.path.realpath(rea_target_path) != os.path.abspath(rea_target_path)
             )
+            if is_unresolved_symlink:
+                reasons.append(
+                    f"REA target path {rea_target_path!r} is an unresolved symlink; "
+                    "apply os.path.realpath() before tool dispatch."
+                )
 
         if not diff_preview_approved:
             reasons.append(
@@ -606,23 +628,68 @@ class QualityGateController:
 
         collected_ev_ids: list[str] = []
         evidence_authority_by_id: dict[str, str] = {}
+        invalid_authority_ev_ids: set[str] = set()
+
         if evidence_id is not None:
-            collected_ev_ids.append(str(evidence_id))
+            if not isinstance(evidence_id, str):
+                reasons.append(
+                    f"Invalid evidence_id format {evidence_id!r}: expected ^ev_[a-f0-9]{{64}}$."
+                )
+            else:
+                collected_ev_ids.append(evidence_id)
+
         for rec in evidence_records or ():
             if isinstance(rec, EvidenceRecord):
                 collected_ev_ids.append(rec.evidence_id)
-                evidence_authority_by_id[rec.evidence_id] = rec.authority
+                if rec.authority in AUTHORITY_RANK:
+                    evidence_authority_by_id[rec.evidence_id] = rec.authority
+                else:
+                    invalid_authority_ev_ids.add(rec.evidence_id)
+                    reasons.append(
+                        f"Unknown evidence authority {rec.authority!r} on record {rec.evidence_id!r}."
+                    )
             elif isinstance(rec, Mapping):
-                ev_str = str(rec.get("evidence_id", ""))
-                collected_ev_ids.append(ev_str)
-                if isinstance(rec.get("authority"), str):
-                    evidence_authority_by_id[ev_str] = str(rec["authority"])
+                raw_ev = rec.get("evidence_id")
+                ev_str = raw_ev if isinstance(raw_ev, str) else ""
+                collected_ev_ids.append(ev_str if raw_ev is not None else "")
+                if "authority" in rec and rec["authority"] is not None:
+                    raw_auth = rec["authority"]
+                    if isinstance(raw_auth, str) and raw_auth in AUTHORITY_RANK:
+                        evidence_authority_by_id[ev_str] = raw_auth
+                    else:
+                        invalid_authority_ev_ids.add(ev_str)
+                        reasons.append(
+                            f"Unknown evidence authority {raw_auth!r} on record {ev_str!r}."
+                        )
+            else:
+                reasons.append(
+                    f"Invalid evidence_record entry {rec!r}: expected EvidenceRecord or mapping."
+                )
+
+        if obligations and not collected_ev_ids:
+            for obl in obligations:
+                raw_sup = (
+                    obl.supporting_evidence
+                    if isinstance(obl, ObligationRecord)
+                    else (
+                        list(obl.get("supporting_evidence") or [])
+                        if isinstance(obl, Mapping)
+                        else []
+                    )
+                )
+                for ev_ref in raw_sup:
+                    if isinstance(ev_ref, str):
+                        collected_ev_ids.append(ev_ref)
+                    else:
+                        reasons.append(
+                            f"Invalid supporting_evidence ID {ev_ref!r}: expected ^ev_[a-f0-9]{{64}}$."
+                        )
 
         if require_evidence and not collected_ev_ids:
             reasons.append("Missing cryptographic Evidence Bundle (ev_<sha256>) at Gate G3.")
 
         for ev_id in collected_ev_ids:
-            if not EVIDENCE_ID_RE.match(ev_id):
+            if not isinstance(ev_id, str) or not EVIDENCE_ID_RE.match(ev_id):
                 reasons.append(
                     f"Invalid evidence_id format {ev_id!r}: expected ^ev_[a-f0-9]{{64}}$."
                 )
@@ -647,35 +714,64 @@ class QualityGateController:
                         "REA promotion."
                     )
 
+        known_valid_authorities: list[str] = list(evidence_authority_by_id.values())
         if evidence_authority is not None:
-            if evidence_authority not in AUTHORITY_RANK:
+            if (
+                not isinstance(evidence_authority, str)
+                or evidence_authority not in AUTHORITY_RANK
+            ):
                 reasons.append(f"Unknown evidence authority {evidence_authority!r}.")
             else:
+                known_valid_authorities.append(evidence_authority)
+
+        req_auth_valid = False
+        if required_authority is not None:
+            if (
+                not isinstance(required_authority, str)
+                or required_authority not in AUTHORITY_RANK
+            ):
+                reasons.append(f"Unknown required_authority {required_authority!r}.")
+            else:
+                req_auth_valid = True
+
+        if empirical_claim:
+            if not known_valid_authorities:
+                reasons.append(
+                    "Empirical claim requires verified non-inference evidence authority "
+                    "at Gate G3 (none supplied)."
+                )
+            elif max(AUTHORITY_RANK[a] for a in known_valid_authorities) <= AUTHORITY_RANK[
+                "analyst-inference"
+            ]:
+                reasons.append(
+                    "Authority 'analyst-inference' is insufficient alone to verify "
+                    "empirical/artifact obligations."
+                )
+
+        if req_auth_valid and required_authority is not None:
+            if not known_valid_authorities:
+                reasons.append(
+                    f"Missing evidence authority verification for "
+                    f"required_authority={required_authority!r} at Gate G3."
+                )
+            else:
+                max_known_rank = max(
+                    AUTHORITY_RANK[a] for a in known_valid_authorities
+                )
                 if (
-                    empirical_claim
-                    or (
-                        required_authority is not None
-                        and required_authority != "analyst-inference"
-                    )
-                ) and evidence_authority == "analyst-inference":
+                    required_authority != "analyst-inference"
+                    and max_known_rank <= AUTHORITY_RANK["analyst-inference"]
+                ):
                     reasons.append(
                         "Authority 'analyst-inference' is insufficient alone to verify "
                         "empirical/artifact obligations."
                     )
-                if required_authority is not None:
-                    if required_authority not in AUTHORITY_RANK:
-                        reasons.append(
-                            f"Unknown required_authority {required_authority!r}."
-                        )
-                    elif (
-                        AUTHORITY_RANK[evidence_authority]
-                        < AUTHORITY_RANK[required_authority]
-                    ):
-                        reasons.append(
-                            f"Insufficient evidence authority {evidence_authority!r} "
-                            f"(rank {AUTHORITY_RANK[evidence_authority]}) < required "
-                            f"{required_authority!r} (rank {AUTHORITY_RANK[required_authority]})."
-                        )
+                if max_known_rank < AUTHORITY_RANK[required_authority]:
+                    reasons.append(
+                        f"Insufficient evidence authority (max rank {max_known_rank}) "
+                        f"< required {required_authority!r} "
+                        f"(rank {AUTHORITY_RANK[required_authority]})."
+                    )
 
         if stale_artifact_detected:
             reasons.append(
@@ -691,13 +787,31 @@ class QualityGateController:
                 obl_status = obl.status
                 obl_unknowns = obl.residual_unknowns
                 obl_ev = obl.supporting_evidence
-                obl_req_auth = obl.required_authority
-            else:
+                obl_req_auth: Any = obl.required_authority
+            elif isinstance(obl, Mapping):
                 obl_id = str(obl.get("obligation_id", "unknown"))
                 obl_status = str(obl.get("status", "PENDING")).upper()
                 obl_unknowns = list(obl.get("residual_unknowns") or [])
                 obl_ev = list(obl.get("supporting_evidence") or [])
-                obl_req_auth = str(obl.get("required_authority", "shipped-artifact"))
+                obl_req_auth = obl.get("required_authority", "shipped-artifact")
+            else:
+                reasons.append(
+                    f"Invalid obligation entry {obl!r}: expected ObligationRecord or mapping."
+                )
+                continue
+
+            obl_req_valid = (
+                isinstance(obl_req_auth, str) and obl_req_auth in AUTHORITY_RANK
+            )
+            if not obl_req_valid:
+                reasons.append(
+                    f"Obligation {obl_id!r} has unknown required_authority {obl_req_auth!r}."
+                )
+            elif empirical_claim and obl_req_auth == "analyst-inference":
+                reasons.append(
+                    f"Obligation {obl_id!r} cannot satisfy empirical_claim=True with "
+                    "required_authority='analyst-inference'."
+                )
 
             if obl_status != "VERIFIED":
                 reasons.append(
@@ -711,23 +825,53 @@ class QualityGateController:
                 reasons.append(
                     f"Obligation {obl_id!r} marked VERIFIED without supporting_evidence."
                 )
+
+            linked_valid_auths: list[str] = []
             for ev_ref in obl_ev:
-                if not EVIDENCE_ID_RE.match(str(ev_ref)):
+                if not isinstance(ev_ref, str) or not EVIDENCE_ID_RE.match(ev_ref):
                     reasons.append(
                         f"Obligation {obl_id!r} references malformed evidence_id {ev_ref!r}."
                     )
-                elif (
-                    ev_ref in evidence_authority_by_id
-                    and obl_req_auth in AUTHORITY_RANK
-                ):
-                    ev_auth = evidence_authority_by_id[ev_ref]
-                    if (
-                        AUTHORITY_RANK[ev_auth] < AUTHORITY_RANK[obl_req_auth]
-                    ):
+                elif ev_ref in invalid_authority_ev_ids:
+                    reasons.append(
+                        f"Obligation {obl_id!r} references evidence_id {ev_ref!r} "
+                        "with invalid authority."
+                    )
+                elif ev_ref in evidence_authority_by_id:
+                    linked_valid_auths.append(evidence_authority_by_id[ev_ref])
+
+            if obl_req_valid and obl_ev:
+                if evidence_records is not None:
+                    if not linked_valid_auths:
                         reasons.append(
-                            f"Obligation {obl_id!r} supporting evidence {ev_ref!r} "
-                            f"authority {ev_auth!r} < required {obl_req_auth!r}."
+                            f"Obligation {obl_id!r} has no supporting_evidence with "
+                            "verified authority in evidence_records."
                         )
+                    else:
+                        best_rank = max(AUTHORITY_RANK[a] for a in linked_valid_auths)
+                        if best_rank < AUTHORITY_RANK[obl_req_auth]:
+                            reasons.append(
+                                f"Obligation {obl_id!r} max supporting evidence authority "
+                                f"(rank {best_rank}) < required {obl_req_auth!r} "
+                                f"(rank {AUTHORITY_RANK[obl_req_auth]})."
+                            )
+                        elif (
+                            empirical_claim
+                            and best_rank <= AUTHORITY_RANK["analyst-inference"]
+                        ):
+                            reasons.append(
+                                f"Obligation {obl_id!r} supporting evidence has only "
+                                "'analyst-inference' authority for an empirical claim."
+                            )
+                elif (
+                    isinstance(evidence_authority, str)
+                    and evidence_authority in AUTHORITY_RANK
+                    and AUTHORITY_RANK[evidence_authority] < AUTHORITY_RANK[obl_req_auth]
+                ):
+                    reasons.append(
+                        f"Obligation {obl_id!r} evidence_authority {evidence_authority!r} "
+                        f"< required {obl_req_auth!r}."
+                    )
 
         for unk in residual_unknowns or ():
             if isinstance(unk, ResidualUnknown):
@@ -807,28 +951,66 @@ class QualityGateController:
                     break
 
         if coverage is not None:
-            pending_cnt = int(coverage.get("pending", 0))
-            unknown_cnt = int(coverage.get("unknown", 0))
-            is_complete = bool(coverage.get("complete", False))
-            if pending_cnt != 0 or unknown_cnt != 0 or not is_complete:
-                reasons.append(f"Obligation coverage incomplete: {dict(coverage)!r}.")
+            if not isinstance(coverage, Mapping):
+                reasons.append("Obligation coverage must be a mapping at Gate G4.")
+            else:
+                raw_pending = coverage.get("pending", 0)
+                raw_unknown = coverage.get("unknown", 0)
+                raw_complete = coverage.get("complete", False)
+                coverage_ok = (
+                    _is_valid_int(raw_pending)
+                    and raw_pending == 0
+                    and _is_valid_int(raw_unknown)
+                    and raw_unknown == 0
+                    and raw_complete is True
+                )
+                if "total" in coverage or "verified" in coverage:
+                    raw_total = coverage.get("total", 0)
+                    raw_verified = coverage.get("verified", 0)
+                    if (
+                        not _is_valid_int(raw_total)
+                        or not _is_valid_int(raw_verified)
+                        or raw_total < 0
+                        or raw_verified < raw_total
+                    ):
+                        coverage_ok = False
+                if "coverage_ratio" in coverage:
+                    raw_ratio = coverage.get("coverage_ratio")
+                    if not _is_valid_real_number(raw_ratio) or float(raw_ratio) < 1.0:
+                        coverage_ok = False
+                if not coverage_ok:
+                    reasons.append(
+                        f"Obligation coverage incomplete: {dict(coverage)!r}."
+                    )
 
-        if open_unknowns_count > 0:
+        if not _is_valid_int(open_unknowns_count) or open_unknowns_count < 0:
+            reasons.append(
+                f"open_unknowns_count must be a non-negative integer, got {open_unknowns_count!r}."
+            )
+        elif open_unknowns_count > 0:
             reasons.append(
                 f"Task has {open_unknowns_count} unresolved ResidualUnknown(s)."
             )
 
-        if not tests_passed or test_exit_code != 0:
+        tests_ok = (
+            isinstance(tests_passed, bool)
+            and tests_passed
+            and _is_valid_int(test_exit_code)
+            and test_exit_code == 0
+        )
+        if not tests_ok:
             reasons.append(
-                f"Unit tests or compilation failed (tests_passed={tests_passed}, "
-                f"exit_code={test_exit_code})."
+                f"Unit tests or compilation failed (tests_passed={tests_passed!r}, "
+                f"exit_code={test_exit_code!r})."
             )
 
         if not git_clean:
             reasons.append("Git working tree is not clean at task completion.")
 
         if commit_message is not None:
-            if not _MICRO_COMMIT_RE.match(commit_message.strip()):
+            if not isinstance(commit_message, str) or not _MICRO_COMMIT_RE.match(
+                commit_message
+            ):
                 reasons.append(
                     f"Git micro-commit message {commit_message!r} does not match "
                     "'feat(<module>): <intent> [ev:<evidence_id>]'."
@@ -871,7 +1053,7 @@ class QualityGateController:
         passed = len(reasons) == 0
         if passed:
             remediation = None
-        elif not tests_passed or test_exit_code != 0:
+        elif not tests_ok:
             remediation = (
                 "Block completion; execute automated Git rollback on terminal "
                 "regression or reactivate Executor subagent with AST diagnostics."
@@ -889,9 +1071,13 @@ class QualityGateController:
             reasons=reasons,
             remediation=remediation,
             details={
-                "tests_passed": bool(tests_passed and test_exit_code == 0),
+                "tests_passed": tests_ok,
                 "git_clean": bool(git_clean),
-                "open_unknowns_count": int(open_unknowns_count),
+                "open_unknowns_count": (
+                    int(open_unknowns_count)
+                    if _is_valid_int(open_unknowns_count)
+                    else -1
+                ),
             },
         )
         return self._record_verdict(verdict)

@@ -7,6 +7,7 @@ import math
 import re
 import urllib.parse
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from typing import Any, Collection, Mapping, Optional, Union
 
 from .types import (
@@ -189,14 +190,57 @@ REA_EVIDENCE_ENVELOPE_SCHEMA: dict[str, Any] = {
 }
 
 _UUID_FORMAT_RE = re.compile(
-    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
 )
-_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*$")
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*\Z")
+_MAX_VALIDATION_DEPTH: int = 200
+
+
+def _translate_ecma_end_anchors(pattern: str) -> str:
+    """Translate unescaped ECMA-262 '$' outside '[...]' character classes into Python '\\Z'."""
+    out: list[str] = []
+    i = 0
+    n = len(pattern)
+    in_char_class = False
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            out.append("\\")
+            if i + 1 < n:
+                out.append(pattern[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if in_char_class:
+            if ch == "]":
+                in_char_class = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "[":
+            in_char_class = True
+            out.append("[")
+            i += 1
+            if i < n and pattern[i] == "^":
+                out.append("^")
+                i += 1
+            if i < n and pattern[i] == "]":
+                out.append("]")
+                i += 1
+            continue
+        if ch == "$":
+            out.append(r"\Z")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 @functools.lru_cache(maxsize=512)
 def _compile_regex(pattern: str) -> re.Pattern[str]:
-    return re.compile(pattern)
+    return re.compile(_translate_ecma_end_anchors(pattern))
 
 
 def _is_json_integer(value: Any) -> bool:
@@ -273,7 +317,11 @@ def _validate_format(instance: str, fmt: str) -> Optional[str]:
     if fmt == "uri":
         if not instance or any(ch.isspace() or ord(ch) < 0x20 for ch in instance):
             return f"string {instance!r} is not a valid 'uri' (empty or contains whitespace/control chars)"
-        parsed = urllib.parse.urlsplit(instance)
+        try:
+            parsed = urllib.parse.urlsplit(instance)
+            _ = parsed.port
+        except ValueError as exc:
+            return f"string {instance!r} is not a valid 'uri' ({exc})"
         if not parsed.scheme or not _URI_SCHEME_RE.match(parsed.scheme):
             return f"string {instance!r} is not a valid 'uri' (missing or invalid scheme)"
         if "://" in instance and not parsed.netloc and parsed.scheme.lower() != "file":
@@ -313,14 +361,37 @@ def _resolve_local_ref(
     return True, target, None
 
 
+def _check_json_finite(
+    instance: Any, path: str, errors: list[str], depth: int = 0
+) -> None:
+    """Recursively reject non-finite floats (NaN/+-Inf) and excessive nesting anywhere in instance."""
+    if depth > _MAX_VALIDATION_DEPTH:
+        errors.append(f"{path}: maximum validation depth exceeded")
+        return
+    if isinstance(instance, float) and not math.isfinite(instance):
+        errors.append(f"{path}: non-finite float {instance!r} is not valid JSON")
+        return
+    if isinstance(instance, list):
+        for idx, item in enumerate(instance):
+            _check_json_finite(item, f"{path}[{idx}]", errors, depth + 1)
+    elif isinstance(instance, dict):
+        for k, val in instance.items():
+            _check_json_finite(val, f"{path}.{k}", errors, depth + 1)
+
+
 def _validate_node(
     instance: Any,
     schema: Any,
     root_schema: Any,
     path: str,
     errors: list[str],
-    ref_stack: frozenset[str] = frozenset(),
+    active_refs_at_path: frozenset[tuple[str, str]] = frozenset(),
+    depth: int = 0,
 ) -> None:
+    if depth > _MAX_VALIDATION_DEPTH:
+        errors.append(f"{path}: maximum validation depth exceeded")
+        return
+
     if isinstance(instance, float) and not math.isfinite(instance):
         errors.append(f"{path}: non-finite float {instance!r} is not valid JSON")
         return
@@ -340,15 +411,21 @@ def _validate_node(
         if not isinstance(ref_str, str):
             errors.append(f"{path}: $ref must be a string")
             return
-        if ref_str in ref_stack and len(ref_stack) > 32:
-            errors.append(f"{path}: cyclic $ref recursion limit exceeded for {ref_str!r}")
+        if (path, ref_str) in active_refs_at_path:
+            errors.append(f"{path}: cyclic $ref detected for {ref_str!r}")
             return
         ok, resolved, err_msg = _resolve_local_ref(ref_str, root_schema)
         if not ok:
             errors.append(f"{path}: {err_msg}")
             return
         _validate_node(
-            instance, resolved, root_schema, path, errors, ref_stack | {ref_str}
+            instance,
+            resolved,
+            root_schema,
+            path,
+            errors,
+            active_refs_at_path | {(path, ref_str)},
+            depth + 1,
         )
 
     # 2. Type check (supports single string or union list like ["string", "null"])
@@ -412,14 +489,30 @@ def _validate_node(
                 )
         if "multipleOf" in schema:
             mult = schema["multipleOf"]
-            if _is_json_number(mult) and mult > 0:
+            if not _is_json_number(mult) or mult <= 0:
+                errors.append(
+                    f"{path}: invalid schema 'multipleOf' {mult!r} (must be > 0)"
+                )
+            elif _is_json_integer(instance) and _is_json_integer(mult):
+                if int(instance) % int(mult) != 0:
+                    errors.append(f"{path}: {instance!r} is not a multiple of {mult!r}")
+            else:
                 try:
-                    rem = Decimal(str(instance)) % Decimal(str(mult))
-                    if rem != 0:
+                    inst_frac = (
+                        Fraction(instance)
+                        if isinstance(instance, int)
+                        else Fraction(Decimal(str(instance)))
+                    )
+                    mult_frac = (
+                        Fraction(mult)
+                        if isinstance(mult, int)
+                        else Fraction(Decimal(str(mult)))
+                    )
+                    if inst_frac % mult_frac != 0:
                         errors.append(
                             f"{path}: {instance!r} is not a multiple of {mult!r}"
                         )
-                except InvalidOperation:
+                except (InvalidOperation, ValueError, ZeroDivisionError):
                     errors.append(f"{path}: {instance!r} failed multipleOf {mult!r}")
 
     # 5. String constraints (guarded by isinstance(instance, str); unanchored re.search)
@@ -490,7 +583,8 @@ def _validate_node(
                         root_schema,
                         f"{path}[{idx}]",
                         errors,
-                        ref_stack,
+                        frozenset(),
+                        depth + 1,
                     )
 
         if "items" in schema:
@@ -502,7 +596,8 @@ def _validate_node(
                     root_schema,
                     f"{path}[{idx}]",
                     errors,
-                    ref_stack,
+                    frozenset(),
+                    depth + 1,
                 )
 
     # 7. Object constraints (required, min/maxProperties, propertyNames, properties, patternProperties, additionalProperties)
@@ -535,7 +630,8 @@ def _validate_node(
                     root_schema,
                     f"{path}.<propertyName:{prop_key}>",
                     errors,
-                    ref_stack,
+                    frozenset(),
+                    depth + 1,
                 )
 
         evaluated_keys: set[str] = set()
@@ -549,7 +645,8 @@ def _validate_node(
                         root_schema,
                         f"{path}.{prop_key}",
                         errors,
-                        ref_stack,
+                        frozenset(),
+                        depth + 1,
                     )
 
         if "patternProperties" in schema and isinstance(
@@ -570,7 +667,8 @@ def _validate_node(
                             root_schema,
                             f"{path}.{prop_key}",
                             errors,
-                            ref_stack,
+                            frozenset(),
+                            depth + 1,
                         )
 
         if "additionalProperties" in schema:
@@ -590,7 +688,8 @@ def _validate_node(
                             root_schema,
                             f"{path}.{prop_key}",
                             errors,
-                            ref_stack,
+                            frozenset(),
+                            depth + 1,
                         )
                     else:
                         errors.append(
@@ -600,14 +699,30 @@ def _validate_node(
     # 8. Boolean logic combinators: allOf, anyOf, oneOf, not
     if "allOf" in schema and isinstance(schema["allOf"], list):
         for idx, subschema in enumerate(schema["allOf"]):
-            _validate_node(instance, subschema, root_schema, path, errors, ref_stack)
+            _validate_node(
+                instance,
+                subschema,
+                root_schema,
+                path,
+                errors,
+                active_refs_at_path,
+                depth + 1,
+            )
 
     if "anyOf" in schema and isinstance(schema["anyOf"], list):
         branch_errors: list[list[str]] = []
         matched = False
         for subschema in schema["anyOf"]:
             sub_errs: list[str] = []
-            _validate_node(instance, subschema, root_schema, path, sub_errs, ref_stack)
+            _validate_node(
+                instance,
+                subschema,
+                root_schema,
+                path,
+                sub_errs,
+                active_refs_at_path,
+                depth + 1,
+            )
             if not sub_errs:
                 matched = True
                 break
@@ -621,7 +736,15 @@ def _validate_node(
         branch_errors = []
         for subschema in schema["oneOf"]:
             sub_errs = []
-            _validate_node(instance, subschema, root_schema, path, sub_errs, ref_stack)
+            _validate_node(
+                instance,
+                subschema,
+                root_schema,
+                path,
+                sub_errs,
+                active_refs_at_path,
+                depth + 1,
+            )
             if not sub_errs:
                 match_count += 1
             else:
@@ -639,7 +762,13 @@ def _validate_node(
     if "not" in schema:
         sub_errs = []
         _validate_node(
-            instance, schema["not"], root_schema, path, sub_errs, ref_stack
+            instance,
+            schema["not"],
+            root_schema,
+            path,
+            sub_errs,
+            active_refs_at_path,
+            depth + 1,
         )
         if not sub_errs:
             errors.append(f"{path}: value must NOT match 'not' subschema")
@@ -652,7 +781,13 @@ def validate_json_schema(
     if not isinstance(schema, (Mapping, bool)):
         return False, [f"$: schema must be a dict or bool, got {type(schema).__name__}"]
     errors: list[str] = []
-    _validate_node(instance, schema, schema, "$", errors)
+    try:
+        _check_json_finite(instance, "$", errors, 0)
+        if errors:
+            return False, errors
+        _validate_node(instance, schema, schema, "$", errors)
+    except RecursionError:
+        errors.append("$: maximum recursion depth exceeded during schema validation")
     return len(errors) == 0, errors
 
 
@@ -664,10 +799,24 @@ def validate_retained_evidence_ref(obj: dict[str, Any]) -> tuple[bool, list[str]
 
 
 def validate_obligation_record(obj: dict[str, Any]) -> tuple[bool, list[str]]:
-    """Validate Section 6.3 Obligation Ledger Record."""
+    """Validate Section 6.3 Obligation Ledger Record including VERIFIED invariants."""
     if not isinstance(obj, dict):
         return False, ["$: obligation record must be a dict"]
-    return validate_json_schema(obj, OBLIGATION_RECORD_SCHEMA)
+    valid, errors = validate_json_schema(obj, OBLIGATION_RECORD_SCHEMA)
+    if obj.get("status") == "VERIFIED":
+        sup_ev = obj.get("supporting_evidence")
+        if not isinstance(sup_ev, list) or len(sup_ev) < 1:
+            errors.append(
+                "$.supporting_evidence: status 'VERIFIED' requires at least one supporting_evidence ID"
+            )
+            valid = False
+        res_unk = obj.get("residual_unknowns")
+        if isinstance(res_unk, list) and len(res_unk) > 0:
+            errors.append(
+                "$.residual_unknowns: status 'VERIFIED' requires zero residual_unknowns"
+            )
+            valid = False
+    return valid, errors
 
 
 def validate_residual_unknown(obj: dict[str, Any]) -> tuple[bool, list[str]]:
@@ -729,6 +878,7 @@ def validate_ipc_message(
     markdown_text: str,
     *,
     allowed_actions: Optional[Collection[str]] = None,
+    strict_actions: bool = True,
 ) -> tuple[bool, dict[str, str], list[str]]:
     """Validate Section 6.1 Subagent File-Mediated IPC Markdown message."""
     if not isinstance(markdown_text, str) or not markdown_text.strip():
@@ -788,13 +938,19 @@ def validate_ipc_message(
         ):
             cleaned_action = cleaned_action[1:-1].strip()
         parsed["action"] = cleaned_action
-        valid_set = (
-            set(allowed_actions) if allowed_actions is not None else ALLOWED_IPC_ACTIONS
-        )
-        if cleaned_action not in valid_set:
-            errors.append(
-                f"Invalid IPC Action {cleaned_action!r}; allowed actions: {sorted(valid_set)}"
-            )
+        if not cleaned_action or cleaned_action == "[]":
+            errors.append("IPC field 'Action' must be non-empty")
+        elif allowed_actions is not None:
+            valid_set = set(allowed_actions)
+            if cleaned_action not in valid_set:
+                errors.append(
+                    f"Invalid IPC Action {cleaned_action!r}; allowed actions: {sorted(valid_set)}"
+                )
+        elif strict_actions:
+            if cleaned_action not in ALLOWED_IPC_ACTIONS:
+                errors.append(
+                    f"Invalid IPC Action {cleaned_action!r}; allowed actions: {sorted(ALLOWED_IPC_ACTIONS)}"
+                )
 
     return len(errors) == 0, parsed, errors
 
@@ -1165,6 +1321,100 @@ def _next_meaningful_line(lines: list[str], start_idx: int) -> int:
     return idx
 
 
+def _has_unclosed_quote_or_flow(raw_val_with_comment: str) -> Optional[str]:
+    """Detect if a YAML inline value starts with an unclosed quote or '['/'{' flow bracket."""
+    s = raw_val_with_comment.lstrip(" \t")
+    if not s:
+        return None
+    if s.startswith('"'):
+        escaped = False
+        for i in range(1, len(s)):
+            ch = s[i]
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                return None
+        return '"'
+    if s.startswith("'"):
+        i = 1
+        n = len(s)
+        while i < n:
+            if s[i] == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                return None
+            i += 1
+        return "'"
+    if s.startswith(("[", "{")):
+        cleaned = _strip_yaml_inline_comment(s)
+        in_single = False
+        in_double = False
+        escaped = False
+        depth = 0
+        for ch in cleaned:
+            if escaped:
+                escaped = False
+                continue
+            if in_double:
+                if ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_double = False
+            elif in_single:
+                if ch == "'":
+                    in_single = False
+            else:
+                if ch == '"':
+                    in_double = True
+                elif ch == "'":
+                    in_single = True
+                elif ch in ("[", "{"):
+                    depth += 1
+                elif ch in ("]", "}"):
+                    depth -= 1
+                    if depth < 0:
+                        return None
+        if in_single or in_double or depth > 0:
+            return "flow"
+    return None
+
+
+def _is_quoted_mapping_entry(stripped_entry: str) -> bool:
+    """Return True if stripped_entry starts with a quoted key followed by ':' and space/EOL."""
+    if not (stripped_entry.startswith('"') or stripped_entry.startswith("'")):
+        return False
+    quote_ch = stripped_entry[0]
+    idx = 1
+    n = len(stripped_entry)
+    while idx < n:
+        ch = stripped_entry[idx]
+        if quote_ch == '"' and ch == "\\" and idx + 1 < n:
+            idx += 2
+        elif (
+            quote_ch == "'"
+            and ch == "'"
+            and idx + 1 < n
+            and stripped_entry[idx + 1] == "'"
+        ):
+            idx += 2
+        elif ch == quote_ch:
+            idx += 1
+            break
+        else:
+            idx += 1
+    else:
+        return False
+    rest = stripped_entry[idx:].lstrip(" \t")
+    if not rest.startswith(":"):
+        return False
+    after_colon = rest[1:]
+    return not after_colon or after_colon[0] in (" ", "\t")
+
+
 def _parse_sequence(
     lines: list[str], start_idx: int, seq_indent: int
 ) -> tuple[list[Any], int]:
@@ -1188,7 +1438,8 @@ def _parse_sequence(
         stripped = line[indent:]
         if not (stripped == "-" or stripped.startswith("- ")):
             break
-        item_rest = _strip_yaml_inline_comment(stripped[1:].lstrip(" \t"))
+        raw_after_dash = stripped[1:].lstrip(" \t")
+        item_rest = _strip_yaml_inline_comment(raw_after_dash)
         if not item_rest:
             next_idx = _next_meaningful_line(lines, idx + 1)
             if next_idx >= n:
@@ -1205,21 +1456,29 @@ def _parse_sequence(
             else:
                 sub_map, idx = _parse_mapping(lines, next_idx, seq_indent + 1)
                 items.append(sub_map)
-        elif _YAML_UNQUOTED_KEY_RE.match(item_rest) and not (
-            item_rest.startswith('"') or item_rest.startswith("'")
+        elif _YAML_BLOCK_HEADER_RE.match(item_rest):
+            block_match = _YAML_BLOCK_HEADER_RE.match(item_rest)
+            assert block_match is not None
+            style, chomp, indent_digit = (
+                block_match.group(1),
+                block_match.group(2),
+                block_match.group(3),
+            )
+            explicit_indent = int(indent_digit) if indent_digit else None
+            val_str, idx = _consume_block_scalar(
+                lines, idx + 1, seq_indent, style, chomp, explicit_indent
+            )
+            items.append(val_str)
+        elif _is_quoted_mapping_entry(raw_after_dash) or (
+            not (raw_after_dash.startswith('"') or raw_after_dash.startswith("'"))
+            and bool(_YAML_UNQUOTED_KEY_RE.match(item_rest))
         ):
-            # Inline mapping item `- key: val` with optional sibling keys at `seq_indent + 2`
-            key, val_part = _split_yaml_key_value(item_rest)
-            item_map: dict[str, Any] = {
-                key: _parse_yaml_inline_value(val_part) if val_part else None
-            }
-            idx += 1
-            next_idx = _next_meaningful_line(lines, idx)
-            if next_idx < n:
-                next_indent = len(lines[next_idx]) - len(lines[next_idx].lstrip(" "))
-                if next_indent > seq_indent:
-                    extra_map, idx = _parse_mapping(lines, next_idx, seq_indent + 1)
-                    item_map.update(extra_map)
+            # Delegate `- key: ...` directly to `_parse_mapping` using a virtual indented line
+            after_dash_spaces = line[indent + 1 :]
+            entry_col = len(line) - len(after_dash_spaces.lstrip(" "))
+            virtual_lines = list(lines)
+            virtual_lines[idx] = (" " * entry_col) + after_dash_spaces.lstrip(" ")
+            item_map, idx = _parse_mapping(virtual_lines, idx, seq_indent + 1)
             items.append(item_map)
         else:
             items.append(_parse_yaml_inline_value(item_rest))
@@ -1259,6 +1518,73 @@ def _parse_mapping(
 
         stripped = line[indent:]
         key, raw_val_with_comment = _split_yaml_key_value(stripped)
+        unclosed_kind = _has_unclosed_quote_or_flow(raw_val_with_comment)
+
+        if unclosed_kind in ('"', "'"):
+            q_parts = [raw_val_with_comment.rstrip(" \t")]
+            idx += 1
+            closed_ok = False
+            while idx < n:
+                cont_line = lines[idx]
+                if cont_line.strip(" ") == "":
+                    q_parts.append("")
+                    idx += 1
+                    continue
+                if cont_line.startswith("\t"):
+                    raise ValueError(
+                        f"Tab indentation is invalid in YAML at line {idx + 1}"
+                    )
+                cont_indent = len(cont_line) - len(cont_line.lstrip(" "))
+                if cont_indent <= map_indent:
+                    break
+                q_parts.append(cont_line.strip(" \t"))
+                idx += 1
+                joined_q = _fold_yaml_lines(q_parts)
+                if _has_unclosed_quote_or_flow(joined_q) is None:
+                    result[key] = _parse_yaml_inline_value(
+                        _strip_yaml_inline_comment(joined_q)
+                    )
+                    closed_ok = True
+                    break
+            if not closed_ok:
+                raise ValueError(
+                    f"Unclosed quoted YAML scalar for key {key!r}"
+                )
+            continue
+
+        if unclosed_kind == "flow":
+            flow_parts = [_strip_yaml_inline_comment(raw_val_with_comment)]
+            idx += 1
+            closed_ok = False
+            while idx < n:
+                cont_line = lines[idx]
+                cont_stripped = cont_line.strip(" \t")
+                if cont_stripped == "" or cont_stripped.startswith("#"):
+                    idx += 1
+                    continue
+                if cont_line.startswith("\t"):
+                    raise ValueError(
+                        f"Tab indentation is invalid in YAML at line {idx + 1}"
+                    )
+                cont_indent = len(cont_line) - len(cont_line.lstrip(" "))
+                if cont_indent < map_indent or (
+                    cont_indent == map_indent
+                    and not cont_stripped.startswith(("]", "}"))
+                ):
+                    break
+                flow_parts.append(_strip_yaml_inline_comment(cont_stripped))
+                idx += 1
+                joined_flow = " ".join(p for p in flow_parts if p)
+                if _has_unclosed_quote_or_flow(joined_flow) is None:
+                    result[key] = _parse_yaml_inline_value(joined_flow)
+                    closed_ok = True
+                    break
+            if not closed_ok:
+                raise ValueError(
+                    f"Unclosed YAML flow collection for key {key!r}"
+                )
+            continue
+
         raw_val = _strip_yaml_inline_comment(raw_val_with_comment)
 
         block_match = _YAML_BLOCK_HEADER_RE.match(raw_val)

@@ -37,6 +37,7 @@ from chimera.types import (
     EVIDENCE_ID_RE,
     MAX_TOOL_RESULT_BYTES,
     OBLIGATION_ID_RE,
+    SHA256_HEX_RE,
     UNKNOWN_ID_RE,
     EvidenceRecord,
     GateVerdict,
@@ -398,6 +399,142 @@ class TestCoreTypesAndDataclasses(unittest.TestCase):
         self.assertTrue(validate_residual_unknown(unk.to_dict())[0])
         self.assertEqual(ResidualUnknown.from_dict(unk.to_dict()), unk)
 
+    def test_trailing_newline_rejected_across_all_canonical_ids_and_dataclasses(self) -> None:
+        ev_id, sha = mint_evidence_id(b"newline-check")
+        obl_id = mint_obligation_id("chimera.types", "strict end anchor")
+        unk_id = mint_unknown_id(obl_id, "chimera.types", "missing_evidence")
+
+        self.assertIsNone(EVIDENCE_ID_RE.match(ev_id + "\n"))
+        self.assertIsNone(OBLIGATION_ID_RE.match(obl_id + "\n"))
+        self.assertIsNone(UNKNOWN_ID_RE.match(unk_id + "\n"))
+        self.assertIsNone(SHA256_HEX_RE.match(sha + "\n"))
+
+        with self.assertRaises(ValueError):
+            EvidenceRecord(evidence_id=ev_id + "\n", sha256=sha)
+        with self.assertRaises(ValueError):
+            EvidenceRecord(evidence_id=ev_id, sha256=sha + "\n")
+        with self.assertRaises(ValueError):
+            ObligationRecord(obligation_id=obl_id + "\n", boundary="b", claim="c")
+        with self.assertRaises(ValueError):
+            ObligationRecord(
+                obligation_id=obl_id,
+                boundary="b",
+                claim="c",
+                supporting_evidence=[ev_id + "\n"],
+            )
+        with self.assertRaises(ValueError):
+            ObligationRecord(
+                obligation_id=obl_id,
+                boundary="b",
+                claim="c",
+                residual_unknowns=[unk_id + "\n"],
+            )
+        with self.assertRaises(ValueError):
+            ObligationRecord(
+                obligation_id=obl_id,
+                boundary="b",
+                claim="c",
+                artifact_sha256=sha + "\n",
+            )
+        with self.assertRaises(ValueError):
+            ResidualUnknown(
+                unknown_id=unk_id + "\n",
+                obligation_id=obl_id,
+                boundary="b",
+                reason="missing_evidence",
+            )
+        with self.assertRaises(ValueError):
+            ResidualUnknown(
+                unknown_id=unk_id,
+                obligation_id=obl_id + "\n",
+                boundary="b",
+                reason="missing_evidence",
+            )
+        with self.assertRaises(ValueError):
+            ResidualUnknown(
+                unknown_id=unk_id,
+                obligation_id=obl_id,
+                boundary="b",
+                reason="missing_evidence",
+                status="RESOLVED",
+                resolved_by_evidence=ev_id + "\n",
+            )
+        with self.assertRaises(ValueError):
+            Message(role="tool", content="out", evidence_id=ev_id + "\n")
+        with self.assertRaises(ValueError):
+            ToolResult(tool_name="probe", success=True, evidence_id=ev_id + "\n")
+
+    def test_tool_spec_timeout_finiteness_bool_from_dict_numeric_bounds_and_minter_collisions(
+        self,
+    ) -> None:
+        for bad_timeout in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            0.0,
+            -5.0,
+            True,
+            False,
+            "60",
+        ):
+            with self.assertRaises(ValueError, msg=f"timeout={bad_timeout!r}"):
+                ToolSpec(name="bad_to", description="d", timeout_sec=bad_timeout)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError, msg=f"from_dict timeout={bad_timeout!r}"):
+                ToolSpec.from_dict(
+                    {"name": "bad_to", "description": "d", "timeout_sec": bad_timeout}
+                )
+
+        # Deep-copy isolation of nested parameters and metadata dicts
+        nested_params: dict[str, Any] = {
+            "type": "object",
+            "properties": {"target": {"type": "string"}},
+        }
+        nested_meta: dict[str, Any] = {"tags": ["rea"]}
+        spec = ToolSpec(
+            name="isolated_tool",
+            description="d",
+            parameters=nested_params,
+            metadata=nested_meta,
+        )
+        nested_params["properties"]["target"]["type"] = "integer"
+        nested_meta["tags"].append("mutated")
+        self.assertEqual(spec.parameters["properties"]["target"]["type"], "string")
+        self.assertEqual(spec.metadata["tags"], ["rea"])
+
+        # Reject bool and negative integers in ToolResult & EvidenceRecord
+        ev_id, sha = mint_evidence_id(b"bounds")
+        with self.assertRaises(ValueError):
+            ToolResult(tool_name="t", success=True, exit_code=True)
+        with self.assertRaises(ValueError):
+            ToolResult(tool_name="t", success=False, killed_pgid=False)
+        with self.assertRaises(ValueError):
+            ToolResult(tool_name="t", success=True, byte_length=True)
+        with self.assertRaises(ValueError):
+            ToolResult(tool_name="t", success=True, byte_length=-99)
+        with self.assertRaises(ValueError):
+            ToolResult.from_dict({"tool_name": "t", "success": True, "exit_code": True})
+        with self.assertRaises(ValueError):
+            ToolResult.from_dict({"tool_name": "t", "success": True, "byte_length": -1})
+
+        with self.assertRaises(ValueError):
+            EvidenceRecord(evidence_id=ev_id, sha256=sha, byte_length=True)
+        with self.assertRaises(ValueError):
+            EvidenceRecord(evidence_id=ev_id, sha256=sha, byte_length=-42)
+        with self.assertRaises(ValueError):
+            EvidenceRecord.from_dict(
+                {"evidence_id": ev_id, "sha256": sha, "byte_length": True}
+            )
+
+        # Delimiter collision resistance in ID minters
+        self.assertNotEqual(
+            mint_obligation_id("a:b", "c"),
+            mint_obligation_id("a", "b:c"),
+        )
+        self.assertNotEqual(
+            mint_unknown_id("obl_12345678", "a:b", "c"),
+            mint_unknown_id("obl_12345678", "a", "b:c"),
+        )
+
 
 class TestDraft202012JsonSchemaEngine(unittest.TestCase):
     """Exhaustively test all 25+ JSON Schema Draft 2020-12 keywords and Python type traps."""
@@ -548,6 +685,129 @@ class TestDraft202012JsonSchemaEngine(unittest.TestCase):
         self.assertTrue(validate_json_schema({"id": "cafe", "x_tag": "beef"}, ref_schema)[0])
         self.assertFalse(validate_json_schema({"id": "ZZZZ"}, ref_schema)[0])
         self.assertFalse(validate_json_schema({"y_tag": "beef"}, ref_schema)[0])
+
+    def test_ecma262_pattern_dollar_anchor_translation_and_malformed_uri_safety(self) -> None:
+        self.assertTrue(
+            validate_json_schema("cafe", {"type": "string", "pattern": "^[a-f0-9]{4}$"})[0]
+        )
+        self.assertFalse(
+            validate_json_schema("cafe\n", {"type": "string", "pattern": "^[a-f0-9]{4}$"})[0]
+        )
+        # Escaped \$ and '$' inside character classes (including leading ']') preserved
+        self.assertTrue(
+            validate_json_schema("$42", {"type": "string", "pattern": r"^\$[0-9]+$"})[0]
+        )
+        self.assertFalse(
+            validate_json_schema("$42\n", {"type": "string", "pattern": r"^\$[0-9]+$"})[0]
+        )
+        self.assertTrue(
+            validate_json_schema("]$a", {"type": "string", "pattern": r"^[]$a]+$"})[0]
+        )
+        self.assertFalse(
+            validate_json_schema("]$a\n", {"type": "string", "pattern": r"^[]$a]+$"})[0]
+        )
+        self.assertTrue(
+            validate_json_schema("abc", {"type": "string", "pattern": r"^[^]$]+$"})[0]
+        )
+        self.assertFalse(
+            validate_json_schema("a$b", {"type": "string", "pattern": r"^[^]$]+$"})[0]
+        )
+
+        self.assertFalse(
+            validate_json_schema(
+                "123e4567-e89b-12d3-a456-426614174000\n",
+                {"type": "string", "format": "uuid"},
+            )[0]
+        )
+        for bad_uri in (
+            "http://[::1/status",
+            "http://bad]/path",
+            "http://example.com:99999/status",
+            "https://example.com/ok\n",
+        ):
+            ok_u, errs_u = validate_json_schema(
+                bad_uri, {"type": "string", "format": "uri"}
+            )
+            self.assertFalse(ok_u, f"Expected malformed URI {bad_uri!r} to fail")
+            self.assertTrue(errs_u)
+
+    def test_cyclic_ref_deep_nesting_guard_and_valid_recursive_tree_schema(self) -> None:
+        # Direct, combinator, and mutual $ref cycles fail cleanly without RecursionError
+        for cyc_schema in (
+            {"$ref": "#"},
+            {"allOf": [{"$ref": "#"}]},
+            {
+                "$defs": {
+                    "A": {"$ref": "#/$defs/B"},
+                    "B": {"$ref": "#/$defs/A"},
+                },
+                "$ref": "#/$defs/A",
+            },
+        ):
+            ok_c, errs_c = validate_json_schema({"a": 1}, cyc_schema)
+            self.assertFalse(ok_c)
+            self.assertTrue(any("cyclic $ref" in e for e in errs_c), errs_c)
+
+        # Deeply nested array fails cleanly via depth guard without RecursionError
+        deep_arr: Any = 1
+        for _ in range(350):
+            deep_arr = [deep_arr]
+        ok_deep, errs_deep = validate_json_schema(deep_arr, {})
+        self.assertFalse(ok_deep)
+        self.assertTrue(errs_deep)
+
+        # Legitimate recursive linked-list schema (depth 40) passes valid trees & rejects bad leaf
+        rec_tree_schema: dict[str, Any] = {
+            "$defs": {
+                "node": {
+                    "type": "object",
+                    "required": ["val"],
+                    "properties": {
+                        "val": {"type": "integer"},
+                        "next": {"anyOf": [{"$ref": "#/$defs/node"}, {"type": "null"}]},
+                    },
+                    "additionalProperties": False,
+                }
+            },
+            "$ref": "#/$defs/node",
+        }
+        valid_tree: dict[str, Any] = {"val": 40, "next": None}
+        for idx in range(39, -1, -1):
+            valid_tree = {"val": idx, "next": valid_tree}
+        ok_tree, errs_tree = validate_json_schema(valid_tree, rec_tree_schema)
+        self.assertTrue(ok_tree, errs_tree)
+
+        invalid_tree = {"val": 0, "next": {"val": "not_an_int", "next": None}}
+        self.assertFalse(validate_json_schema(invalid_tree, rec_tree_schema)[0])
+
+    def test_arbitrary_precision_multiple_of_and_nested_non_finite_floats(self) -> None:
+        self.assertTrue(
+            validate_json_schema(10**29, {"type": "integer", "multipleOf": 1})[0]
+        )
+        self.assertFalse(
+            validate_json_schema(10**29 + 1, {"type": "integer", "multipleOf": 2})[0]
+        )
+        self.assertTrue(
+            validate_json_schema(
+                (1 << 63) - 1, {"type": "number", "multipleOf": 1e-10}
+            )[0]
+        )
+        self.assertTrue(
+            validate_json_schema(0.3, {"type": "number", "multipleOf": 0.1})[0]
+        )
+        self.assertFalse(
+            validate_json_schema(0.35, {"type": "number", "multipleOf": 0.1})[0]
+        )
+
+        # Nested NaN/+-Inf inside untyped object/array/{} rejected
+        for bad_container, c_schema in (
+            ({"x": float("nan")}, {"type": "object"}),
+            ({"nested": {"y": float("-inf")}}, {}),
+            ([1, float("inf")], {"type": "array"}),
+        ):
+            ok_nf, errs_nf = validate_json_schema(bad_container, c_schema)
+            self.assertFalse(ok_nf)
+            self.assertTrue(any("non-finite" in e for e in errs_nf), errs_nf)
 
 
 class TestReal255ReaMcpSchemasOnDisk(unittest.TestCase):
@@ -853,6 +1113,95 @@ class TestSection6AndReaEnvelopeValidators(unittest.TestCase):
             self.assertFalse(validate_ipc_message(bad_ipc)[0], bad_ipc)
         self.assertGreaterEqual(len(ALLOWED_IPC_ACTIONS), 9)
 
+    def test_section6_trailing_newlines_verified_invariants_nested_nan_and_ipc_strict_actions(
+        self,
+    ) -> None:
+        ev_ok = "ev_" + ("a" * 64)
+        unk_ok = "unk_" + ("b" * 64)
+
+        self.assertFalse(
+            validate_retained_evidence_ref(
+                {
+                    "kind": "retained-evidence",
+                    "evidence_id": ev_ok + "\n",
+                    "authority": "shipped-artifact",
+                    "confidence": "observed",
+                }
+            )[0]
+        )
+        base_obl = {
+            "obligation_id": "obl_12345678",
+            "boundary": "chimera.schemas",
+            "claim": "rejects invalid VERIFIED invariants",
+            "required_authority": "shipped-artifact",
+            "supporting_evidence": [ev_ok],
+            "residual_unknowns": [],
+            "status": "VERIFIED",
+        }
+        self.assertFalse(
+            validate_obligation_record({**base_obl, "obligation_id": "obl_12345678\n"})[0]
+        )
+        self.assertFalse(
+            validate_obligation_record({**base_obl, "supporting_evidence": [ev_ok + "\n"]})[0]
+        )
+        self.assertFalse(
+            validate_obligation_record({**base_obl, "supporting_evidence": []})[0]
+        )
+        self.assertFalse(
+            validate_obligation_record({**base_obl, "residual_unknowns": [unk_ok]})[0]
+        )
+        self.assertTrue(
+            validate_obligation_record(
+                {**base_obl, "status": "PENDING", "supporting_evidence": []}
+            )[0]
+        )
+
+        self.assertFalse(
+            validate_residual_unknown(
+                {
+                    "unknown_id": unk_ok,
+                    "obligation_id": "obl_12345678",
+                    "boundary": "b",
+                    "reason": "missing_evidence",
+                    "recommended_probe": "ExplorerSubagent",
+                    "status": "RESOLVED",
+                    "resolved_by_evidence": ev_ok + "\n",
+                }
+            )[0]
+        )
+
+        self.assertFalse(
+            validate_rea_evidence_envelope(
+                {
+                    "evidence_id": ev_ok,
+                    "authority": "shipped-artifact",
+                    "confidence": "observed",
+                    "operation": "inspect_elf_notes",
+                    "normalized_result": {"score": float("nan")},
+                }
+            )[0]
+        )
+
+        prose_ipc = (
+            "**Context**: Milestone M1 dispatch\n"
+            "**Content**: Inspect handoff.md in state folder.\n"
+            "**Action**: Review handoff.md and run verification probes\n"
+        )
+        self.assertFalse(validate_ipc_message(prose_ipc)[0])
+        ok_free, parsed_free, errs_free = validate_ipc_message(
+            prose_ipc, strict_actions=False
+        )
+        self.assertTrue(ok_free, errs_free)
+        self.assertEqual(
+            parsed_free["action"], "Review handoff.md and run verification probes"
+        )
+        self.assertFalse(
+            validate_ipc_message(
+                "**Context**: a\n**Content**: b\n**Action**: []\n",
+                strict_actions=False,
+            )[0]
+        )
+
 
 class TestReal24SkillsAndYamlParserOnDisk(unittest.TestCase):
     """Parse all 24 real SKILL.md files + openai.yaml on disk and verify YAML edge cases."""
@@ -954,6 +1303,79 @@ class TestReal24SkillsAndYamlParserOnDisk(unittest.TestCase):
         self.assertEqual(fm["literal_clip"], "line 1: a\nline 2: b\n")
         self.assertEqual(fm["steps"], ["first", {"cmd": "echo hi", "timeout": 1.5}])
         self.assertEqual(body, "Body text\n")
+
+    def test_yaml_sequence_nested_mappings_block_scalars_multiline_quotes_and_all_roots(
+        self,
+    ) -> None:
+        adv_yaml = (
+            "---\n"
+            "hooks:\n"
+            "  - step:\n"
+            "      cmd: pytest\n"
+            "      timeout: 30\n"
+            "  - script: |\n"
+            "      echo hello\n"
+            "      echo world\n"
+            "  - |\n"
+            "    standalone block\n"
+            'multi_dq: "first line # keep hash\n'
+            '  second line" # trailing comment\n'
+            "multi_sq: 'hermes''s\n"
+            "  multi-line scalar'\n"
+            "multi_list: [\n"
+            "  alpha,\n"
+            "  'beta, gamma',\n"
+            "  7\n"
+            "]\n"
+            "multi_map: {\n"
+            "  k1: true,\n"
+            "  k2: 99\n"
+            "}\n"
+            "---\n"
+            "# Markdown Body\n"
+        )
+        fm, body = parse_yaml_frontmatter(adv_yaml)
+        self.assertEqual(
+            fm["hooks"],
+            [
+                {"step": {"cmd": "pytest", "timeout": 30}},
+                {"script": "echo hello\necho world\n"},
+                "standalone block\n",
+            ],
+        )
+        self.assertEqual(fm["multi_dq"], "first line # keep hash second line")
+        self.assertEqual(fm["multi_sq"], "hermes's multi-line scalar")
+        self.assertEqual(fm["multi_list"], ["alpha", "beta, gamma", 7])
+        self.assertEqual(fm["multi_map"], {"k1": True, "k2": 99})
+        self.assertEqual(body, "# Markdown Body\n")
+
+        with self.assertRaises(ValueError):
+            parse_yaml_frontmatter('---\nbroken: "unclosed multiline\n  still open\n---\n')
+        with self.assertRaises(ValueError):
+            parse_yaml_frontmatter('---\nbroken: "unclosed multiline\nsibling_key: 1\n---\n')
+        with self.assertRaises(ValueError):
+            parse_yaml_frontmatter("---\nbroken_flow: [\n  1, 2\n---\n")
+        with self.assertRaises(ValueError):
+            parse_yaml_frontmatter("---\nbroken_flow: [\n  1, 2\nsibling_key: 1\n---\n")
+
+        # Verify all SKILL.md files across all 4 installed Termux skill roots parse cleanly
+        all_roots = (
+            CUSTOM_SKILLS_DIR,
+            Path("/data/data/com.termux/files/home/.gemini/antigravity-cli/skills"),
+            Path("/data/data/com.termux/files/home/.gemini/config/skills"),
+            BUILTIN_SKILLS_DIR,
+        )
+        total_parsed = 0
+        for root in all_roots:
+            if root.is_dir():
+                for smd in sorted(root.glob("*/SKILL.md")):
+                    s_fm, s_body = parse_yaml_frontmatter(
+                        smd.read_text(encoding="utf-8")
+                    )
+                    self.assertTrue(s_fm.get("name"))
+                    self.assertTrue(s_body.strip())
+                    total_parsed += 1
+        self.assertGreaterEqual(total_parsed, 24)
 
 
 class TestQualityGateControllerAndTermuxGuards(unittest.TestCase):
@@ -1147,6 +1569,180 @@ class TestQualityGateControllerAndTermuxGuards(unittest.TestCase):
         ctrl.reset_turn_verdicts()
         self.assertEqual(ctrl.latest_verdicts, {})
         self.assertEqual(len(ctrl.audit_trail), trail_len)
+
+    def test_g3_fail_closed_mixed_authority_instance_termux_config_and_g4_immutability(
+        self,
+    ) -> None:
+        # 1. Instance-configured Termux ceiling enforcement + call-level override
+        ctrl_bad_cfg = QualityGateController(
+            local_model_params_billions=7.0,
+            max_rss_mb=512,
+            allow_override=False,
+            is_termux=True,
+        )
+        ok_cfg, errs_cfg = ctrl_bad_cfg.validate_termux_deployment_config()
+        self.assertFalse(ok_cfg)
+        self.assertGreaterEqual(len(errs_cfg), 2)
+        self.assertTrue(ctrl_bad_cfg.validate_termux_deployment_config(1.0, 250)[0])
+        self.assertTrue(
+            QualityGateController(is_termux=True).validate_termux_deployment_config()[0]
+        )
+
+        # 2. Gate G3 fail-closed bypass prevention & dict-input safety (zero KeyError)
+        ctrl = QualityGateController(is_termux=True)
+        ev_low, sha_low = mint_evidence_id(b"analyst-note")
+        ev_high, sha_high = mint_evidence_id(b"shipped-elf-proof")
+        rec_low = EvidenceRecord(
+            evidence_id=ev_low,
+            sha256=sha_low,
+            authority="analyst-inference",
+            confidence="inferred",
+        )
+        rec_high = EvidenceRecord(
+            evidence_id=ev_high,
+            sha256=sha_high,
+            authority="shipped-artifact",
+            confidence="observed",
+        )
+        self.assertFalse(
+            ctrl.evaluate_g3(
+                evidence_records=[rec_low],
+                empirical_claim=True,
+                required_authority="shipped-artifact",
+            ).passed
+        )
+        self.assertFalse(
+            ctrl.evaluate_g3(
+                evidence_id=ev_low,
+                empirical_claim=True,
+                required_authority="shipped-artifact",
+            ).passed
+        )
+        obl_inf = ObligationRecord(
+            obligation_id=mint_obligation_id("bin.elf", "empirical claim"),
+            boundary="bin.elf",
+            claim="empirical claim",
+            required_authority="analyst-inference",
+            supporting_evidence=[ev_low],
+            status="VERIFIED",
+        )
+        self.assertFalse(
+            ctrl.evaluate_g3(
+                evidence_records=[rec_low],
+                obligations=[obl_inf],
+                empirical_claim=True,
+            ).passed
+        )
+
+        obl_shipped = ObligationRecord(
+            obligation_id=mint_obligation_id("bin.elf", "arm64 hardening"),
+            boundary="bin.elf",
+            claim="arm64 hardening",
+            required_authority="shipped-artifact",
+            supporting_evidence=[ev_low],
+            status="VERIFIED",
+        )
+        # Forged dict authority must return passed=False without raising KeyError
+        g3_forged = ctrl.evaluate_g3(
+            evidence_records=[{"evidence_id": ev_low, "authority": "forged-authority"}],
+            obligations=[obl_shipped],
+        )
+        self.assertFalse(g3_forged.passed)
+        # Invalid dict obligation required_authority must fail closed
+        g3_bad_req = ctrl.evaluate_g3(
+            evidence_records=[rec_low],
+            obligations=[
+                {
+                    "obligation_id": obl_shipped.obligation_id,
+                    "boundary": "bin.elf",
+                    "claim": "arm64 hardening",
+                    "required_authority": "invalid-authority-tier",
+                    "supporting_evidence": [ev_low],
+                    "status": "VERIFIED",
+                }
+            ],
+        )
+        self.assertFalse(g3_bad_req.passed)
+        # Trailing newline in evidence_id rejected at Gate G3
+        self.assertFalse(ctrl.evaluate_g3(evidence_id=ev_high + "\n").passed)
+
+        # 3. Mixed-authority resolved obligation ([ev_low, ev_high]) PASSES Gate G3
+        obl_resolved = ObligationRecord(
+            obligation_id=mint_obligation_id("bin.elf", "resolved after probe"),
+            boundary="bin.elf",
+            claim="resolved after probe",
+            required_authority="shipped-artifact",
+            supporting_evidence=[ev_low, ev_high],
+            status="VERIFIED",
+        )
+        g3_mixed = ctrl.evaluate_g3(
+            evidence_records=[rec_low, rec_high],
+            obligations=[obl_resolved],
+            empirical_claim=True,
+            required_authority="shipped-artifact",
+        )
+        self.assertTrue(g3_mixed.passed, g3_mixed.reasons)
+        # Obligations-only call collects supporting_evidence IDs cleanly
+        g3_obl_only = ctrl.evaluate_g3(obligations=[obl_resolved])
+        self.assertTrue(g3_obl_only.passed, g3_obl_only.reasons)
+
+        # 4. Gate G1 bogus truncation marker & Gate G2 symlinked parent directory rejection
+        bogus_trunc = (
+            ("A" * 8192)
+            + "\n...[OUTPUT TRUNCATED: Exceeded 16KB limit; see ev_123]...\n"
+            + ("B" * 8250)
+        )
+        self.assertFalse(
+            ctrl.evaluate_g1(messages=[Message(role="tool", content=bogus_trunc)]).passed
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            real_sub = Path(tmp) / "real_dir"
+            real_sub.mkdir()
+            elf_path = real_sub / "prog.elf"
+            elf_path.write_bytes(b"\x7fELF")
+            sym_sub = Path(tmp) / "sym_dir"
+            os.symlink(real_sub, sym_sub)
+            via_parent_sym = str(sym_sub / "prog.elf")
+            self.assertFalse(
+                ctrl.evaluate_g2("inspect_elf_notes", rea_target_path=via_parent_sym).passed
+            )
+            self.assertTrue(
+                ctrl.evaluate_g2(
+                    "inspect_elf_notes",
+                    rea_target_path=os.path.realpath(via_parent_sym),
+                ).passed
+            )
+
+        # 5. Verdict immutability & Gate G4 coverage/bool-exit/blank-commit rejections
+        ctrl_seq = QualityGateController(is_termux=True)
+        ctrl_seq.evaluate_g0("Analyze target")
+        ctrl_seq.evaluate_g1(delta_tokens=0)
+        g2_failed = ctrl_seq.evaluate_g2("unregistered_x", tool_registered=False)
+        self.assertFalse(g2_failed.passed)
+        g2_failed.passed = True
+        ctrl_seq.latest_verdicts["G2"].passed = True
+        ctrl_seq.evaluate_g3(evidence_id=ev_high)
+        self.assertFalse(ctrl_seq.evaluate_g4(require_prior_gates=True).passed)
+
+        self.assertFalse(
+            ctrl.evaluate_g4(
+                coverage={
+                    "total": 100,
+                    "verified": 99,
+                    "pending": 0,
+                    "unknown": 0,
+                    "coverage_ratio": 0.99,
+                    "complete": True,
+                }
+            ).passed
+        )
+        self.assertFalse(ctrl.evaluate_g4(test_exit_code=False).passed)  # type: ignore[arg-type]
+        self.assertFalse(
+            ctrl.evaluate_g4(commit_message=f"feat(   ):    [ev:{ev_high}]").passed
+        )
+        self.assertFalse(
+            ctrl.evaluate_g4(commit_message=f"feat(mod): ok [ev:{ev_high}]\n").passed
+        )
 
 
 class TestWorkspacePackagingBaselineGitAndWorkboard(unittest.TestCase):
