@@ -1,0 +1,2993 @@
+"""Layer 4 REA Evidence Store, Deterministic Obligation Ledger, Taint Quarantine & Merkle Audit Chain."""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import hashlib
+import json
+import math
+import os
+import sqlite3
+import stat
+import weakref
+from collections.abc import Iterator, Mapping, Sequence
+from pathlib import Path
+from typing import Any, Optional, Union
+
+from .gates import QualityGateController
+from .schemas import (
+    validate_obligation_record,
+    validate_residual_unknown,
+    validate_retained_evidence_ref,
+)
+from .types import (
+    AUTHORITY_RANK,
+    CONFIDENCE_RANK,
+    EVIDENCE_ID_PATTERN,
+    EVIDENCE_ID_RE,
+    OBLIGATION_ID_PATTERN,
+    OBLIGATION_ID_RE,
+    SHA256_HEX_RE,
+    UNKNOWN_ID_PATTERN,
+    UNKNOWN_ID_RE,
+    VALID_AUTHORITIES,
+    VALID_CONFIDENCES,
+    VALID_UNKNOWN_STATUSES,
+    EvidenceRecord,
+    GateVerdict,
+    ObligationRecord,
+    ProvenanceLevel,
+    ResidualUnknown,
+    mint_obligation_id,
+    mint_unknown_id,
+    utc_now_iso,
+)
+
+__all__ = [
+    "EvidenceIntegrityError",
+    "EvidenceStore",
+    "ResidualUnknownMachine",
+    "ObligationLedger",
+    "AuditChainLogger",
+    "FactExtractor",
+]
+
+_GENESIS_HASH: str = "0" * 64
+_MAX_JSON_DEPTH: int = 200
+_MAX_JSON_EXPANDED_BYTES: int = 8_388_608
+_MAX_INT_BIT_LENGTH: int = 131_072
+_BIGINT_DIRECT_BITS: int = 10_000
+_BIGINT_CHUNK_BASE: int = 10**1000
+_MAX_VIEW_OFFSET: int = 1 << 62
+_MAX_VIEW_LIMIT: int = 500
+_MAX_FTS_LIMIT: int = 1000
+_MAX_LIST_LIMIT: int = 10_000
+_FILE_HASH_CHUNK_BYTES: int = 65_536
+
+
+class EvidenceIntegrityError(ValueError):
+    """Raised when stored cryptographic evidence or metadata fails SHA-256 verification."""
+
+
+def _safe_value_preview(value: Any) -> str:
+    """Format an arbitrary value safely without triggering >4300-digit integer conversion errors."""
+    if isinstance(value, bool):
+        return repr(value)
+    if isinstance(value, int) and abs(value).bit_length() > 1024:
+        sign = "-" if value < 0 else ""
+        return f"<{sign}int bit_length={abs(value).bit_length()}>"
+    try:
+        rendered = repr(value)
+    except Exception:
+        return f"<{type(value).__name__} object>"
+    return rendered if len(rendered) <= 160 else rendered[:157] + "..."
+
+
+def _require_strict_int(value: Any, field_name: str) -> int:
+    """Require a genuine Python int, strictly rejecting bool and float."""
+    if isinstance(value, (bool, float)) or not isinstance(value, int):
+        raise ValueError(
+            f"{field_name} must be an integer (not bool or float), got {_safe_value_preview(value)}"
+        )
+    return value
+
+
+def _ensure_utf8_str(
+    value: Any,
+    field_name: str,
+    *,
+    allow_empty: bool = False,
+    reject_nul: bool = True,
+) -> str:
+    """Validate that value is a UTF-8 encodable str (no lone surrogates)."""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"{field_name} must be a string, got {type(value).__name__}"
+        )
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"{field_name} contains invalid UTF-8 lone surrogate characters"
+        ) from exc
+    if reject_nul and "\x00" in value:
+        raise ValueError(f"{field_name} must not contain NUL bytes")
+    if not allow_empty and not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty string")
+    return value
+
+
+def _validate_fs_path_arg(raw_path: Any, field_name: str) -> str:
+    """Validate a filesystem path argument against None, bool, bytes, blank, surrogates, and NUL."""
+    if raw_path is None or isinstance(
+        raw_path, (bool, bytes, bytearray, memoryview)
+    ):
+        raise ValueError(
+            f"{field_name} must be a non-empty str or Path, got {type(raw_path).__name__}"
+        )
+    if not isinstance(raw_path, (str, os.PathLike)):
+        raise ValueError(
+            f"{field_name} must be a str or PathLike, got {type(raw_path).__name__}"
+        )
+    fsp = os.fspath(raw_path)
+    if isinstance(fsp, bytes):
+        raise ValueError(f"{field_name} must not be bytes")
+    return _ensure_utf8_str(fsp, field_name, allow_empty=False, reject_nul=True)
+
+
+def _sha256_file(path: str) -> str:
+    """Compute SHA-256 hex digest of a regular file in bounded 64KB chunks."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(_FILE_HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _format_canonical_int(value: int) -> bytes:
+    """Serialize arbitrarily large Python ints (up to _MAX_INT_BIT_LENGTH) without set_int_max_str_digits."""
+    if abs(value).bit_length() <= _BIGINT_DIRECT_BITS:
+        return str(value).encode("ascii")
+    neg = value < 0
+    mag = -value if neg else value
+    chunks: list[str] = []
+    while mag >= _BIGINT_CHUNK_BASE:
+        mag, rem = divmod(mag, _BIGINT_CHUNK_BASE)
+        chunks.append(f"{rem:01000d}")
+    chunks.append(str(mag))
+    chunks.reverse()
+    prefix = "-" if neg else ""
+    return (prefix + "".join(chunks)).encode("ascii")
+
+
+def _parse_canonical_int(num_str: str) -> int:
+    """Parse JSON integer strings (up to _MAX_INT_BIT_LENGTH bits) without set_int_max_str_digits."""
+    if len(num_str) <= 4000:
+        return int(num_str)
+    neg = num_str.startswith("-")
+    digits = num_str[1:] if neg else num_str
+    max_decimal_digits = int(_MAX_INT_BIT_LENGTH * 0.30103) + 4
+    if not digits or len(digits) > max_decimal_digits or not digits.isascii() or not digits.isdigit():
+        raise ValueError("JSON integer exceeds canonical bit-length limit")
+    acc = 0
+    step = 1000
+    rem = len(digits) % step
+    idx = 0
+    if rem:
+        acc = int(digits[:rem])
+        idx = rem
+    while idx < len(digits):
+        acc = acc * _BIGINT_CHUNK_BASE + int(digits[idx : idx + step])
+        idx += step
+    result = -acc if neg else acc
+    if abs(result).bit_length() > _MAX_INT_BIT_LENGTH:
+        raise ValueError("JSON integer exceeds canonical bit-length limit")
+    return result
+
+
+def _loads_canonical_json(raw_json: str) -> Any:
+    """Deserialize JSON text while supporting >4300-digit canonical integers."""
+    return json.loads(raw_json, parse_int=_parse_canonical_int)
+
+
+def canonical_json_bytes(obj: Any) -> bytes:
+    """Two-pass O(V + E) DAG-safe and >4300-digit-int-safe RFC 8259 canonical JSON encoder."""
+    pinned: list[Any] = []
+    active: set[int] = set()
+    memo_size: dict[int, tuple[int, int]] = {}
+    str_cache: dict[str, bytes] = {}
+
+    def _encode_str(text: str) -> bytes:
+        cached = str_cache.get(text)
+        if cached is not None:
+            return cached
+        try:
+            raw = json.dumps(text, ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "JSON string contains invalid UTF-8 lone surrogate"
+            ) from exc
+        if len(raw) > _MAX_JSON_EXPANDED_BYTES:
+            raise ValueError(
+                f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
+            )
+        if len(str_cache) < 4096:
+            str_cache[text] = raw
+        return raw
+
+    def _measure(node: Any, depth: int) -> tuple[int, int]:
+        if depth > _MAX_JSON_DEPTH:
+            raise ValueError(
+                f"Maximum JSON nesting depth ({_MAX_JSON_DEPTH}) exceeded"
+            )
+        if node is None:
+            return 4, 0
+        if isinstance(node, bool):
+            return (4 if node else 5), 0
+        if isinstance(node, int):
+            bits = abs(node).bit_length()
+            if bits > _MAX_INT_BIT_LENGTH:
+                raise ValueError(
+                    f"Integer exceeds {_MAX_INT_BIT_LENGTH}-bit canonical JSON limit: "
+                    f"{_safe_value_preview(node)}"
+                )
+            est = max(1, int(bits * 0.30103) + 2) + (1 if node < 0 else 0)
+            if est > _MAX_JSON_EXPANDED_BYTES:
+                raise ValueError(
+                    f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
+                )
+            return est, 0
+        if isinstance(node, float):
+            if not math.isfinite(node):
+                raise ValueError(
+                    f"Non-finite float {node!r} is not allowed in canonical JSON"
+                )
+            norm = 0.0 if node == 0.0 else node
+            return len(repr(norm)), 0
+        if isinstance(node, str):
+            return len(_encode_str(node)), 0
+
+        if isinstance(node, (list, tuple)):
+            oid = id(node)
+            if oid in active:
+                raise ValueError("Circular reference detected in JSON payload")
+            hit = memo_size.get(oid)
+            if hit is not None:
+                sz, sub_h = hit
+                if depth + sub_h > _MAX_JSON_DEPTH:
+                    raise ValueError(
+                        f"Maximum JSON nesting depth ({_MAX_JSON_DEPTH}) exceeded"
+                    )
+                return sz, sub_h
+            pinned.append(node)
+            active.add(oid)
+            total = 2
+            max_h = 0
+            for idx, item in enumerate(node):
+                if idx > 0:
+                    total += 1
+                csz, ch = _measure(item, depth + 1)
+                total += csz
+                if total > _MAX_JSON_EXPANDED_BYTES:
+                    raise ValueError(
+                        f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
+                    )
+                if ch + 1 > max_h:
+                    max_h = ch + 1
+            active.remove(oid)
+            memo_size[oid] = (total, max_h)
+            return total, max_h
+
+        if isinstance(node, Mapping):
+            oid = id(node)
+            if oid in active:
+                raise ValueError("Circular reference detected in JSON payload")
+            hit = memo_size.get(oid)
+            if hit is not None:
+                sz, sub_h = hit
+                if depth + sub_h > _MAX_JSON_DEPTH:
+                    raise ValueError(
+                        f"Maximum JSON nesting depth ({_MAX_JSON_DEPTH}) exceeded"
+                    )
+                return sz, sub_h
+            pinned.append(node)
+            active.add(oid)
+            total = 2
+            max_h = 0
+            seen_keys: set[str] = set()
+            for idx, (k, v) in enumerate(node.items()):
+                if not isinstance(k, str):
+                    raise ValueError(
+                        f"Canonical JSON object keys must be strings, got {type(k).__name__}"
+                    )
+                if k in seen_keys:
+                    raise ValueError(
+                        f"Duplicate key {k!r} detected in Mapping payload"
+                    )
+                seen_keys.add(k)
+                if idx > 0:
+                    total += 1
+                ksz = len(_encode_str(k))
+                vsz, vh = _measure(v, depth + 1)
+                total += ksz + 1 + vsz
+                if total > _MAX_JSON_EXPANDED_BYTES:
+                    raise ValueError(
+                        f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
+                    )
+                if vh + 1 > max_h:
+                    max_h = vh + 1
+            active.remove(oid)
+            memo_size[oid] = (total, max_h)
+            return total, max_h
+
+        raise TypeError(
+            f"Object of type {type(node).__name__} is not canonical JSON serializable"
+        )
+
+    _measure(obj, 0)
+
+    memo_bytes: dict[int, bytes] = {}
+
+    def _encode(node: Any) -> bytes:
+        if node is None:
+            return b"null"
+        if isinstance(node, bool):
+            return b"true" if node else b"false"
+        if isinstance(node, int):
+            return _format_canonical_int(node)
+        if isinstance(node, float):
+            if node == 0.0:
+                return b"0.0"
+            return json.dumps(node, allow_nan=False).encode("ascii")
+        if isinstance(node, str):
+            return _encode_str(node)
+        if isinstance(node, (list, tuple)):
+            oid = id(node)
+            cached = memo_bytes.get(oid)
+            if cached is not None:
+                return cached
+            encoded = b"[" + b",".join(_encode(item) for item in node) + b"]"
+            if len(encoded) > _MAX_JSON_EXPANDED_BYTES:
+                raise ValueError(
+                    f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
+                )
+            memo_bytes[oid] = encoded
+            return encoded
+        if isinstance(node, Mapping):
+            oid = id(node)
+            cached = memo_bytes.get(oid)
+            if cached is not None:
+                return cached
+            parts: list[bytes] = []
+            for k, v in sorted(node.items(), key=lambda kv: kv[0]):
+                parts.append(_encode_str(k) + b":" + _encode(v))
+            encoded = b"{" + b",".join(parts) + b"}"
+            if len(encoded) > _MAX_JSON_EXPANDED_BYTES:
+                raise ValueError(
+                    f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
+                )
+            memo_bytes[oid] = encoded
+            return encoded
+        raise TypeError(
+            f"Object of type {type(node).__name__} is not canonical JSON serializable"
+        )
+
+    result = _encode(obj)
+    if len(result) > _MAX_JSON_EXPANDED_BYTES:
+        raise ValueError(
+            f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
+        )
+    return result
+
+
+def _close_sqlite_quietly(conn: sqlite3.Connection) -> None:
+    """Close a SQLite connection safely during finalization without raising."""
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+class _SQLiteDatabase:
+    """Managed SQLite handle supporting WAL file-backed paths and persistent :memory: stores."""
+
+    def __init__(self, db_path: Union[str, Path]) -> None:
+        fsp = _validate_fs_path_arg(db_path, "db_path")
+        self._closed = False
+        if fsp == ":memory:":
+            self.is_memory = True
+            self.db_path: Union[str, Path] = ":memory:"
+            conn = sqlite3.connect(":memory:", isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            self._mem_conn: Optional[sqlite3.Connection] = conn
+            self._finalizer: Optional[weakref.finalize] = weakref.finalize(
+                self, _close_sqlite_quietly, conn
+            )
+        else:
+            self.is_memory = False
+            self._mem_conn = None
+            self._finalizer = None
+            try:
+                st_exists = os.path.exists(fsp)
+                if st_exists and os.path.isdir(fsp):
+                    raise ValueError(
+                        f"db_path must point to a SQLite file, not a directory: {fsp!r}"
+                    )
+                abs_p = Path(os.path.abspath(fsp))
+                abs_p.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise ValueError(f"Invalid SQLite db_path {fsp!r}: {exc}") from exc
+            self.db_path = abs_p
+            with self.connect() as conn:
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA synchronous = NORMAL")
+                conn.execute("PRAGMA foreign_keys = ON")
+
+    @contextlib.contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        if self._closed:
+            raise ValueError("SQLite database handle is closed")
+        if self.is_memory:
+            assert self._mem_conn is not None
+            yield self._mem_conn
+            return
+        with contextlib.closing(
+            sqlite3.connect(
+                str(self.db_path), timeout=30.0, isolation_level=None
+            )
+        ) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            yield conn
+
+    @contextlib.contextmanager
+    def write_tx(self) -> Iterator[sqlite3.Connection]:
+        with self.connect() as conn:
+            started_here = not conn.in_transaction
+            if started_here:
+                conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                if started_here and conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            else:
+                if started_here and conn.in_transaction:
+                    conn.execute("COMMIT")
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._finalizer is not None and self._finalizer.alive:
+            self._finalizer()
+        elif self._mem_conn is not None:
+            _close_sqlite_quietly(self._mem_conn)
+        self._mem_conn = None
+
+
+def _compile_fts5_match_query(query: str) -> Optional[str]:
+    """Compile arbitrary search text into double-quoted FTS5 phrase tokens (zero OperationalErrors)."""
+    if not isinstance(query, str):
+        raise ValueError(
+            f"FTS query must be a string, got {type(query).__name__}"
+        )
+    cleaned = (
+        query.replace("\x00", " ")
+        .encode("utf-8", errors="replace")
+        .decode("utf-8")
+    )
+    tokens = [
+        f'"{tok.replace(chr(34), chr(34) * 2)}"' for tok in cleaned.split()
+    ]
+    return " ".join(tokens) if tokens else None
+
+
+def _is_evidence_subject_fresh(rec: EvidenceRecord) -> bool:
+    """Verify on-disk realpath, regular-file mode, and SHA-256 freshness for an EvidenceRecord."""
+    has_subject = rec.subject_path is not None or "subject_sha256" in rec.metadata
+    if not has_subject:
+        return True
+    tracked = rec.metadata.get("tracked_abspath") or rec.subject_path
+    expected_real = rec.metadata.get("subject_realpath") or rec.subject_path
+    if not isinstance(tracked, str) or not tracked:
+        return False
+    if rec.metadata.get("subject_kind") == "dir" and "subject_sha256" not in rec.metadata:
+        try:
+            current_real = os.path.realpath(tracked, strict=True)
+            st = os.stat(current_real)
+            if not stat.S_ISDIR(st.st_mode):
+                return False
+            return not (isinstance(expected_real, str) and current_real != expected_real)
+        except OSError:
+            return False
+    expected_sha = rec.metadata.get("subject_sha256")
+    if not isinstance(expected_sha, str) or not SHA256_HEX_RE.match(expected_sha):
+        return False
+    try:
+        current_real = os.path.realpath(tracked, strict=True)
+        st = os.stat(current_real)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if isinstance(expected_real, str) and current_real != expected_real:
+            return False
+        return _sha256_file(current_real) == expected_sha
+    except OSError:
+        return False
+
+
+class EvidenceStore:
+    """SQLite WAL + FTS5 cryptographic Evidence Bundle store and Section 6.2 paged reader (F12)."""
+
+    def __init__(self, db_path: Union[str, Path] = ":memory:") -> None:
+        self._db = _SQLiteDatabase(db_path)
+        self.db_path: Union[str, Path] = self._db.db_path
+        self._closed = False
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._db.write_tx() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS evidence_bundles (
+                    evidence_id TEXT PRIMARY KEY,
+                    sha256 TEXT NOT NULL,
+                    self_addressed INTEGER NOT NULL DEFAULT 1,
+                    payload_kind TEXT NOT NULL,
+                    payload_blob BLOB NOT NULL,
+                    payload_text TEXT NOT NULL,
+                    byte_length INTEGER NOT NULL,
+                    authority TEXT NOT NULL,
+                    confidence TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    subject_path TEXT,
+                    created_at TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts USING fts5(
+                    evidence_id UNINDEXED,
+                    payload_text,
+                    operation,
+                    subject_path,
+                    tokenize = 'unicode61'
+                )
+                """
+            )
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._db.close()
+
+    def __enter__(self) -> "EvidenceStore":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise ValueError("EvidenceStore is closed")
+
+    @staticmethod
+    def _row_to_verified_record(row: sqlite3.Row) -> EvidenceRecord:
+        raw_blob = row["payload_blob"]
+        if not isinstance(raw_blob, (bytes, bytearray, memoryview)):
+            raise EvidenceIntegrityError(
+                f"Corrupted payload_blob type for {row['evidence_id']!r}"
+            )
+        blob = bytes(raw_blob)
+        stored_sha = row["sha256"]
+        if not isinstance(stored_sha, str) or not SHA256_HEX_RE.match(stored_sha):
+            raise EvidenceIntegrityError(
+                f"Corrupted sha256 digest column for {row['evidence_id']!r}"
+            )
+        actual_sha = hashlib.sha256(blob).hexdigest()
+        if actual_sha != stored_sha:
+            raise EvidenceIntegrityError(
+                f"Evidence bundle SHA-256 mismatch for {row['evidence_id']!r}: "
+                f"expected {stored_sha}, computed {actual_sha}"
+            )
+        stored_len = row["byte_length"]
+        if (
+            isinstance(stored_len, bool)
+            or not isinstance(stored_len, int)
+            or stored_len != len(blob)
+        ):
+            raise EvidenceIntegrityError(
+                f"Evidence bundle byte_length mismatch for {row['evidence_id']!r}: "
+                f"stored {stored_len!r}, actual {len(blob)}"
+            )
+
+        kind = row["payload_kind"]
+        if kind in ("str", "dict"):
+            try:
+                expected_text = blob.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise EvidenceIntegrityError(
+                    f"Corrupted UTF-8 payload_blob for {row['evidence_id']!r}"
+                ) from exc
+        elif kind == "bytes":
+            expected_text = blob.decode("utf-8", errors="replace")
+        else:
+            raise EvidenceIntegrityError(
+                f"Unknown payload_kind {kind!r} for {row['evidence_id']!r}"
+            )
+
+        if row["payload_text"] != expected_text:
+            raise EvidenceIntegrityError(
+                f"Tampered payload_text column detected for {row['evidence_id']!r}"
+            )
+
+        self_addr = row["self_addressed"]
+        if self_addr not in (0, 1):
+            raise EvidenceIntegrityError(
+                f"Invalid self_addressed flag {self_addr!r} for {row['evidence_id']!r}"
+            )
+        if self_addr == 1 and row["evidence_id"] != f"ev_{actual_sha}":
+            raise EvidenceIntegrityError(
+                f"Self-addressed evidence_id mismatch: {row['evidence_id']!r} != 'ev_{actual_sha}'"
+            )
+
+        raw_meta_json = row["metadata_json"]
+        if not isinstance(raw_meta_json, str):
+            raise EvidenceIntegrityError(
+                f"Corrupted metadata_json for {row['evidence_id']!r}"
+            )
+        try:
+            parsed_meta = _loads_canonical_json(raw_meta_json)
+        except Exception as exc:
+            raise EvidenceIntegrityError(
+                f"Invalid JSON in metadata_json for {row['evidence_id']!r}"
+            ) from exc
+        if not isinstance(parsed_meta, dict):
+            raise EvidenceIntegrityError(
+                f"metadata_json must decode to an object for {row['evidence_id']!r}"
+            )
+
+        try:
+            return EvidenceRecord(
+                evidence_id=row["evidence_id"],
+                sha256=actual_sha,
+                authority=row["authority"],
+                confidence=row["confidence"],
+                operation=row["operation"],
+                subject_path=row["subject_path"],
+                payload_text=expected_text,
+                byte_length=len(blob),
+                created_at=row["created_at"],
+                metadata=parsed_meta,
+            )
+        except ValueError as exc:
+            raise EvidenceIntegrityError(
+                f"Tampered EvidenceRecord fields for {row['evidence_id']!r}: {exc}"
+            ) from exc
+
+    def record_evidence(
+        self,
+        payload: Union[bytes, bytearray, memoryview, str, Mapping[str, Any]],
+        authority: str = "shipped-artifact",
+        confidence: str = "observed",
+        evidence_id: Optional[str] = None,
+        subject_path: Optional[Union[str, Path]] = None,
+        operation: str = "generic",
+        metadata: Optional[Mapping[str, Any]] = None,
+    ) -> EvidenceRecord:
+        self._ensure_open()
+
+        if not isinstance(authority, str) or authority not in AUTHORITY_RANK:
+            raise ValueError(
+                f"Invalid authority {_safe_value_preview(authority)}; expected one of {VALID_AUTHORITIES}"
+            )
+        if not isinstance(confidence, str) or confidence not in CONFIDENCE_RANK:
+            raise ValueError(
+                f"Invalid confidence {_safe_value_preview(confidence)}; expected one of {VALID_CONFIDENCES}"
+            )
+        clean_op = _ensure_utf8_str(
+            operation, "operation", allow_empty=False, reject_nul=True
+        )
+
+        if metadata is None:
+            meta_dict: dict[str, Any] = {}
+        elif not isinstance(metadata, Mapping):
+            raise ValueError(
+                f"metadata must be a mapping, got {type(metadata).__name__}"
+            )
+        else:
+            canonical_meta_probe = canonical_json_bytes(metadata)
+            meta_dict = _loads_canonical_json(canonical_meta_probe.decode("utf-8"))
+
+        envelope_ev_id: Optional[str] = None
+        if isinstance(payload, (bytes, bytearray, memoryview)):
+            payload_blob = bytes(payload)
+            payload_text = payload_blob.decode("utf-8", errors="replace")
+            payload_kind = "bytes"
+        elif isinstance(payload, str):
+            _ensure_utf8_str(
+                payload, "payload", allow_empty=True, reject_nul=False
+            )
+            payload_blob = payload.encode("utf-8")
+            payload_text = payload
+            payload_kind = "str"
+        elif isinstance(payload, Mapping):
+            payload_blob = canonical_json_bytes(payload)
+            payload_text = payload_blob.decode("utf-8")
+            payload_kind = "dict"
+            cand = payload.get("evidence_id")
+            if cand is None and isinstance(
+                payload.get("structuredContent"), Mapping
+            ):
+                cand = payload["structuredContent"].get("evidence_id")
+            if isinstance(cand, str) and EVIDENCE_ID_RE.match(cand):
+                envelope_ev_id = cand
+        else:
+            raise TypeError(
+                f"payload must be bytes, str, or Mapping, got {type(payload).__name__}"
+            )
+
+        sha256 = hashlib.sha256(payload_blob).hexdigest()
+
+        if evidence_id is not None:
+            if not isinstance(evidence_id, str) or not EVIDENCE_ID_RE.match(
+                evidence_id
+            ):
+                raise ValueError(
+                    f"Invalid evidence_id {_safe_value_preview(evidence_id)}; expected {EVIDENCE_ID_PATTERN}"
+                )
+            resolved_ev_id = evidence_id
+            self_addressed = 1 if resolved_ev_id == f"ev_{sha256}" else 0
+        elif envelope_ev_id is not None:
+            resolved_ev_id = envelope_ev_id
+            self_addressed = 1 if resolved_ev_id == f"ev_{sha256}" else 0
+        else:
+            resolved_ev_id = f"ev_{sha256}"
+            self_addressed = 1
+
+        resolved_subject_path: Optional[str] = None
+        if subject_path is not None:
+            for reserved_key in (
+                "tracked_abspath",
+                "subject_realpath",
+                "subject_kind",
+                "subject_sha256",
+            ):
+                meta_dict.pop(reserved_key, None)
+            fsp = _validate_fs_path_arg(subject_path, "subject_path")
+            tracked_abspath = os.path.abspath(fsp)
+            try:
+                st = os.stat(fsp)
+            except FileNotFoundError:
+                resolved_subject_path = os.path.realpath(fsp)
+                meta_dict["tracked_abspath"] = tracked_abspath
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(
+                        f"Symlink loop detected in subject_path: {fsp!r}"
+                    ) from exc
+                if isinstance(exc, PermissionError):
+                    resolved_subject_path = os.path.realpath(fsp)
+                    meta_dict["tracked_abspath"] = tracked_abspath
+                else:
+                    raise ValueError(
+                        f"Invalid subject_path {fsp!r}: {exc}"
+                    ) from exc
+            else:
+                real_p = os.path.realpath(fsp, strict=True)
+                resolved_subject_path = real_p
+                meta_dict["tracked_abspath"] = tracked_abspath
+                meta_dict["subject_realpath"] = real_p
+                if stat.S_ISREG(st.st_mode):
+                    meta_dict["subject_kind"] = "file"
+                    try:
+                        meta_dict["subject_sha256"] = _sha256_file(real_p)
+                    except PermissionError:
+                        pass
+                elif stat.S_ISDIR(st.st_mode):
+                    meta_dict["subject_kind"] = "dir"
+
+        meta_json = canonical_json_bytes(meta_dict).decode("utf-8")
+        created_at = utc_now_iso()
+
+        with self._db.write_tx() as conn:
+            existing = conn.execute(
+                "SELECT * FROM evidence_bundles WHERE evidence_id = ?",
+                (resolved_ev_id,),
+            ).fetchone()
+            if existing is not None:
+                verified_existing = self._row_to_verified_record(existing)
+                if (
+                    bytes(existing["payload_blob"]) != payload_blob
+                    or existing["sha256"] != sha256
+                    or existing["authority"] != authority
+                    or existing["confidence"] != confidence
+                ):
+                    raise ValueError(
+                        f"Conflicting payload or authority for existing evidence_id {resolved_ev_id!r}"
+                    )
+                return verified_existing
+
+            conn.execute(
+                """
+                INSERT INTO evidence_bundles (
+                    evidence_id, sha256, self_addressed, payload_kind,
+                    payload_blob, payload_text, byte_length, authority,
+                    confidence, operation, subject_path, created_at, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    resolved_ev_id,
+                    sha256,
+                    self_addressed,
+                    payload_kind,
+                    sqlite3.Binary(payload_blob),
+                    payload_text,
+                    len(payload_blob),
+                    authority,
+                    confidence,
+                    clean_op,
+                    resolved_subject_path,
+                    created_at,
+                    meta_json,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO evidence_fts (evidence_id, payload_text, operation, subject_path)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    resolved_ev_id,
+                    payload_text,
+                    clean_op,
+                    resolved_subject_path or "",
+                ),
+            )
+
+        return EvidenceRecord(
+            evidence_id=resolved_ev_id,
+            sha256=sha256,
+            authority=authority,
+            confidence=confidence,
+            operation=clean_op,
+            subject_path=resolved_subject_path,
+            payload_text=payload_text,
+            byte_length=len(payload_blob),
+            created_at=created_at,
+            metadata=meta_dict,
+        )
+
+    def get_evidence(self, evidence_id: str) -> Optional[EvidenceRecord]:
+        self._ensure_open()
+        if not isinstance(evidence_id, str) or not EVIDENCE_ID_RE.match(
+            evidence_id
+        ):
+            raise ValueError(
+                f"Invalid evidence_id {_safe_value_preview(evidence_id)}; expected {EVIDENCE_ID_PATTERN}"
+            )
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM evidence_bundles WHERE evidence_id = ?",
+                (evidence_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_verified_record(row)
+
+    def list_evidence(self, limit: int = 100) -> list[EvidenceRecord]:
+        self._ensure_open()
+        clean_limit = _require_strict_int(limit, "limit")
+        if clean_limit < 1 or clean_limit > _MAX_LIST_LIMIT:
+            raise ValueError(
+                f"limit must be in 1..{_MAX_LIST_LIMIT}, got {_safe_value_preview(clean_limit)}"
+            )
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM evidence_bundles ORDER BY rowid ASC LIMIT ?",
+                (clean_limit,),
+            ).fetchall()
+        return [self._row_to_verified_record(row) for row in rows]
+
+    def read_retained_view(self, ref: dict[str, Any]) -> dict[str, Any]:
+        self._ensure_open()
+        if not isinstance(ref, dict):
+            raise ValueError(
+                f"retained-evidence ref must be a dict, got {type(ref).__name__}"
+            )
+        if "view_offset" in ref:
+            _require_strict_int(ref["view_offset"], "view_offset")
+        if "view_limit" in ref:
+            _require_strict_int(ref["view_limit"], "view_limit")
+
+        valid, errors = validate_retained_evidence_ref(ref)
+        if not valid:
+            raise ValueError(
+                f"Invalid retained-evidence reference: {'; '.join(errors)}"
+            )
+
+        view_offset = _require_strict_int(
+            ref.get("view_offset", 0), "view_offset"
+        )
+        view_limit = _require_strict_int(
+            ref.get("view_limit", 200), "view_limit"
+        )
+        if view_offset < 0 or view_offset > _MAX_VIEW_OFFSET:
+            raise ValueError(
+                f"view_offset must be in 0..{_MAX_VIEW_OFFSET}, got {_safe_value_preview(view_offset)}"
+            )
+        if view_limit < 1 or view_limit > _MAX_VIEW_LIMIT:
+            raise ValueError(
+                f"view_limit must be in 1..{_MAX_VIEW_LIMIT}, got {_safe_value_preview(view_limit)}"
+            )
+
+        rec = self.get_evidence(ref["evidence_id"])
+        if rec is None:
+            raise ValueError(
+                f"Evidence bundle not found in EvidenceStore: {ref['evidence_id']!r}"
+            )
+        if ref["authority"] != rec.authority:
+            raise ValueError(
+                f"Retained-evidence authority spoofing mismatch: "
+                f"pointer has {ref['authority']!r}, stored bundle has {rec.authority!r}"
+            )
+        if ref["confidence"] != rec.confidence:
+            raise ValueError(
+                f"Retained-evidence confidence spoofing mismatch: "
+                f"pointer has {ref['confidence']!r}, stored bundle has {rec.confidence!r}"
+            )
+
+        all_lines = rec.payload_text.splitlines()
+        total_lines = len(all_lines)
+        if view_offset >= total_lines:
+            sliced: list[str] = []
+        else:
+            sliced = all_lines[view_offset : view_offset + view_limit]
+        joined_text = "\n".join(sliced)
+        has_more = (view_offset + len(sliced)) < total_lines
+
+        return {
+            "kind": "retained-evidence",
+            "evidence_id": rec.evidence_id,
+            "sha256": rec.sha256,
+            "authority": rec.authority,
+            "confidence": rec.confidence,
+            "lines": sliced,
+            "text": joined_text,
+            "content": joined_text,
+            "view_offset": view_offset,
+            "view_limit": view_limit,
+            "line_count": len(sliced),
+            "total_lines": total_lines,
+            "has_more": has_more,
+        }
+
+    def search_fts(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
+        self._ensure_open()
+        if not isinstance(query, str):
+            raise ValueError(
+                f"query must be a string, got {type(query).__name__}"
+            )
+        clean_limit = _require_strict_int(limit, "limit")
+        if clean_limit < 1 or clean_limit > _MAX_FTS_LIMIT:
+            raise ValueError(
+                f"limit must be in 1..{_MAX_FTS_LIMIT}, got {_safe_value_preview(clean_limit)}"
+            )
+
+        compiled = _compile_fts5_match_query(query)
+        if compiled is None:
+            return []
+
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    b.*,
+                    snippet(evidence_fts, 1, '[', ']', '...', 16) AS fts_snippet,
+                    bm25(evidence_fts) AS fts_rank
+                FROM evidence_fts
+                JOIN evidence_bundles AS b ON b.evidence_id = evidence_fts.evidence_id
+                WHERE evidence_fts MATCH ?
+                ORDER BY fts_rank ASC, b.evidence_id ASC
+                LIMIT ?
+                """,
+                (compiled, clean_limit),
+            ).fetchall()
+
+        hits: list[dict[str, Any]] = []
+        for row in rows:
+            rec = self._row_to_verified_record(row)
+            hits.append(
+                {
+                    "evidence_id": rec.evidence_id,
+                    "sha256": rec.sha256,
+                    "authority": rec.authority,
+                    "confidence": rec.confidence,
+                    "operation": rec.operation,
+                    "subject_path": rec.subject_path,
+                    "byte_length": rec.byte_length,
+                    "created_at": rec.created_at,
+                    "snippet": str(row["fts_snippet"] or ""),
+                    "rank": float(row["fts_rank"]),
+                }
+            )
+        return hits
+
+
+class ResidualUnknownMachine:
+    """Explicit fail-closed Residual Unknown state machine (`unk_[a-f0-9]{64}`, F14)."""
+
+    def __init__(
+        self,
+        db_path: Union[str, Path] = ":memory:",
+        evidence_store: Optional[EvidenceStore] = None,
+        *,
+        _shared_db: Optional[_SQLiteDatabase] = None,
+    ) -> None:
+        if evidence_store is not None and not isinstance(
+            evidence_store, EvidenceStore
+        ):
+            raise TypeError(
+                f"evidence_store must be an EvidenceStore or None, got {type(evidence_store).__name__}"
+            )
+        self.evidence_store = evidence_store
+        if _shared_db is not None:
+            self._db = _shared_db
+            self._owns_db = False
+        else:
+            self._db = _SQLiteDatabase(db_path)
+            self._owns_db = True
+        self.db_path: Union[str, Path] = self._db.db_path
+        self._closed = False
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._db.write_tx() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS residual_unknowns (
+                    unknown_id TEXT PRIMARY KEY,
+                    obligation_id TEXT NOT NULL,
+                    boundary TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    recommended_probe TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    resolved_by_evidence TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_residual_unknowns_obligation
+                ON residual_unknowns(obligation_id)
+                """
+            )
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            if self._owns_db:
+                self._db.close()
+
+    def __enter__(self) -> "ResidualUnknownMachine":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise ValueError("ResidualUnknownMachine is closed")
+
+    @staticmethod
+    def _emit_verified_dict(unk: ResidualUnknown) -> dict[str, Any]:
+        payload = unk.to_dict()
+        valid, errors = validate_residual_unknown(payload)
+        if not valid:
+            raise ValueError(
+                f"ResidualUnknown failed Section 6.3 schema validation: {'; '.join(errors)}"
+            )
+        return payload
+
+    @classmethod
+    def _row_to_dict(cls, row: sqlite3.Row) -> dict[str, Any]:
+        unk = ResidualUnknown(
+            unknown_id=row["unknown_id"],
+            obligation_id=row["obligation_id"],
+            boundary=row["boundary"],
+            reason=row["reason"],
+            recommended_probe=row["recommended_probe"],
+            status=row["status"],
+            resolved_by_evidence=row["resolved_by_evidence"],
+        )
+        return cls._emit_verified_dict(unk)
+
+    def record_unknown(
+        self,
+        obligation_id: str,
+        boundary: str,
+        reason: str = "missing_evidence",
+        recommended_probe: str = "ExplorerSubagent",
+        unknown_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        self._ensure_open()
+        if not isinstance(obligation_id, str) or not OBLIGATION_ID_RE.match(
+            obligation_id
+        ):
+            raise ValueError(
+                f"Invalid obligation_id {_safe_value_preview(obligation_id)}; expected {OBLIGATION_ID_PATTERN}"
+            )
+        clean_boundary = _ensure_utf8_str(
+            boundary, "boundary", allow_empty=False, reject_nul=True
+        ).strip()
+        clean_reason = _ensure_utf8_str(
+            reason, "reason", allow_empty=False, reject_nul=True
+        ).strip()
+        clean_probe = _ensure_utf8_str(
+            recommended_probe,
+            "recommended_probe",
+            allow_empty=False,
+            reject_nul=True,
+        ).strip()
+
+        if unknown_id is None:
+            unk_id = mint_unknown_id(obligation_id, clean_boundary, clean_reason)
+        else:
+            if not isinstance(unknown_id, str) or not UNKNOWN_ID_RE.match(
+                unknown_id
+            ):
+                raise ValueError(
+                    f"Invalid unknown_id {_safe_value_preview(unknown_id)}; expected {UNKNOWN_ID_PATTERN}"
+                )
+            unk_id = unknown_id
+
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            existing = conn.execute(
+                "SELECT * FROM residual_unknowns WHERE unknown_id = ?",
+                (unk_id,),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["obligation_id"] != obligation_id
+                    or existing["boundary"] != clean_boundary
+                    or existing["reason"] != clean_reason
+                ):
+                    raise ValueError(
+                        f"Conflicting ResidualUnknown definition for {unk_id!r}"
+                    )
+                next_status = (
+                    "PROBING" if existing["status"] == "PROBING" else "OPEN"
+                )
+                unk = ResidualUnknown(
+                    unknown_id=unk_id,
+                    obligation_id=obligation_id,
+                    boundary=clean_boundary,
+                    reason=clean_reason,
+                    recommended_probe=clean_probe,
+                    status=next_status,
+                    resolved_by_evidence=None,
+                )
+                verified_dict = self._emit_verified_dict(unk)
+                conn.execute(
+                    """
+                    UPDATE residual_unknowns
+                    SET recommended_probe = ?, status = ?, resolved_by_evidence = NULL, updated_at = ?
+                    WHERE unknown_id = ?
+                    """,
+                    (clean_probe, next_status, now, unk_id),
+                )
+                return verified_dict
+
+            unk = ResidualUnknown(
+                unknown_id=unk_id,
+                obligation_id=obligation_id,
+                boundary=clean_boundary,
+                reason=clean_reason,
+                recommended_probe=clean_probe,
+                status="OPEN",
+                resolved_by_evidence=None,
+            )
+            verified_dict = self._emit_verified_dict(unk)
+            conn.execute(
+                """
+                INSERT INTO residual_unknowns (
+                    unknown_id, obligation_id, boundary, reason,
+                    recommended_probe, status, resolved_by_evidence, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                """,
+                (
+                    unk_id,
+                    obligation_id,
+                    clean_boundary,
+                    clean_reason,
+                    clean_probe,
+                    "OPEN",
+                    now,
+                    now,
+                ),
+            )
+            return verified_dict
+
+    def get_unknown(self, unknown_id: str) -> Optional[dict[str, Any]]:
+        self._ensure_open()
+        if not isinstance(unknown_id, str) or not UNKNOWN_ID_RE.match(
+            unknown_id
+        ):
+            raise ValueError(
+                f"Invalid unknown_id {_safe_value_preview(unknown_id)}; expected {UNKNOWN_ID_PATTERN}"
+            )
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM residual_unknowns WHERE unknown_id = ?",
+                (unknown_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_dict(row)
+
+    def list_unknowns(
+        self,
+        status: Optional[str] = None,
+        obligation_id: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        self._ensure_open()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            if not isinstance(status, str):
+                raise ValueError("status filter must be a string")
+            norm_st = status.strip().upper()
+            if norm_st not in VALID_UNKNOWN_STATUSES:
+                raise ValueError(
+                    f"Invalid status filter {status!r}; expected one of {VALID_UNKNOWN_STATUSES}"
+                )
+            clauses.append("status = ?")
+            params.append(norm_st)
+        if obligation_id is not None:
+            if not isinstance(obligation_id, str) or not OBLIGATION_ID_RE.match(
+                obligation_id
+            ):
+                raise ValueError(
+                    f"Invalid obligation_id filter {_safe_value_preview(obligation_id)}"
+                )
+            clauses.append("obligation_id = ?")
+            params.append(obligation_id)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM residual_unknowns {where_sql} ORDER BY created_at ASC, unknown_id ASC",
+                tuple(params),
+            ).fetchall()
+        return [self._row_to_dict(row) for row in rows]
+
+    def mark_probing(
+        self, unknown_id: str, recommended_probe: Optional[str] = None
+    ) -> dict[str, Any]:
+        self._ensure_open()
+        if not isinstance(unknown_id, str) or not UNKNOWN_ID_RE.match(
+            unknown_id
+        ):
+            raise ValueError(
+                f"Invalid unknown_id {_safe_value_preview(unknown_id)}; expected {UNKNOWN_ID_PATTERN}"
+            )
+        clean_probe: Optional[str] = None
+        if recommended_probe is not None:
+            clean_probe = _ensure_utf8_str(
+                recommended_probe,
+                "recommended_probe",
+                allow_empty=False,
+                reject_nul=True,
+            ).strip()
+
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM residual_unknowns WHERE unknown_id = ?",
+                (unknown_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Unknown unknown_id {unknown_id!r}")
+            if row["status"] == "RESOLVED":
+                raise ValueError(
+                    f"Cannot mark RESOLVED ResidualUnknown {unknown_id!r} as PROBING"
+                )
+            probe_val = (
+                clean_probe
+                if clean_probe is not None
+                else row["recommended_probe"]
+            )
+            unk = ResidualUnknown(
+                unknown_id=unknown_id,
+                obligation_id=row["obligation_id"],
+                boundary=row["boundary"],
+                reason=row["reason"],
+                recommended_probe=probe_val,
+                status="PROBING",
+                resolved_by_evidence=None,
+            )
+            verified_dict = self._emit_verified_dict(unk)
+            conn.execute(
+                """
+                UPDATE residual_unknowns
+                SET status = 'PROBING', recommended_probe = ?, resolved_by_evidence = NULL, updated_at = ?
+                WHERE unknown_id = ?
+                """,
+                (probe_val, now, unknown_id),
+            )
+            return verified_dict
+
+    def _force_resolve_for_verified_obligation(
+        self, obligation_id: str, evidence_id: str, preferred_unknown_id: Optional[str] = None, preferred_ev_id: Optional[str] = None
+    ) -> None:
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            rows = conn.execute(
+                "SELECT * FROM residual_unknowns WHERE obligation_id = ? AND status != 'RESOLVED'",
+                (obligation_id,),
+            ).fetchall()
+            for row in rows:
+                uid = row["unknown_id"]
+                ev_used = (
+                    preferred_ev_id
+                    if (preferred_unknown_id == uid and preferred_ev_id is not None)
+                    else evidence_id
+                )
+                unk = ResidualUnknown(
+                    unknown_id=uid,
+                    obligation_id=row["obligation_id"],
+                    boundary=row["boundary"],
+                    reason=row["reason"],
+                    recommended_probe=row["recommended_probe"],
+                    status="RESOLVED",
+                    resolved_by_evidence=ev_used,
+                )
+                self._emit_verified_dict(unk)
+                conn.execute(
+                    """
+                    UPDATE residual_unknowns
+                    SET status = 'RESOLVED', resolved_by_evidence = ?, updated_at = ?
+                    WHERE unknown_id = ?
+                    """,
+                    (ev_used, now, uid),
+                )
+
+    def resolve_unknown(
+        self, unknown_id: str, evidence_id: str
+    ) -> dict[str, Any]:
+        self._ensure_open()
+        if not isinstance(unknown_id, str) or not UNKNOWN_ID_RE.match(
+            unknown_id
+        ):
+            raise ValueError(
+                f"Invalid unknown_id {_safe_value_preview(unknown_id)}; expected {UNKNOWN_ID_PATTERN}"
+            )
+        if not isinstance(evidence_id, str) or not EVIDENCE_ID_RE.match(
+            evidence_id
+        ):
+            raise ValueError(
+                f"Invalid evidence_id {_safe_value_preview(evidence_id)}; expected {EVIDENCE_ID_PATTERN}"
+            )
+
+        with self._db.connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM residual_unknowns WHERE unknown_id = ?",
+                (unknown_id,),
+            ).fetchone()
+        if existing is None:
+            raise ValueError(f"Unknown unknown_id {unknown_id!r}")
+        if existing["status"] == "RESOLVED":
+            raise ValueError(
+                f"ResidualUnknown {unknown_id!r} is already RESOLVED"
+            )
+
+        if self.evidence_store is not None:
+            rec = self.evidence_store.get_evidence(evidence_id)
+            if rec is None:
+                raise ValueError(
+                    f"Evidence bundle {evidence_id!r} not found in EvidenceStore"
+                )
+            if (
+                not _is_evidence_subject_fresh(rec)
+                or rec.metadata.get("contradiction") is True
+                or rec.metadata.get("tool_failure") is True
+                or AUTHORITY_RANK[rec.authority]
+                <= AUTHORITY_RANK["analyst-inference"]
+            ):
+                return self._row_to_dict(existing)
+
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM residual_unknowns WHERE unknown_id = ?",
+                (unknown_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Unknown unknown_id {unknown_id!r}")
+            if row["status"] == "RESOLVED":
+                raise ValueError(
+                    f"ResidualUnknown {unknown_id!r} is already RESOLVED"
+                )
+            unk = ResidualUnknown(
+                unknown_id=unknown_id,
+                obligation_id=row["obligation_id"],
+                boundary=row["boundary"],
+                reason=row["reason"],
+                recommended_probe=row["recommended_probe"],
+                status="RESOLVED",
+                resolved_by_evidence=evidence_id,
+            )
+            verified_dict = self._emit_verified_dict(unk)
+            conn.execute(
+                """
+                UPDATE residual_unknowns
+                SET status = 'RESOLVED', resolved_by_evidence = ?, updated_at = ?
+                WHERE unknown_id = ?
+                """,
+                (evidence_id, now, unknown_id),
+            )
+            return verified_dict
+
+
+class ObligationLedger:
+    """Deterministic Reconstruction Obligation Ledger & Stale-Hash Gate G3 Evaluator (F13, F14)."""
+
+    def __init__(
+        self,
+        evidence_store: EvidenceStore,
+        db_path: Optional[Union[str, Path]] = None,
+        unknown_machine: Optional[ResidualUnknownMachine] = None,
+        gate_controller: Optional[QualityGateController] = None,
+    ) -> None:
+        if not isinstance(evidence_store, EvidenceStore):
+            raise TypeError(
+                f"evidence_store must be an EvidenceStore, got {type(evidence_store).__name__}"
+            )
+        if gate_controller is not None and not isinstance(
+            gate_controller, QualityGateController
+        ):
+            raise TypeError(
+                f"gate_controller must be a QualityGateController, got {type(gate_controller).__name__}"
+            )
+        self.evidence_store = evidence_store
+        self._gate = (
+            gate_controller
+            if gate_controller is not None
+            else QualityGateController()
+        )
+
+        if db_path is None:
+            if evidence_store._db.is_memory:
+                self._db = evidence_store._db
+                self._owns_db = False
+            else:
+                self._db = _SQLiteDatabase(evidence_store.db_path)
+                self._owns_db = True
+        else:
+            self._db = _SQLiteDatabase(db_path)
+            self._owns_db = True
+
+        self.db_path: Union[str, Path] = self._db.db_path
+        if unknown_machine is not None:
+            if not isinstance(unknown_machine, ResidualUnknownMachine):
+                raise TypeError(
+                    f"unknown_machine must be a ResidualUnknownMachine, got {type(unknown_machine).__name__}"
+                )
+            self.unknown_machine = unknown_machine
+            self._owns_unknown_machine = False
+        else:
+            self.unknown_machine = ResidualUnknownMachine(
+                db_path=self.db_path,
+                evidence_store=evidence_store,
+                _shared_db=self._db,
+            )
+            self._owns_unknown_machine = True
+
+        self._closed = False
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._db.write_tx() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS obligations (
+                    obligation_id TEXT PRIMARY KEY,
+                    boundary TEXT NOT NULL,
+                    claim TEXT NOT NULL,
+                    required_authority TEXT NOT NULL,
+                    supporting_evidence_json TEXT NOT NULL,
+                    residual_unknowns_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    artifact_path TEXT,
+                    artifact_sha256 TEXT,
+                    tracked_abspath TEXT,
+                    baseline_realpath TEXT,
+                    empirical INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            if self._owns_unknown_machine:
+                self.unknown_machine.close()
+            if self._owns_db:
+                self._db.close()
+
+    def __enter__(self) -> "ObligationLedger":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise ValueError("ObligationLedger is closed")
+
+    @staticmethod
+    def _emit_verified_obligation_dict(obl: ObligationRecord) -> dict[str, Any]:
+        payload = obl.to_dict()
+        valid, errors = validate_obligation_record(payload)
+        if not valid:
+            raise ValueError(
+                f"ObligationRecord failed Section 6.3 schema validation: {'; '.join(errors)}"
+            )
+        return payload
+
+    @classmethod
+    def _row_to_record(cls, row: sqlite3.Row) -> ObligationRecord:
+        sup_ev = json.loads(row["supporting_evidence_json"])
+        res_unk = json.loads(row["residual_unknowns_json"])
+        return ObligationRecord(
+            obligation_id=row["obligation_id"],
+            boundary=row["boundary"],
+            claim=row["claim"],
+            required_authority=row["required_authority"],
+            supporting_evidence=sup_ev,
+            residual_unknowns=res_unk,
+            status=row["status"],
+            artifact_path=row["artifact_path"],
+            artifact_sha256=row["artifact_sha256"],
+        )
+
+    def build_obligation(
+        self,
+        boundary: str,
+        claim: str,
+        required_authority: str = "shipped-artifact",
+        obligation_id: Optional[str] = None,
+        artifact_path: Optional[Union[str, Path]] = None,
+        *,
+        empirical: bool = True,
+    ) -> dict[str, Any]:
+        self._ensure_open()
+        if not isinstance(empirical, bool):
+            raise ValueError(
+                f"empirical must be a bool, got {type(empirical).__name__}"
+            )
+        clean_boundary = _ensure_utf8_str(
+            boundary, "boundary", allow_empty=False, reject_nul=True
+        ).strip()
+        clean_claim = _ensure_utf8_str(
+            claim, "claim", allow_empty=False, reject_nul=True
+        ).strip()
+        if (
+            not isinstance(required_authority, str)
+            or required_authority not in AUTHORITY_RANK
+        ):
+            raise ValueError(
+                f"Invalid required_authority {_safe_value_preview(required_authority)}; "
+                f"expected one of {VALID_AUTHORITIES}"
+            )
+
+        if obligation_id is None:
+            obl_id = mint_obligation_id(clean_boundary, clean_claim)
+        else:
+            if not isinstance(obligation_id, str) or not OBLIGATION_ID_RE.match(
+                obligation_id
+            ):
+                raise ValueError(
+                    f"Invalid obligation_id {_safe_value_preview(obligation_id)}; "
+                    f"expected {OBLIGATION_ID_PATTERN}"
+                )
+            obl_id = obligation_id
+
+        stored_art_path: Optional[str] = None
+        art_sha256: Optional[str] = None
+        tracked_abspath: Optional[str] = None
+        baseline_realpath: Optional[str] = None
+
+        if artifact_path is not None:
+            fsp = _validate_fs_path_arg(artifact_path, "artifact_path")
+            tracked_abspath = os.path.abspath(fsp)
+            try:
+                real_p = os.path.realpath(fsp, strict=True)
+                st = os.stat(real_p)
+            except FileNotFoundError:
+                stored_art_path = os.path.realpath(fsp)
+                baseline_realpath = None
+                art_sha256 = None
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(
+                        f"Symlink loop detected in artifact_path: {fsp!r}"
+                    ) from exc
+                if isinstance(exc, PermissionError):
+                    stored_art_path = os.path.realpath(fsp)
+                    baseline_realpath = None
+                    art_sha256 = None
+                else:
+                    raise ValueError(
+                        f"Invalid artifact_path {fsp!r}: {exc}"
+                    ) from exc
+            else:
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(
+                        f"artifact_path must reference a regular file, got {fsp!r}"
+                    )
+                stored_art_path = real_p
+                baseline_realpath = real_p
+                try:
+                    art_sha256 = _sha256_file(real_p)
+                except PermissionError:
+                    art_sha256 = None
+
+        obl = ObligationRecord(
+            obligation_id=obl_id,
+            boundary=clean_boundary,
+            claim=clean_claim,
+            required_authority=required_authority,
+            supporting_evidence=[],
+            residual_unknowns=[],
+            status="PENDING",
+            artifact_path=stored_art_path,
+            artifact_sha256=art_sha256,
+        )
+        verified_dict = self._emit_verified_obligation_dict(obl)
+        now = utc_now_iso()
+
+        with self._db.write_tx() as conn:
+            existing = conn.execute(
+                "SELECT * FROM obligations WHERE obligation_id = ?",
+                (obl_id,),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["boundary"] != clean_boundary
+                    or existing["claim"] != clean_claim
+                    or existing["required_authority"] != required_authority
+                    or existing["artifact_path"] != stored_art_path
+                ):
+                    raise ValueError(
+                        f"Conflicting ObligationRecord definition for {obl_id!r}"
+                    )
+                return self._emit_verified_obligation_dict(
+                    self._row_to_record(existing)
+                )
+
+            conn.execute(
+                """
+                INSERT INTO obligations (
+                    obligation_id, boundary, claim, required_authority,
+                    supporting_evidence_json, residual_unknowns_json, status,
+                    artifact_path, artifact_sha256, tracked_abspath,
+                    baseline_realpath, empirical, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, '[]', '[]', 'PENDING', ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    obl_id,
+                    clean_boundary,
+                    clean_claim,
+                    required_authority,
+                    stored_art_path,
+                    art_sha256,
+                    tracked_abspath,
+                    baseline_realpath,
+                    1 if empirical else 0,
+                    now,
+                    now,
+                ),
+            )
+        return verified_dict
+
+    def get_obligation(self, obligation_id: str) -> Optional[dict[str, Any]]:
+        self._ensure_open()
+        if not isinstance(obligation_id, str) or not OBLIGATION_ID_RE.match(
+            obligation_id
+        ):
+            raise ValueError(
+                f"Invalid obligation_id {_safe_value_preview(obligation_id)}; expected {OBLIGATION_ID_PATTERN}"
+            )
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM obligations WHERE obligation_id = ?",
+                (obligation_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._emit_verified_obligation_dict(self._row_to_record(row))
+
+    def list_obligations(
+        self, status: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        self._ensure_open()
+        params: tuple[Any, ...] = ()
+        where_sql = ""
+        if status is not None:
+            if not isinstance(status, str):
+                raise ValueError("status filter must be a string")
+            norm_st = status.strip().upper()
+            if norm_st not in ("PENDING", "VERIFIED", "UNKNOWN"):
+                raise ValueError(f"Invalid status filter {status!r}")
+            where_sql = "WHERE status = ?"
+            params = (norm_st,)
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM obligations {where_sql} ORDER BY created_at ASC, obligation_id ASC",
+                params,
+            ).fetchall()
+        return [
+            self._emit_verified_obligation_dict(self._row_to_record(r))
+            for r in rows
+        ]
+
+    def attach_evidence(
+        self, obligation_id: str, evidence_ids: Sequence[str]
+    ) -> None:
+        self._ensure_open()
+        if not isinstance(obligation_id, str) or not OBLIGATION_ID_RE.match(
+            obligation_id
+        ):
+            raise ValueError(
+                f"Invalid obligation_id {_safe_value_preview(obligation_id)}; expected {OBLIGATION_ID_PATTERN}"
+            )
+        if (
+            evidence_ids is None
+            or isinstance(
+                evidence_ids, (str, bytes, bytearray, memoryview, Mapping)
+            )
+            or not isinstance(evidence_ids, Sequence)
+        ):
+            raise ValueError(
+                f"evidence_ids must be a sequence of evidence ID strings, got {type(evidence_ids).__name__}"
+            )
+
+        cleaned_new: list[str] = []
+        for ev_id in evidence_ids:
+            if not isinstance(ev_id, str) or not EVIDENCE_ID_RE.match(ev_id):
+                raise ValueError(
+                    f"Invalid evidence_id {_safe_value_preview(ev_id)}; expected {EVIDENCE_ID_PATTERN}"
+                )
+            if ev_id not in cleaned_new:
+                cleaned_new.append(ev_id)
+
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM obligations WHERE obligation_id = ?",
+                (obligation_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Unknown obligation_id {obligation_id!r}")
+            merged: list[str] = list(
+                json.loads(row["supporting_evidence_json"])
+            )
+            for ev_id in cleaned_new:
+                if ev_id not in merged:
+                    merged.append(ev_id)
+            conn.execute(
+                """
+                UPDATE obligations
+                SET supporting_evidence_json = ?, updated_at = ?
+                WHERE obligation_id = ?
+                """,
+                (
+                    canonical_json_bytes(merged).decode("utf-8"),
+                    now,
+                    obligation_id,
+                ),
+            )
+
+    def _is_bound_obligation_artifact_fresh(self, row: sqlite3.Row) -> bool:
+        if row["artifact_path"] is None:
+            return True
+        expected_sha = row["artifact_sha256"]
+        baseline_real = row["baseline_realpath"]
+        tracked = row["tracked_abspath"] or row["artifact_path"]
+        if (
+            not isinstance(expected_sha, str)
+            or not SHA256_HEX_RE.match(expected_sha)
+            or not isinstance(baseline_real, str)
+            or not isinstance(tracked, str)
+        ):
+            return False
+        try:
+            cur_real = os.path.realpath(tracked, strict=True)
+            st = os.stat(cur_real)
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            if cur_real != baseline_real:
+                return False
+            return _sha256_file(cur_real) == expected_sha
+        except OSError:
+            return False
+
+    def verify_reconstruction(
+        self,
+        obligation_id: str,
+        *,
+        _preferred_unknown_id: Optional[str] = None,
+        _preferred_evidence_id: Optional[str] = None,
+    ) -> tuple[dict[str, Any], Optional[dict[str, Any]], GateVerdict]:
+        self._ensure_open()
+        if not isinstance(obligation_id, str) or not OBLIGATION_ID_RE.match(
+            obligation_id
+        ):
+            raise ValueError(
+                f"Invalid obligation_id {_safe_value_preview(obligation_id)}; expected {OBLIGATION_ID_PATTERN}"
+            )
+
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM obligations WHERE obligation_id = ?",
+                (obligation_id,),
+            ).fetchone()
+        if row is None:
+            raise ValueError(f"Unknown obligation_id {obligation_id!r}")
+
+        sup_ev_ids: list[str] = list(
+            json.loads(row["supporting_evidence_json"])
+        )
+        req_auth: str = row["required_authority"]
+        boundary: str = row["boundary"]
+        claim: str = row["claim"]
+        art_path: Optional[str] = row["artifact_path"]
+        art_sha: Optional[str] = row["artifact_sha256"]
+
+        loaded_records: list[EvidenceRecord] = []
+        missing_or_corrupt = False
+        if not sup_ev_ids:
+            missing_or_corrupt = True
+        else:
+            for ev_id in sup_ev_ids:
+                try:
+                    rec = self.evidence_store.get_evidence(ev_id)
+                except EvidenceIntegrityError:
+                    missing_or_corrupt = True
+                    break
+                if rec is None:
+                    missing_or_corrupt = True
+                    break
+                loaded_records.append(rec)
+
+        is_empirical = (
+            bool(row["empirical"])
+            or (art_path is not None)
+            or any(r.subject_path is not None for r in loaded_records)
+            or (req_auth != "analyst-inference")
+        )
+
+        failure_reason: Optional[str] = None
+        recommended_probe = "REAToolBridge"
+        stale_detected = False
+        contradiction_detected = False
+
+        if missing_or_corrupt:
+            failure_reason = "missing_evidence"
+            recommended_probe = "REAToolBridge"
+        else:
+            if not self._is_bound_obligation_artifact_fresh(row) or not all(
+                _is_evidence_subject_fresh(r) for r in loaded_records
+            ):
+                failure_reason = "stale_artifact"
+                stale_detected = True
+                recommended_probe = "REAToolBridge"
+            elif any(
+                r.metadata.get("contradiction") is True for r in loaded_records
+            ):
+                failure_reason = "contradiction"
+                contradiction_detected = True
+                recommended_probe = "AuditorSubagent"
+            elif any(
+                r.metadata.get("tool_failure") is True for r in loaded_records
+            ):
+                failure_reason = "tool_failure"
+                recommended_probe = "ExplorerSubagent"
+            else:
+                max_rank = max(
+                    AUTHORITY_RANK[r.authority] for r in loaded_records
+                )
+                if max_rank < AUTHORITY_RANK[req_auth] or (
+                    is_empirical
+                    and (
+                        max_rank <= AUTHORITY_RANK["analyst-inference"]
+                        or req_auth == "analyst-inference"
+                    )
+                ):
+                    failure_reason = "insufficient_authority"
+                    recommended_probe = "REAToolBridge"
+
+        now = utc_now_iso()
+        if failure_reason is not None:
+            unk_dict = self.unknown_machine.record_unknown(
+                obligation_id=obligation_id,
+                boundary=boundary,
+                reason=failure_reason,
+                recommended_probe=recommended_probe,
+            )
+            all_linked_unks = self.unknown_machine.list_unknowns(
+                obligation_id=obligation_id
+            )
+            active_unks = [
+                u for u in all_linked_unks if u["status"] != "RESOLVED"
+            ]
+            active_unk_ids = [u["unknown_id"] for u in active_unks]
+            if unk_dict["unknown_id"] not in active_unk_ids:
+                active_unk_ids.append(unk_dict["unknown_id"])
+                active_unks.append(unk_dict)
+
+            failed_obl = ObligationRecord(
+                obligation_id=obligation_id,
+                boundary=boundary,
+                claim=claim,
+                required_authority=req_auth,
+                supporting_evidence=sup_ev_ids,
+                residual_unknowns=active_unk_ids,
+                status="UNKNOWN",
+                artifact_path=art_path,
+                artifact_sha256=art_sha,
+            )
+            obl_dict = self._emit_verified_obligation_dict(failed_obl)
+            verdict = self._gate.evaluate_g3(
+                evidence_records=loaded_records,
+                obligations=[failed_obl],
+                residual_unknowns=active_unks,
+                required_authority=req_auth,
+                empirical_claim=is_empirical,
+                stale_artifact_detected=stale_detected,
+                contradiction_detected=contradiction_detected,
+            )
+            with self._db.write_tx() as conn:
+                conn.execute(
+                    """
+                    UPDATE obligations
+                    SET status = 'UNKNOWN', residual_unknowns_json = ?, updated_at = ?
+                    WHERE obligation_id = ?
+                    """,
+                    (
+                        canonical_json_bytes(active_unk_ids).decode("utf-8"),
+                        now,
+                        obligation_id,
+                    ),
+                )
+            return obl_dict, unk_dict, verdict
+
+        best_ev_id = max(
+            loaded_records, key=lambda r: (r.authority_rank, r.confidence_rank)
+        ).evidence_id
+
+        candidate_obl = ObligationRecord(
+            obligation_id=obligation_id,
+            boundary=boundary,
+            claim=claim,
+            required_authority=req_auth,
+            supporting_evidence=sup_ev_ids,
+            residual_unknowns=[],
+            status="VERIFIED",
+            artifact_path=art_path,
+            artifact_sha256=art_sha,
+        )
+        verdict = self._gate.evaluate_g3(
+            evidence_records=loaded_records,
+            obligations=[candidate_obl],
+            required_authority=req_auth,
+            empirical_claim=is_empirical,
+            stale_artifact_detected=False,
+            contradiction_detected=False,
+        )
+        if not verdict.passed:
+            unk_dict = self.unknown_machine.record_unknown(
+                obligation_id=obligation_id,
+                boundary=boundary,
+                reason="insufficient_authority",
+                recommended_probe="REAToolBridge",
+            )
+            active_unks = [
+                u
+                for u in self.unknown_machine.list_unknowns(
+                    obligation_id=obligation_id
+                )
+                if u["status"] != "RESOLVED"
+            ]
+            active_unk_ids = [u["unknown_id"] for u in active_unks]
+            fallback_obl = ObligationRecord(
+                obligation_id=obligation_id,
+                boundary=boundary,
+                claim=claim,
+                required_authority=req_auth,
+                supporting_evidence=sup_ev_ids,
+                residual_unknowns=active_unk_ids,
+                status="UNKNOWN",
+                artifact_path=art_path,
+                artifact_sha256=art_sha,
+            )
+            obl_dict = self._emit_verified_obligation_dict(fallback_obl)
+            with self._db.write_tx() as conn:
+                conn.execute(
+                    """
+                    UPDATE obligations
+                    SET status = 'UNKNOWN', residual_unknowns_json = ?, updated_at = ?
+                    WHERE obligation_id = ?
+                    """,
+                    (
+                        canonical_json_bytes(active_unk_ids).decode("utf-8"),
+                        now,
+                        obligation_id,
+                    ),
+                )
+            return obl_dict, unk_dict, verdict
+
+        self.unknown_machine._force_resolve_for_verified_obligation(
+            obligation_id=obligation_id,
+            evidence_id=best_ev_id,
+            preferred_unknown_id=_preferred_unknown_id,
+            preferred_ev_id=_preferred_evidence_id,
+        )
+        obl_dict = self._emit_verified_obligation_dict(candidate_obl)
+        with self._db.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE obligations
+                SET status = 'VERIFIED', residual_unknowns_json = '[]', updated_at = ?
+                WHERE obligation_id = ?
+                """,
+                (now, obligation_id),
+            )
+        return obl_dict, None, verdict
+
+    def get_unknown(self, unknown_id: str) -> Optional[dict[str, Any]]:
+        self._ensure_open()
+        return self.unknown_machine.get_unknown(unknown_id)
+
+    def list_unknowns(
+        self,
+        status: Optional[str] = None,
+        obligation_id: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        self._ensure_open()
+        return self.unknown_machine.list_unknowns(
+            status=status, obligation_id=obligation_id
+        )
+
+    def mark_probing(
+        self, unknown_id: str, recommended_probe: Optional[str] = None
+    ) -> dict[str, Any]:
+        self._ensure_open()
+        return self.unknown_machine.mark_probing(
+            unknown_id=unknown_id, recommended_probe=recommended_probe
+        )
+
+    def resolve_unknown(
+        self, unknown_id: str, evidence_id: str
+    ) -> dict[str, Any]:
+        self._ensure_open()
+        if not isinstance(unknown_id, str) or not UNKNOWN_ID_RE.match(
+            unknown_id
+        ):
+            raise ValueError(
+                f"Invalid unknown_id {_safe_value_preview(unknown_id)}; expected {UNKNOWN_ID_PATTERN}"
+            )
+        if not isinstance(evidence_id, str) or not EVIDENCE_ID_RE.match(
+            evidence_id
+        ):
+            raise ValueError(
+                f"Invalid evidence_id {_safe_value_preview(evidence_id)}; expected {EVIDENCE_ID_PATTERN}"
+            )
+
+        unk = self.unknown_machine.get_unknown(unknown_id)
+        if unk is None:
+            raise ValueError(f"Unknown unknown_id {unknown_id!r}")
+        if unk["status"] == "RESOLVED":
+            raise ValueError(
+                f"ResidualUnknown {unknown_id!r} is already RESOLVED"
+            )
+
+        rec = self.evidence_store.get_evidence(evidence_id)
+        if rec is None:
+            raise ValueError(
+                f"Evidence bundle {evidence_id!r} does not exist in EvidenceStore"
+            )
+
+        obl_id = unk["obligation_id"]
+        if self.get_obligation(obl_id) is None:
+            raise ValueError(
+                f"Linked obligation {obl_id!r} not found in ObligationLedger"
+            )
+
+        self.attach_evidence(obl_id, [evidence_id])
+        obl_dict, _, verdict = self.verify_reconstruction(
+            obl_id,
+            _preferred_unknown_id=unknown_id,
+            _preferred_evidence_id=evidence_id,
+        )
+        refreshed = self.unknown_machine.get_unknown(unknown_id)
+        assert refreshed is not None
+        if obl_dict["status"] == "VERIFIED" and verdict.passed:
+            return refreshed
+        return refreshed
+
+    def evaluate_reconstruction_coverage(self) -> dict[str, Any]:
+        self._ensure_open()
+        with self._db.connect() as conn:
+            obl_rows = conn.execute(
+                "SELECT status FROM obligations"
+            ).fetchall()
+        total = len(obl_rows)
+        verified = sum(1 for r in obl_rows if r["status"] == "VERIFIED")
+        pending = sum(1 for r in obl_rows if r["status"] == "PENDING")
+        unknown = sum(1 for r in obl_rows if r["status"] == "UNKNOWN")
+
+        all_unks = self.unknown_machine.list_unknowns()
+        open_unk = sum(1 for u in all_unks if u["status"] != "RESOLVED")
+        resolved_unk = sum(1 for u in all_unks if u["status"] == "RESOLVED")
+
+        coverage_ratio = float(verified / total) if total > 0 else 0.0
+        complete = bool(
+            total > 0
+            and verified == total
+            and pending == 0
+            and unknown == 0
+            and open_unk == 0
+        )
+        return {
+            "total": total,
+            "verified": verified,
+            "pending": pending,
+            "unknown": unknown,
+            "open_unknowns": open_unk,
+            "resolved_unknowns": resolved_unk,
+            "coverage_ratio": coverage_ratio,
+            "complete": complete,
+        }
+
+
+class AuditChainLogger:
+    """Dual-anchored tamper-evident Merkle SHA-256 audit log (`audit.db`, F15)."""
+
+    def __init__(self, audit_db_path: Union[str, Path] = ":memory:") -> None:
+        self._db = _SQLiteDatabase(audit_db_path)
+        self.db_path: Union[str, Path] = self._db.db_path
+        self._closed = False
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._db.write_tx() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS security_events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    findings_json TEXT NOT NULL,
+                    content_preview TEXT NOT NULL,
+                    action_taken TEXT NOT NULL,
+                    prev_hash TEXT NOT NULL,
+                    entry_hash TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS audit_chain_meta (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    total_events INTEGER NOT NULL,
+                    head_seq INTEGER NOT NULL,
+                    head_hash TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO audit_chain_meta (id, total_events, head_seq, head_hash)
+                VALUES (1, 0, 0, ?)
+                """,
+                (_GENESIS_HASH,),
+            )
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._db.close()
+
+    def __enter__(self) -> "AuditChainLogger":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise ValueError("AuditChainLogger is closed")
+
+    @staticmethod
+    def _compute_entry_hash(
+        *,
+        seq: int,
+        timestamp: str,
+        event_type: str,
+        findings_json: str,
+        content_preview: str,
+        action_taken: str,
+        prev_hash: str,
+    ) -> str:
+        material = canonical_json_bytes(
+            {
+                "action_taken": action_taken,
+                "content_preview": content_preview,
+                "event_type": event_type,
+                "findings_json": findings_json,
+                "prev_hash": prev_hash,
+                "seq": seq,
+                "timestamp": timestamp,
+            }
+        )
+        return hashlib.sha256(material).hexdigest()
+
+    def log_event(
+        self,
+        event_type: str,
+        findings: Mapping[str, Any],
+        content_preview: str,
+        action_taken: str,
+    ) -> str:
+        self._ensure_open()
+        clean_type = _ensure_utf8_str(
+            event_type, "event_type", allow_empty=False, reject_nul=True
+        ).strip()
+        clean_action = _ensure_utf8_str(
+            action_taken, "action_taken", allow_empty=False, reject_nul=True
+        ).strip()
+        clean_preview = _ensure_utf8_str(
+            content_preview,
+            "content_preview",
+            allow_empty=True,
+            reject_nul=False,
+        )
+        if not isinstance(findings, Mapping):
+            raise ValueError(
+                f"findings must be a mapping, got {type(findings).__name__}"
+            )
+        findings_json = canonical_json_bytes(findings).decode("utf-8")
+        timestamp = utc_now_iso()
+
+        with self._db.write_tx() as conn:
+            tail = conn.execute(
+                "SELECT seq, entry_hash FROM security_events ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            prev_hash = (
+                str(tail["entry_hash"]) if tail is not None else _GENESIS_HASH
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO security_events (
+                    timestamp, event_type, findings_json,
+                    content_preview, action_taken, prev_hash, entry_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, '')
+                """,
+                (
+                    timestamp,
+                    clean_type,
+                    findings_json,
+                    clean_preview,
+                    clean_action,
+                    prev_hash,
+                ),
+            )
+            seq = int(cur.lastrowid)  # type: ignore[arg-type]
+            entry_hash = self._compute_entry_hash(
+                seq=seq,
+                timestamp=timestamp,
+                event_type=clean_type,
+                findings_json=findings_json,
+                content_preview=clean_preview,
+                action_taken=clean_action,
+                prev_hash=prev_hash,
+            )
+            conn.execute(
+                "UPDATE security_events SET entry_hash = ? WHERE seq = ?",
+                (entry_hash, seq),
+            )
+            conn.execute(
+                """
+                UPDATE audit_chain_meta
+                SET total_events = total_events + 1, head_seq = ?, head_hash = ?
+                WHERE id = 1
+                """,
+                (seq, entry_hash),
+            )
+        return entry_hash
+
+    def verify_chain(self) -> tuple[bool, int, Optional[str]]:
+        self._ensure_open()
+        with self._db.connect() as conn:
+            meta = conn.execute(
+                "SELECT total_events, head_seq, head_hash FROM audit_chain_meta WHERE id = 1"
+            ).fetchone()
+            seq_row = conn.execute(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'security_events'"
+            ).fetchone()
+            rows = conn.execute(
+                """
+                SELECT seq, timestamp, event_type, findings_json,
+                       content_preview, action_taken, prev_hash, entry_hash
+                FROM security_events
+                ORDER BY seq ASC
+                """
+            ).fetchall()
+
+        if meta is None:
+            return False, 0, "Missing audit_chain_meta anchor row"
+
+        meta_total = meta["total_events"]
+        meta_head_seq = meta["head_seq"]
+        meta_head_hash = meta["head_hash"]
+        if (
+            isinstance(meta_total, bool)
+            or not isinstance(meta_total, int)
+            or meta_total < 0
+            or isinstance(meta_head_seq, bool)
+            or not isinstance(meta_head_seq, int)
+            or meta_head_seq < 0
+            or not isinstance(meta_head_hash, str)
+            or not SHA256_HEX_RE.match(meta_head_hash)
+        ):
+            return False, 0, "Corrupted audit_chain_meta anchor values"
+
+        sqlite_auto_seq = 0
+        if seq_row is not None and seq_row["seq"] is not None:
+            if isinstance(seq_row["seq"], bool) or not isinstance(
+                seq_row["seq"], int
+            ):
+                return False, 0, "Corrupted sqlite_sequence anchor"
+            sqlite_auto_seq = int(seq_row["seq"])
+
+        expected_seq = 1
+        expected_prev = _GENESIS_HASH
+        valid_count = 0
+
+        for row in rows:
+            r_seq = row["seq"]
+            if isinstance(r_seq, bool) or not isinstance(r_seq, int):
+                return (
+                    False,
+                    valid_count,
+                    f"Non-integer seq at position {expected_seq}",
+                )
+            if r_seq != expected_seq:
+                return (
+                    False,
+                    valid_count,
+                    f"Audit sequence gap: expected seq {expected_seq}, got {r_seq}",
+                )
+
+            r_ts = row["timestamp"]
+            r_type = row["event_type"]
+            r_findings = row["findings_json"]
+            r_preview = row["content_preview"]
+            r_action = row["action_taken"]
+            r_prev = row["prev_hash"]
+            r_hash = row["entry_hash"]
+
+            if not all(
+                isinstance(col, str)
+                for col in (
+                    r_ts,
+                    r_type,
+                    r_findings,
+                    r_preview,
+                    r_action,
+                    r_prev,
+                    r_hash,
+                )
+            ):
+                return (
+                    False,
+                    valid_count,
+                    f"Corrupted column types at seq {r_seq}",
+                )
+
+            if not SHA256_HEX_RE.match(r_prev):
+                return (
+                    False,
+                    valid_count,
+                    f"Malformed prev_hash at seq {r_seq}",
+                )
+            if not SHA256_HEX_RE.match(r_hash):
+                return (
+                    False,
+                    valid_count,
+                    f"Malformed or empty entry_hash at seq {r_seq}",
+                )
+            if r_prev != expected_prev:
+                return (
+                    False,
+                    valid_count,
+                    f"Broken prev_hash link at seq {r_seq}: expected {expected_prev}, got {r_prev}",
+                )
+
+            try:
+                parsed_findings = _loads_canonical_json(r_findings)
+                if not isinstance(parsed_findings, dict):
+                    return (
+                        False,
+                        valid_count,
+                        f"findings_json is not a JSON object at seq {r_seq}",
+                    )
+                if (
+                    canonical_json_bytes(parsed_findings).decode("utf-8")
+                    != r_findings
+                ):
+                    return (
+                        False,
+                        valid_count,
+                        f"Non-canonical tampered findings_json at seq {r_seq}",
+                    )
+            except Exception:
+                return (
+                    False,
+                    valid_count,
+                    f"Invalid JSON in findings_json at seq {r_seq}",
+                )
+
+            recomputed = self._compute_entry_hash(
+                seq=r_seq,
+                timestamp=r_ts,
+                event_type=r_type,
+                findings_json=r_findings,
+                content_preview=r_preview,
+                action_taken=r_action,
+                prev_hash=r_prev,
+            )
+            if r_hash != recomputed:
+                return (
+                    False,
+                    valid_count,
+                    f"Audit entry_hash mismatch at seq {r_seq}",
+                )
+
+            expected_prev = recomputed
+            valid_count += 1
+            expected_seq += 1
+
+        if valid_count != meta_total:
+            return (
+                False,
+                valid_count,
+                f"Audit row count {valid_count} does not match anchored total_events {meta_total}",
+            )
+
+        if valid_count == 0:
+            if (
+                sqlite_auto_seq != 0
+                or meta_head_seq != 0
+                or meta_head_hash != _GENESIS_HASH
+            ):
+                return (
+                    False,
+                    0,
+                    "Audit table wipe detected via sequence/head anchor mismatch",
+                )
+            return True, 0, None
+
+        last_seq = int(rows[-1]["seq"])
+        if last_seq != sqlite_auto_seq:
+            return (
+                False,
+                valid_count,
+                f"Audit tail deletion detected: max seq {last_seq} != sqlite_sequence {sqlite_auto_seq}",
+            )
+        if last_seq != meta_head_seq or expected_prev != meta_head_hash:
+            return (
+                False,
+                valid_count,
+                "Audit tail hash/seq does not match anchored audit_chain_meta",
+            )
+
+        return True, valid_count, None
+
+    def tail_hash(self) -> str:
+        self._ensure_open()
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT entry_hash FROM security_events ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+        return str(row["entry_hash"]) if row is not None else _GENESIS_HASH
+
+    def count(self) -> int:
+        self._ensure_open()
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM security_events"
+            ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def list_events(
+        self,
+        limit: Optional[int] = None,
+        event_type: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        self._ensure_open()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if event_type is not None:
+            clean_et = _ensure_utf8_str(
+                event_type, "event_type", allow_empty=False, reject_nul=True
+            ).strip()
+            clauses.append("event_type = ?")
+            params.append(clean_et)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        limit_sql = ""
+        if limit is not None:
+            clean_lim = _require_strict_int(limit, "limit")
+            if clean_lim < 1 or clean_lim > _MAX_LIST_LIMIT:
+                raise ValueError(
+                    f"limit must be in 1..{_MAX_LIST_LIMIT}, got {_safe_value_preview(clean_lim)}"
+                )
+            limit_sql = "LIMIT ?"
+            params.append(clean_lim)
+
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT seq, timestamp, event_type, findings_json,
+                       content_preview, action_taken, prev_hash, entry_hash
+                FROM security_events
+                {where_sql}
+                ORDER BY seq ASC
+                {limit_sql}
+                """,
+                tuple(params),
+            ).fetchall()
+
+        return [
+            {
+                "seq": int(r["seq"]),
+                "timestamp": str(r["timestamp"]),
+                "event_type": str(r["event_type"]),
+                "findings": _loads_canonical_json(r["findings_json"]),
+                "content_preview": str(r["content_preview"]),
+                "action_taken": str(r["action_taken"]),
+                "prev_hash": str(r["prev_hash"]),
+                "entry_hash": str(r["entry_hash"]),
+            }
+            for r in rows
+        ]
+
+
+class FactExtractor:
+    """Provenance taint quarantine and verified persistent fact store (`memory.db`, F15)."""
+
+    def __init__(
+        self,
+        memory_db_path: Union[str, Path],
+        audit_logger: AuditChainLogger,
+        evidence_store: Optional[EvidenceStore] = None,
+        gate_controller: Optional[QualityGateController] = None,
+    ) -> None:
+        if not isinstance(audit_logger, AuditChainLogger):
+            raise TypeError(
+                f"audit_logger must be an AuditChainLogger, got {type(audit_logger).__name__}"
+            )
+        if evidence_store is not None and not isinstance(
+            evidence_store, EvidenceStore
+        ):
+            raise TypeError(
+                f"evidence_store must be an EvidenceStore or None, got {type(evidence_store).__name__}"
+            )
+        if gate_controller is not None and not isinstance(
+            gate_controller, QualityGateController
+        ):
+            raise TypeError(
+                f"gate_controller must be a QualityGateController, got {type(gate_controller).__name__}"
+            )
+        self._db = _SQLiteDatabase(memory_db_path)
+        self.db_path: Union[str, Path] = self._db.db_path
+        self.audit_logger = audit_logger
+        self.evidence_store = evidence_store
+        self._gate = (
+            gate_controller
+            if gate_controller is not None
+            else QualityGateController()
+        )
+        self._closed = False
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._db.write_tx() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS extracted_facts (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    provenance TEXT NOT NULL,
+                    user_confirmed INTEGER NOT NULL,
+                    promoted_by_rea INTEGER NOT NULL,
+                    evidence_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._db.close()
+
+    def __enter__(self) -> "FactExtractor":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise ValueError("FactExtractor is closed")
+
+    def _verify_promotion_evidence(
+        self, evidence_id: str
+    ) -> tuple[bool, Optional[EvidenceRecord], bool, str]:
+        """Return (ok, record, stale_detected, failure_reason)."""
+        if self.evidence_store is None:
+            return (
+                False,
+                None,
+                False,
+                "Cannot promote via evidence_id without an attached EvidenceStore.",
+            )
+        try:
+            rec = self.evidence_store.get_evidence(evidence_id)
+        except EvidenceIntegrityError as exc:
+            return (
+                False,
+                None,
+                False,
+                f"Evidence bundle integrity check failed for {evidence_id!r}: {exc}",
+            )
+        if rec is None:
+            return (
+                False,
+                None,
+                False,
+                f"Evidence bundle {evidence_id!r} not found in EvidenceStore.",
+            )
+        if not _is_evidence_subject_fresh(rec):
+            return (
+                False,
+                rec,
+                True,
+                f"Evidence bundle {evidence_id!r} references a stale or missing artifact.",
+            )
+        if (
+            rec.metadata.get("contradiction") is True
+            or rec.metadata.get("tool_failure") is True
+        ):
+            return (
+                False,
+                rec,
+                False,
+                f"Evidence bundle {evidence_id!r} carries contradiction or tool_failure flag.",
+            )
+        if AUTHORITY_RANK[rec.authority] <= AUTHORITY_RANK["analyst-inference"]:
+            return (
+                False,
+                rec,
+                False,
+                "Authority 'analyst-inference' cannot promote facts into persistent memory.",
+            )
+        return True, rec, False, ""
+
+    def ingest_fact(
+        self,
+        key: str,
+        value: str,
+        provenance: Union[ProvenanceLevel, str],
+        user_confirmed: bool = False,
+        evidence_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        self._ensure_open()
+        clean_key = _ensure_utf8_str(
+            key, "key", allow_empty=False, reject_nul=True
+        ).strip()
+        clean_val = _ensure_utf8_str(
+            value, "value", allow_empty=True, reject_nul=True
+        )
+
+        if provenance is None or not isinstance(
+            provenance, (ProvenanceLevel, str)
+        ):
+            raise ValueError(
+                f"provenance must be a ProvenanceLevel or non-empty string, got {type(provenance).__name__}"
+            )
+        prov = ProvenanceLevel.coerce(provenance)
+
+        if not isinstance(user_confirmed, bool):
+            raise ValueError(
+                f"user_confirmed must be a bool, got {type(user_confirmed).__name__}"
+            )
+
+        if evidence_id is not None:
+            if not isinstance(evidence_id, str) or not EVIDENCE_ID_RE.match(
+                evidence_id
+            ):
+                raise ValueError(
+                    f"Invalid evidence_id {_safe_value_preview(evidence_id)}; expected {EVIDENCE_ID_PATTERN}"
+                )
+
+        promoted_by_rea = False
+        allowed = False
+        taint_violated = False
+        stale_detected = False
+        ev_records_for_g3: Optional[list[EvidenceRecord]] = None
+        block_reason: Optional[str] = None
+
+        if prov == ProvenanceLevel.UNTRUSTED_TAINTED:
+            if evidence_id is not None:
+                ev_ok, ev_rec, is_stale, err_msg = (
+                    self._verify_promotion_evidence(evidence_id)
+                )
+                stale_detected = is_stale
+                if ev_rec is not None:
+                    ev_records_for_g3 = [ev_rec]
+                if ev_ok:
+                    promoted_by_rea = True
+                    allowed = True
+                elif user_confirmed is True and (
+                    self.evidence_store is None
+                    or (
+                        ev_rec is not None
+                        and not is_stale
+                        and ev_rec.metadata.get("contradiction") is not True
+                        and ev_rec.metadata.get("tool_failure") is not True
+                    )
+                ):
+                    allowed = True
+                else:
+                    allowed = False
+                    taint_violated = True
+                    block_reason = err_msg
+            elif user_confirmed is True:
+                allowed = True
+            else:
+                allowed = False
+                block_reason = (
+                    "Provenance taint quarantine block: untrusted_tainted content "
+                    "cannot write to memory.db without user confirmation or verified "
+                    "REA promotion."
+                )
+        elif prov == ProvenanceLevel.REA_VERIFIED:
+            if evidence_id is not None:
+                if self.evidence_store is not None:
+                    ev_ok, ev_rec, is_stale, err_msg = (
+                        self._verify_promotion_evidence(evidence_id)
+                    )
+                    stale_detected = is_stale
+                    if ev_rec is not None:
+                        ev_records_for_g3 = [ev_rec]
+                    if ev_ok:
+                        promoted_by_rea = True
+                        allowed = True
+                    else:
+                        allowed = False
+                        taint_violated = True
+                        block_reason = err_msg
+                else:
+                    allowed = True
+                    promoted_by_rea = True
+            else:
+                allowed = True
+        else:
+            # ProvenanceLevel.USER_DIRECT
+            if evidence_id is not None and self.evidence_store is not None:
+                ev_ok, ev_rec, is_stale, err_msg = (
+                    self._verify_promotion_evidence(evidence_id)
+                )
+                stale_detected = is_stale
+                if ev_rec is not None:
+                    ev_records_for_g3 = [ev_rec]
+                if ev_ok:
+                    promoted_by_rea = True
+                    allowed = True
+                else:
+                    allowed = False
+                    taint_violated = True
+                    block_reason = err_msg
+            else:
+                allowed = True
+
+        g3_verdict = self._gate.evaluate_g3(
+            evidence_id=(
+                evidence_id
+                if (
+                    evidence_id is not None
+                    and (promoted_by_rea or ev_records_for_g3 is not None)
+                )
+                else None
+            ),
+            evidence_records=ev_records_for_g3,
+            require_evidence=bool(promoted_by_rea),
+            empirical_claim=bool(
+                promoted_by_rea
+                or (ev_records_for_g3 is not None and not user_confirmed)
+            ),
+            stale_artifact_detected=stale_detected,
+            taint_quarantine_violated=taint_violated,
+            candidate_memory_provenance=prov,
+            memory_user_confirmed=user_confirmed,
+            memory_promoted_by_rea=promoted_by_rea,
+        )
+
+        if not g3_verdict.passed:
+            allowed = False
+            if block_reason is None and g3_verdict.reasons:
+                block_reason = g3_verdict.reasons[0]
+
+        preview = f"{clean_key}={clean_val[:120]}"
+        if not allowed:
+            audit_hash = self.audit_logger.log_event(
+                event_type="TAINT_QUARANTINE_BLOCK",
+                findings={
+                    "evidence_id": evidence_id,
+                    "key": clean_key,
+                    "provenance": prov.value,
+                    "reason": block_reason or "quarantined",
+                    "user_confirmed": user_confirmed,
+                },
+                content_preview=preview,
+                action_taken="QUARANTINE_BLOCKED",
+            )
+            return {
+                "stored": False,
+                "accepted": False,
+                "quarantined": True,
+                "key": clean_key,
+                "value": clean_val,
+                "provenance": prov.value,
+                "user_confirmed": user_confirmed,
+                "evidence_id": evidence_id,
+                "promoted_by_rea": False,
+                "audit_entry_hash": audit_hash,
+                "reason": block_reason,
+                "gate_g3": g3_verdict.to_dict(),
+            }
+
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            existing = conn.execute(
+                "SELECT created_at FROM extracted_facts WHERE key = ?",
+                (clean_key,),
+            ).fetchone()
+            created_at = (
+                str(existing["created_at"]) if existing is not None else now
+            )
+            conn.execute(
+                """
+                INSERT INTO extracted_facts (
+                    key, value, provenance, user_confirmed,
+                    promoted_by_rea, evidence_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    provenance = excluded.provenance,
+                    user_confirmed = excluded.user_confirmed,
+                    promoted_by_rea = excluded.promoted_by_rea,
+                    evidence_id = excluded.evidence_id,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    clean_key,
+                    clean_val,
+                    prov.value,
+                    1 if user_confirmed else 0,
+                    1 if promoted_by_rea else 0,
+                    evidence_id,
+                    created_at,
+                    now,
+                ),
+            )
+
+        audit_hash = self.audit_logger.log_event(
+            event_type="FACT_INGESTED",
+            findings={
+                "evidence_id": evidence_id,
+                "key": clean_key,
+                "promoted_by_rea": promoted_by_rea,
+                "provenance": prov.value,
+                "user_confirmed": user_confirmed,
+            },
+            content_preview=preview,
+            action_taken="STORED_IN_MEMORY_DB",
+        )
+        return {
+            "stored": True,
+            "accepted": True,
+            "quarantined": False,
+            "key": clean_key,
+            "value": clean_val,
+            "provenance": prov.value,
+            "user_confirmed": user_confirmed,
+            "evidence_id": evidence_id,
+            "promoted_by_rea": promoted_by_rea,
+            "audit_entry_hash": audit_hash,
+            "reason": None,
+            "gate_g3": g3_verdict.to_dict(),
+        }
+
+    def get_fact(self, key: str) -> Optional[dict[str, Any]]:
+        self._ensure_open()
+        clean_key = _ensure_utf8_str(
+            key, "key", allow_empty=False, reject_nul=True
+        ).strip()
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM extracted_facts WHERE key = ?",
+                (clean_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "key": str(row["key"]),
+            "value": str(row["value"]),
+            "provenance": str(row["provenance"]),
+            "user_confirmed": bool(row["user_confirmed"]),
+            "promoted_by_rea": bool(row["promoted_by_rea"]),
+            "evidence_id": row["evidence_id"],
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def list_facts(self) -> list[dict[str, Any]]:
+        self._ensure_open()
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM extracted_facts ORDER BY created_at ASC, key ASC"
+            ).fetchall()
+        return [
+            {
+                "key": str(r["key"]),
+                "value": str(r["value"]),
+                "provenance": str(r["provenance"]),
+                "user_confirmed": bool(r["user_confirmed"]),
+                "promoted_by_rea": bool(r["promoted_by_rea"]),
+                "evidence_id": r["evidence_id"],
+                "created_at": str(r["created_at"]),
+                "updated_at": str(r["updated_at"]),
+            }
+            for r in rows
+        ]
+
+    def count_facts(self) -> int:
+        self._ensure_open()
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM extracted_facts"
+            ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
