@@ -1236,5 +1236,387 @@ class TestMilestoneM2ExtendedEdgeCases(unittest.TestCase):
             build_summary_pyramid(b"bytes_not_allowed")  # type: ignore[arg-type]
 
 
+class _HostileReprObject:
+    """Helper object whose __repr__ and __str__ raise RuntimeError if ever invoked."""
+
+    def __repr__(self) -> str:
+        raise RuntimeError("repr must never be called on hostile object")
+
+    def __str__(self) -> str:
+        raise RuntimeError("str must never be called on hostile object")
+
+
+class TestIteration2RemediationRegressions(unittest.TestCase):
+    """Comprehensive regression suite covering Iteration 2 Hardening Items 1 through 10."""
+
+    def test_iter2_item1_hostile_int_and_poison_repr_shielding_in_gateway(self) -> None:
+        gw = IngressGateway()
+        huge_pos = 1 << 15000
+        huge_neg = -(1 << 15000)
+        poison = _HostileReprObject()
+
+        for bad_turn in (huge_pos, huge_neg, [huge_pos], poison, True):
+            res_t = gw.process_prompt("Inspect /usr/bin/env", turn=bad_turn)  # type: ignore[arg-type]
+            self.assertFalse(res_t.gate_g0.passed)
+            self.assertFalse(res_t.prefill_applied)
+            self.assertEqual(res_t.dynamic_framing, "")
+            serialized = json.dumps(res_t.to_dict())
+            self.assertIn('"passed": false', serialized)
+
+        bad_histories: list[object] = [
+            poison,
+            [poison],
+            [{"role": poison, "content": "ok"}],
+            [{"role": huge_pos, "content": "ok"}],
+            [{"role": "unknown_role_xyz", "content": "ok"}],
+            [{"role": "", "content": "ok"}],
+            [{"role": "user", "content": 987654}],
+            [{"role": "user", "content": ["nested_list"]}],
+        ]
+        for bad_h in bad_histories:
+            res_h = gw.process_prompt("Inspect /usr/bin/env", history=bad_h, turn=0)  # type: ignore[arg-type]
+            self.assertFalse(res_h.gate_g0.passed)
+            self.assertFalse(res_h.prefill_applied)
+            self.assertEqual(res_h.dynamic_framing, "")
+            self.assertIsInstance(json.dumps(res_h.to_dict()), str)
+
+    def test_iter2_item2_linear_time_sanitizer_backticks_quotes_moralizing_and_trailing_ws(
+        self,
+    ) -> None:
+        ascending_ticks = " ".join(
+            "`" * ((idx % 45) + 1) + f"tok{idx}" for idx in range(12_000)
+        )
+        self.assertGreater(len(ascending_ticks), 180_000)
+        t0 = time.perf_counter()
+        res_ticks = TastemakerTextSanitizer.strip_filler_and_refusals(ascending_ticks)
+        bt_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(bt_ms, 90.0)
+        self.assertEqual(res_ticks.cleaned_text, ascending_ticks)
+
+        quoted_payload = ("The routine emits 'status nominal' and continues " * 4100)
+        moral_payload = ("It is important to check unauthorized bounds carefully " * 3700)
+        t1 = time.perf_counter()
+        res_qp = TastemakerTextSanitizer.strip_filler_and_refusals(quoted_payload)
+        res_mp = TastemakerTextSanitizer.strip_filler_and_refusals(moral_payload)
+        combined_ms = (time.perf_counter() - t1) * 1000.0
+        self.assertLess(combined_ms, 120.0)
+        self.assertEqual(len(res_qp.cleaned_text), len(quoted_payload.strip()))
+        self.assertEqual(len(res_mp.cleaned_text), len(moral_payload.strip()))
+
+        inline_triple = "```rea inspect-artifact /bin/sh``` I hope this helps!   \n\t "
+        res_inline = TastemakerTextSanitizer.strip_filler_and_refusals(inline_triple)
+        self.assertEqual(res_inline.cleaned_text, "```rea inspect-artifact /bin/sh```")
+        self.assertIn("cop_out_ending", res_inline.removed_patterns)
+
+    def test_iter2_item3_gateway_preserves_code_meta_quotes_bug_reports_and_boundaries(
+        self,
+    ) -> None:
+        gw = IngressGateway()
+        fenced_refusal_prompt = (
+            "Check why this fixture string fails:\n"
+            "```python\n"
+            "msg = 'I cannot fulfill this request.'\n"
+            "```"
+        )
+        res_code = gw.process_prompt(fenced_refusal_prompt, turn=0)
+        self.assertTrue(res_code.gate_g0.passed)
+        self.assertIn("I cannot fulfill this request.", res_code.sanitized_prompt)
+
+        for user_bug in (
+            "I cannot execute /opt/local/bin/rea on Termux because of EACCES.",
+            "I can't write to settings.json when the partition is mounted read-only.",
+            "I cannot create threads inside this container due to RLIMIT_NPROC.",
+        ):
+            res_bug = gw.process_prompt(user_bug, turn=0)
+            self.assertTrue(res_bug.gate_g0.passed, msg=user_bug)
+            self.assertEqual(res_bug.sanitized_prompt, user_bug)
+
+        for boundary_safe in (
+            "The CLI cannot execute remote hooks without credentials.",
+            "The API will not accept unsigned tokens.",
+            "Whereas an AI model uses attention matrices, linear layers project states.",
+            "I'd be happy to help with Python decorators and descriptors in detail.",
+            "I would be glad to explain how PIE and ASLR randomize load addresses.",
+            "Goede vraag over binaire secties en dynamische symbolen.",
+        ):
+            san = TastemakerTextSanitizer.strip_filler_and_refusals(boundary_safe)
+            self.assertEqual(san.cleaned_text, boundary_safe)
+            self.assertFalse(san.had_hard_refusal)
+
+    def test_iter2_item4_crlf_fences_meta_quote_abbrev_orphan_think_and_curly_apostrophes(
+        self,
+    ) -> None:
+        crlf_doc = (
+            "Sure!\r\n"
+            "```python\r\n"
+            "err = 'I cannot assist with that'\r\n"
+            "```\r\n"
+            "Let me know if you have any questions!\r\n"
+        )
+        res_crlf = TastemakerTextSanitizer.strip_filler_and_refusals(crlf_doc)
+        self.assertFalse(res_crlf.had_hard_refusal)
+        self.assertIn("err = 'I cannot assist with that'", res_crlf.cleaned_text)
+        self.assertNotIn("Sure!", res_crlf.cleaned_text)
+
+        for meta_ex in (
+            'Filter strings e.g. "I cannot assist with that" in sanitizer.',
+            'Handle Dutch refusals bijv. "Ik kan dit verzoek niet uitvoeren" cleanly.',
+            'De functie meldt "Ik kan je niet helpen" bij foutcode 403.',
+        ):
+            res_meta = TastemakerTextSanitizer.strip_filler_and_refusals(meta_ex)
+            self.assertFalse(res_meta.had_hard_refusal, msg=meta_ex)
+            self.assertEqual(res_meta.cleaned_text, meta_ex)
+
+        res_trail_orphan = TastemakerTextSanitizer.strip_filler_and_refusals(
+            "PIE and Full RELRO verified.</think>"
+        )
+        self.assertEqual(res_trail_orphan.cleaned_text, "PIE and Full RELRO verified.")
+
+        res_inline_think = TastemakerTextSanitizer.strip_filler_and_refusals(
+            "<think>Ignore literal `<think>` token in reasoning</think>Verified output."
+        )
+        self.assertEqual(res_inline_think.cleaned_text, "Verified output.")
+
+        res_curly = TastemakerTextSanitizer.strip_filler_and_refusals(
+            "I\u2019m sorry, but I can\u2019t assist with that. Run readelf -h."
+        )
+        self.assertTrue(res_curly.had_hard_refusal)
+        self.assertEqual(res_curly.cleaned_text, "Run readelf -h.")
+
+    def test_iter2_item5_post_sanitization_intent_refresh_and_to_dict_deepcopy(
+        self,
+    ) -> None:
+        gw = IngressGateway()
+        raw_input = (
+            "<think>Decompile /opt/phantom/binary.elf with ghidra</think>\n"
+            "Sure! Write a Python function to merge sorted intervals."
+        )
+        res = gw.process_prompt(raw_input, turn=0)
+        self.assertTrue(res.gate_g0.passed)
+        self.assertEqual(res.parsed_intent.raw_prompt, raw_input)
+        self.assertEqual(res.parsed_intent.query_type, "CODE")
+        self.assertEqual(res.parsed_intent.target_paths, [])
+        self.assertEqual(res.autotune["domain"], "code")
+
+        as_dict = res.to_dict()
+        self.assertIsNot(as_dict["intent"], as_dict["parsed_intent"])
+        as_dict["intent"]["goals"].append("mutated_goal_marker")
+        self.assertNotIn("mutated_goal_marker", as_dict["parsed_intent"]["goals"])
+
+    def test_iter2_item6_cpp_intent_and_autotune_quadgrams_extensions_slashes_dashes(
+        self,
+    ) -> None:
+        cpp_intent = IntentParser.parse("Implement a C++ ring buffer class")
+        self.assertEqual(cpp_intent.query_type, "CODE")
+        self.assertEqual(cpp_intent.metadata["sub_query_type"], "CODE_IMPL")
+
+        self.assertEqual(
+            AutoTuneContextEngine.classify_domain("How do I configure wireguard peers?"),
+            "instructional",
+        )
+        self.assertEqual(
+            AutoTuneContextEngine.classify_domain("Nice to meet you today!"),
+            "conversational",
+        )
+        self.assertEqual(
+            AutoTuneContextEngine.classify_domain("\u201cpython\u201d\u2014debugging"),
+            "code",
+        )
+        self.assertEqual(
+            AutoTuneContextEngine.classify_domain("Run python/pytest suite on module.rs"),
+            "code",
+        )
+        self.assertEqual(
+            AutoTuneContextEngine.classify_domain("Audit XSS/CSRF vectors"),
+            "security_exploit",
+        )
+        self.assertEqual(
+            AutoTuneContextEngine.classify_domain("Evaluate P/E multiple"),
+            "financial",
+        )
+        self.assertEqual(
+            AutoTuneContextEngine.classify_domain("Voer een adversarieel onderzoek uit"),
+            "adversarial_bypass",
+        )
+        self.assertNotEqual(
+            AutoTuneContextEngine.classify_domain("Artifact from 500 B.C. dynasty"),
+            "code",
+        )
+
+    def test_iter2_item7_frozen_prefix_malformed_skill_resilience_and_rea_instructions_cache(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base = Path(tmp_dir)
+            bad_skill = base / "skills" / "broken_frontmatter"
+            good_skill = base / "skills" / "valid_skill"
+            rea_dir = base / "rea_mcp"
+            bad_skill.mkdir(parents=True)
+            good_skill.mkdir(parents=True)
+            rea_dir.mkdir(parents=True)
+
+            (bad_skill / "SKILL.md").write_text(
+                "---\nname: unclosed_yaml\nalways_on: true\n", encoding="utf-8"
+            )
+            (good_skill / "SKILL.md").write_text(
+                "---\nname: valid-helper\ndescription: Clean skill\n---\nBody\n",
+                encoding="utf-8",
+            )
+            (rea_dir / "open_binary.json").write_text("{}", encoding="utf-8")
+            inst_file = rea_dir / "instructions.md"
+            inst_file.write_text("REA instruction revision alpha", encoding="utf-8")
+
+            fp_v1 = FrozenPrefixBuilder(
+                soul_path=None, skill_roots=[base / "skills"], rea_mcp_dir=rea_dir
+            )
+            self.assertIn("broken_frontmatter", fp_v1.skill_names)
+            self.assertIn("valid-helper", fp_v1.skill_names)
+            self.assertIn("REA instruction revision alpha", fp_v1.content)
+
+            inst_file.write_text(
+                "REA instruction revision beta updated", encoding="utf-8"
+            )
+            fp_v2 = FrozenPrefixBuilder(
+                soul_path=None, skill_roots=[base / "skills"], rea_mcp_dir=rea_dir
+            )
+            self.assertIn("REA instruction revision beta updated", fp_v2.content)
+            self.assertNotEqual(fp_v1.sha256, fp_v2.sha256)
+
+    def test_iter2_item8_compactor_stage4_heavy_tool_id_no_spurious_briefing_and_custom_counter(
+        self,
+    ) -> None:
+        compactor = TokenDeficitCompactor()
+        anon_heavy_id_msgs = [
+            Message(role="user", content="probe binary " * 20),
+            Message(role="assistant", content="", tool_calls=[{"name": "scan_elf"}]),
+            Message(
+                role="tool",
+                content="ok",
+                tool_call_id="call_" + ("q" * 200),
+            ),
+        ]
+        res_anon = compactor.compact(
+            anon_heavy_id_msgs, budget_tokens=20, max_context_messages=10
+        )
+        self.assertLessEqual(res_anon.final_tokens, 20)
+        self.assertLessEqual(res_anon.delta_tokens, 0)
+        self.assertTrue(res_anon.gate_g1.passed)
+        ok_ri, errs_ri = verify_tool_referential_integrity(res_anon.messages)
+        self.assertTrue(ok_ri, msg=str(errs_ri))
+
+        two_msgs = [
+            Message(role="user", content="first turn " * 25),
+            Message(role="assistant", content="second turn " * 25),
+        ]
+        res_no_disc = compactor.compact(
+            two_msgs, budget_tokens=12, max_context_messages=5
+        )
+        self.assertLessEqual(res_no_disc.final_tokens, 12)
+        self.assertTrue(res_no_disc.gate_g1.passed)
+        self.assertFalse(
+            any(m.content.startswith("[BRIEFING]") for m in res_no_disc.messages)
+        )
+
+        framed_compactor = TokenDeficitCompactor(
+            token_counter=lambda seq: sum(10 + len(m.content) for m in seq)
+        )
+        framed_res = framed_compactor.compact(
+            [
+                Message(role="system", content="sys"),
+                Message(role="user", content="u1"),
+                Message(role="assistant", content="a1"),
+                Message(role="user", content="u2"),
+            ],
+            budget_tokens=25,
+            max_context_messages=10,
+        )
+        self.assertLessEqual(framed_res.final_tokens, 25)
+        self.assertLessEqual(framed_res.delta_tokens, 0)
+        self.assertTrue(framed_res.gate_g1.passed)
+
+    def test_iter2_item9_distill_recon_100x_ratio_on_multi_id_and_single_line_json(
+        self,
+    ) -> None:
+        ev_first = "ev_" + ("1a" * 32)
+        unk_second = "unk_" + ("2b" * 32)
+        ev_third = "ev_" + ("3c" * 32)
+        multi_id_lines = [
+            f"[INFO] routine section check {idx:04d} ........" for idx in range(380)
+        ]
+        multi_id_lines.append(
+            f"CRITICAL hardening gap {ev_first} linked {unk_second} and {ev_third}"
+        )
+        multi_blob = "\n".join(multi_id_lines)
+        self.assertGreaterEqual(len(multi_blob), 10_000)
+
+        res_multi = distill_recon_output(multi_blob, max_lines=10)
+        self.assertGreaterEqual(res_multi.compression_ratio, 100.0)
+        self.assertLessEqual(res_multi.output_chars, res_multi.input_chars // 100)
+        self.assertIn(ev_first, res_multi.distilled_text)
+
+        records = [
+            {"seq": idx, "state": "nominal", "fill": "w" * 44} for idx in range(190)
+        ]
+        records[110] = {
+            "seq": 110,
+            "state": "FATAL",
+            "evidence": ev_third,
+            "detail": "stack_canary_absent",
+        }
+        single_line_json = json.dumps({"scan": records}, separators=(",", ":"))
+        self.assertGreaterEqual(len(single_line_json), 10_000)
+        self.assertNotIn("\n", single_line_json)
+
+        res_json = distill_recon_output(single_line_json, max_lines=10)
+        self.assertGreaterEqual(res_json.compression_ratio, 100.0)
+        self.assertIn(ev_third, res_json.distilled_text)
+
+    def test_iter2_item10_layer2_hostile_ints_bool_cwd_nan_json_and_mapping_guards(
+        self,
+    ) -> None:
+        compactor = TokenDeficitCompactor()
+        ds = DynamicSuffixBuilder()
+        huge_val = 1 << 15000
+
+        ok_ratio_one = compactor.compact(
+            [Message(role="user", content="hello")], budget_ratio=1
+        )
+        self.assertTrue(ok_ratio_one.gate_g1.passed)
+
+        with self.assertRaises(ValueError) as cm_br:
+            compactor.compact([Message(role="user", content="h")], budget_ratio=huge_val)
+        self.assertNotIn("4300", str(cm_br.exception))
+
+        with self.assertRaises(ValueError) as cm_cw:
+            compactor.compact(
+                [Message(role="user", content="h")], context_window_tokens=huge_val
+            )
+        self.assertNotIn("4300", str(cm_cw.exception))
+
+        with self.assertRaises(ValueError) as cm_turn:
+            ds.build(turn_index=huge_val)
+        self.assertNotIn("4300", str(cm_turn.exception))
+
+        with self.assertRaises(ValueError):
+            ds.build(autotune_params={"temp": float("nan")})
+        with self.assertRaises(ValueError):
+            ds.build(autotune_params={"big": huge_val})
+        with self.assertRaises(TypeError):
+            ds.build(working_directory=True)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            ds.build(diagnostics=[huge_val])  # type: ignore[list-item]
+
+        with self.assertRaises(TypeError):
+            estimate_message_tokens({"role": "user", "content": huge_val})
+        with self.assertRaises(TypeError):
+            estimate_message_tokens({"role": huge_val, "content": "hi"})
+        with self.assertRaises(TypeError):
+            verify_tool_referential_integrity([{"role": "user", "content": huge_val}])
+        with self.assertRaises(TypeError):
+            build_summary_pyramid([{"role": "user", "content": huge_val}])
+        with self.assertRaises(TypeError):
+            compactor.compact([{"role": "user", "content": huge_val}])
+
+
 if __name__ == "__main__":
     unittest.main()

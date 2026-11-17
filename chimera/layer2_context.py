@@ -88,7 +88,165 @@ STANDALONE_REA_STATIC_TOOLS: tuple[str, ...] = (
 
 # Per-file mtime+size caches for <1ms warm prefix construction
 _SKILL_FILE_CACHE: dict[tuple[str, int, int], tuple[dict[str, Any], str]] = {}
-_REA_DIR_CACHE: dict[tuple[str, int], tuple[tuple[str, ...], str]] = {}
+_REA_DIR_CACHE: dict[
+    tuple[str, int, Optional[tuple[int, int]]], tuple[tuple[str, ...], str]
+] = {}
+
+_MAX_JSON_INT_BITS: int = 1024
+_MAX_BOUND_INT_BITS: int = 4096
+_MAX_TURN_INDEX: int = 10_000_000
+_VALID_ROLE_VALUES: frozenset[str] = frozenset(r.value for r in Role)
+_VALID_PROVENANCE_VALUES: frozenset[str] = frozenset(p.value for p in ProvenanceLevel)
+
+
+def _require_bounded_non_bool_int(
+    value: Any,
+    field_name: str,
+    *,
+    max_bits: int = _MAX_BOUND_INT_BITS,
+) -> int:
+    """Validate non-bool int and reject >max_bits integers cleanly without 4300-digit crashes."""
+    ival = _require_non_bool_int(value, field_name)
+    if abs(ival).bit_length() > max_bits:
+        raise ValueError(
+            f"{field_name} exceeds {max_bits}-bit integer bound, got {_safe_value_preview(ival)}"
+        )
+    return ival
+
+
+def _validate_json_safe(value: Any, field_name: str, _depth: int = 0) -> None:
+    """Ensure nested JSON values contain no NaN/Infinity floats or >1024-bit integers."""
+    if _depth > 64:
+        raise ValueError(f"{field_name} exceeds maximum nesting depth (64)")
+    if value is None or isinstance(value, (str, bool)):
+        return
+    if isinstance(value, int):
+        if abs(value).bit_length() > _MAX_JSON_INT_BITS:
+            raise ValueError(
+                f"{field_name} contains integer exceeding {_MAX_JSON_INT_BITS}-bit limit: {_safe_value_preview(value)}"
+            )
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{field_name} must not contain NaN or Infinity")
+        return
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError(
+                    f"{field_name} mapping keys must be str, got {type(k).__name__}"
+                )
+            _validate_json_safe(v, field_name, _depth + 1)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_json_safe(item, field_name, _depth + 1)
+        return
+    raise TypeError(
+        f"{field_name} contains non-JSON-serializable value of type {type(value).__name__}"
+    )
+
+
+def _prevalidate_mapping_message(data: Mapping[str, Any]) -> None:
+    """Validate Mapping message fields BEFORE calling str(...) or Message.from_dict(...)."""
+    raw_role = data.get("role")
+    if raw_role is not None:
+        if not isinstance(raw_role, (Role, str)):
+            raise TypeError(
+                f"Message role must be str or Role, got {type(raw_role).__name__}"
+            )
+        if isinstance(raw_role, str) and raw_role.strip().lower() not in _VALID_ROLE_VALUES:
+            raise ValueError(f"Invalid Role: {_safe_value_preview(raw_role)}")
+
+    raw_content = data.get("content")
+    if raw_content is not None and not isinstance(raw_content, str):
+        raise TypeError(
+            f"Message content must be str or None, got {type(raw_content).__name__}"
+        )
+
+    raw_name = data.get("name")
+    if raw_name is not None and not isinstance(raw_name, str):
+        raise TypeError(
+            f"Message name must be str or None, got {type(raw_name).__name__}"
+        )
+
+    raw_tc_id = data.get("tool_call_id")
+    if raw_tc_id is not None and not isinstance(raw_tc_id, str):
+        raise TypeError(
+            f"Message tool_call_id must be str or None, got {type(raw_tc_id).__name__}"
+        )
+
+    raw_ev_id = data.get("evidence_id")
+    if raw_ev_id is not None:
+        if not isinstance(raw_ev_id, str):
+            raise TypeError(
+                f"Message evidence_id must be str or None, got {type(raw_ev_id).__name__}"
+            )
+        if not EVIDENCE_ID_RE.match(raw_ev_id):
+            raise ValueError(
+                f"Invalid evidence_id {_safe_value_preview(raw_ev_id)}; expected {EVIDENCE_ID_PATTERN}"
+            )
+
+    raw_prov = data.get("provenance")
+    if raw_prov is not None:
+        if not isinstance(raw_prov, (ProvenanceLevel, str)):
+            raise TypeError(
+                f"Message provenance must be str or ProvenanceLevel, got {type(raw_prov).__name__}"
+            )
+        if (
+            isinstance(raw_prov, str)
+            and raw_prov.strip().lower() not in _VALID_PROVENANCE_VALUES
+        ):
+            raise ValueError(
+                f"Invalid ProvenanceLevel: {_safe_value_preview(raw_prov)}"
+            )
+
+    raw_tcs = data.get("tool_calls")
+    if raw_tcs is not None:
+        tcs_seq = _require_non_str_sequence(raw_tcs, "Message.tool_calls")
+        for tc in tcs_seq:
+            if not isinstance(tc, Mapping):
+                raise ValueError(
+                    f"Message.tool_calls entries must be mappings, got {type(tc).__name__}"
+                )
+            _validate_json_safe(tc, "Message.tool_calls")
+
+    raw_meta = data.get("metadata")
+    if raw_meta is not None:
+        if not isinstance(raw_meta, Mapping):
+            raise ValueError(
+                f"Message.metadata must be a mapping, got {type(raw_meta).__name__}"
+            )
+        _validate_json_safe(raw_meta, "Message.metadata")
+
+
+def _coerce_message_strict(
+    msg: Union[Message, Mapping[str, Any]], *, copy_message: bool = False
+) -> Message:
+    """Safely validate and coerce a Message or Mapping without huge-int str/repr crashes."""
+    if isinstance(msg, Message):
+        if not isinstance(msg.content, str):
+            raise TypeError(
+                f"Message content must be str, got {type(msg.content).__name__}"
+            )
+        if msg.name is not None and not isinstance(msg.name, str):
+            raise TypeError(
+                f"Message name must be str or None, got {type(msg.name).__name__}"
+            )
+        if msg.tool_call_id is not None and not isinstance(msg.tool_call_id, str):
+            raise TypeError(
+                f"Message tool_call_id must be str or None, got {type(msg.tool_call_id).__name__}"
+            )
+        if msg.tool_calls:
+            _validate_json_safe(msg.tool_calls, "Message.tool_calls")
+        if msg.metadata:
+            _validate_json_safe(msg.metadata, "Message.metadata")
+        return copy.deepcopy(msg) if copy_message else msg
+    if isinstance(msg, Mapping):
+        _prevalidate_mapping_message(msg)
+        return Message.from_dict(msg)
+    raise TypeError(f"msg must be Message or Mapping, got {type(msg).__name__}")
+
 
 _CANONICAL_ID_TOKEN_RE: re.Pattern[str] = re.compile(
     r"\b(?:ev_[a-f0-9]{64}|unk_[a-f0-9]{64}|obl_[a-f0-9]{8,64})\b"
@@ -122,14 +280,30 @@ class PromptSection:
 
 
 def _load_cached_skill_md(skill_md: Path) -> tuple[dict[str, Any], str]:
-    st = skill_md.stat()
+    try:
+        st = skill_md.stat()
+    except OSError:
+        return {}, ""
     key = (str(skill_md), st.st_mtime_ns, st.st_size)
     cached = _SKILL_FILE_CACHE.get(key)
     if cached is not None:
         return cached
-    raw = skill_md.read_text(encoding="utf-8", errors="replace")
-    fm, body = parse_yaml_frontmatter(raw)
-    result = (fm, body.strip())
+    try:
+        raw = skill_md.read_text(encoding="utf-8", errors="strict")
+    except UnicodeDecodeError:
+        try:
+            raw = skill_md.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return {}, ""
+    except OSError:
+        return {}, ""
+    try:
+        fm, body = parse_yaml_frontmatter(raw)
+        if not isinstance(fm, dict):
+            fm = {}
+        result: tuple[dict[str, Any], str] = (fm, str(body).strip())
+    except (ValueError, TypeError, OSError, UnicodeDecodeError):
+        result = ({}, raw.strip())
     if len(_SKILL_FILE_CACHE) > 256:
         _SKILL_FILE_CACHE.clear()
     _SKILL_FILE_CACHE[key] = result
@@ -137,27 +311,50 @@ def _load_cached_skill_md(skill_md: Path) -> tuple[dict[str, Any], str]:
 
 
 def _load_cached_rea_dir(rea_dir: Path) -> tuple[tuple[str, ...], str]:
-    if not rea_dir.is_dir():
+    try:
+        if not rea_dir.is_dir():
+            return (), ""
+        st = rea_dir.stat()
+    except OSError:
         return (), ""
-    st = rea_dir.stat()
-    key = (str(rea_dir), st.st_mtime_ns)
+
+    inst_path = rea_dir / "instructions.md"
+    inst_sig: Optional[tuple[int, int]] = None
+    try:
+        inst_st = inst_path.stat()
+        inst_sig = (inst_st.st_mtime_ns, inst_st.st_size)
+    except OSError:
+        inst_sig = None
+
+    key = (str(rea_dir), st.st_mtime_ns, inst_sig)
     cached = _REA_DIR_CACHE.get(key)
     if cached is not None:
         return cached
 
     names: list[str] = []
     instructions_text = ""
-    with os.scandir(rea_dir) as it:
-        for entry in it:
-            if not entry.is_file():
-                continue
-            ename = entry.name
-            if ename.endswith(".json"):
-                names.append(ename[:-5])
-            elif ename == "instructions.md":
-                instructions_text = (
-                    Path(entry.path).read_text(encoding="utf-8", errors="replace").strip()
-                )
+    try:
+        with os.scandir(rea_dir) as it:
+            for entry in it:
+                try:
+                    if not entry.is_file():
+                        continue
+                except OSError:
+                    continue
+                ename = entry.name
+                if ename.endswith(".json"):
+                    names.append(ename[:-5])
+                elif ename == "instructions.md":
+                    try:
+                        instructions_text = (
+                            Path(entry.path)
+                            .read_text(encoding="utf-8", errors="replace")
+                            .strip()
+                        )
+                    except OSError:
+                        instructions_text = ""
+    except OSError:
+        return (), ""
     sorted_names = tuple(sorted(set(names)))
     result = (sorted_names, instructions_text)
     if len(_REA_DIR_CACHE) > 16:
@@ -182,12 +379,31 @@ class FrozenPrefixBuilder:
             raise ValueError("agent_role must be a non-empty string")
         self._agent_role = agent_role.strip()
 
+        if soul_path is not None and (
+            isinstance(soul_path, bool) or not isinstance(soul_path, (str, os.PathLike))
+        ):
+            raise TypeError(
+                f"soul_path must be str, PathLike, or None, got {type(soul_path).__name__}"
+            )
+        if rea_mcp_dir is not None and (
+            isinstance(rea_mcp_dir, bool)
+            or not isinstance(rea_mcp_dir, (str, os.PathLike))
+        ):
+            raise TypeError(
+                f"rea_mcp_dir must be str, PathLike, or None, got {type(rea_mcp_dir).__name__}"
+            )
+
         resolved_roots: list[Path] = []
         if skill_roots is None:
             resolved_roots = list(DEFAULT_SKILL_ROOTS)
         else:
             raw_roots = _require_non_str_sequence(skill_roots, "skill_roots")
-            resolved_roots = [Path(r) for r in raw_roots]
+            for r in raw_roots:
+                if isinstance(r, bool) or not isinstance(r, (str, os.PathLike)):
+                    raise TypeError(
+                        f"skill_roots entries must be str or PathLike, got {type(r).__name__}"
+                    )
+                resolved_roots.append(Path(r))
 
         extra_tool_entries: list[str] = []
         if extra_tools is not None:
@@ -196,8 +412,14 @@ class FrozenPrefixBuilder:
                 if isinstance(item, ToolSpec):
                     extra_tool_entries.append(f"{item.name}: {item.description}".strip(": "))
                 elif isinstance(item, Mapping):
-                    tname = str(item.get("name", "")).strip()
-                    tdesc = str(item.get("description", "")).strip()
+                    raw_tname = item.get("name", "")
+                    raw_tdesc = item.get("description", "")
+                    if not isinstance(raw_tname, str) or (
+                        raw_tdesc is not None and not isinstance(raw_tdesc, str)
+                    ):
+                        raise TypeError("extra_tools mapping name/description must be strings")
+                    tname = raw_tname.strip()
+                    tdesc = (raw_tdesc or "").strip()
                     if tname:
                         extra_tool_entries.append(f"{tname}: {tdesc}".strip(": "))
                 elif isinstance(item, str) and item.strip():
@@ -225,18 +447,34 @@ class FrozenPrefixBuilder:
         # Scan & deduplicate skills across roots in priority order, then sort deterministically
         dedup_skills: dict[str, dict[str, Any]] = {}
         for root in resolved_roots:
-            if not root.is_dir():
+            try:
+                if not root.is_dir():
+                    continue
+                entries = sorted(root.iterdir(), key=lambda p: p.name)
+            except OSError:
                 continue
-            entries = sorted(root.iterdir(), key=lambda p: p.name)
             for entry in entries:
                 skill_md = entry / "SKILL.md"
-                if not (entry.is_dir() and skill_md.is_file()):
+                try:
+                    if not (entry.is_dir() and skill_md.is_file()):
+                        continue
+                except OSError:
                     continue
                 fm, body = _load_cached_skill_md(skill_md)
-                canonical_name = str(fm.get("name") or entry.name).strip()
+                raw_fm_name = fm.get("name")
+                canonical_name = (
+                    raw_fm_name.strip()
+                    if isinstance(raw_fm_name, str) and raw_fm_name.strip()
+                    else entry.name.strip()
+                )
                 if not canonical_name or canonical_name in dedup_skills:
                     continue
-                desc = " ".join(str(fm.get("description") or "").split())
+                raw_fm_desc = fm.get("description")
+                desc = (
+                    " ".join(raw_fm_desc.split())
+                    if isinstance(raw_fm_desc, str)
+                    else ""
+                )
                 always_on = bool(fm.get("always_on") is True)
                 dedup_skills[canonical_name] = {
                     "name": canonical_name,
@@ -486,15 +724,27 @@ class DynamicSuffixBuilder:
         extra_notes: Optional[str] = None,
     ) -> list[PromptSection]:
         valid_turn = _require_non_bool_int(turn_index, "turn_index")
-        if valid_turn < 0:
+        if valid_turn < 0 or valid_turn > _MAX_TURN_INDEX:
             raise ValueError(
-                f"turn_index must be >= 0, got {_safe_value_preview(valid_turn)}"
+                f"turn_index must be in [0, {_MAX_TURN_INDEX}], got {_safe_value_preview(valid_turn)}"
             )
 
         built: list[PromptSection] = []
         state_attrs = [f'turn="{valid_turn}"']
         if working_directory is not None:
-            state_attrs.append(f'cwd="{str(working_directory)}"')
+            if isinstance(working_directory, bool) or not isinstance(
+                working_directory, (str, os.PathLike)
+            ):
+                raise TypeError(
+                    f"working_directory must be str, PathLike, or None, got {type(working_directory).__name__}"
+                )
+            cwd_str = os.fspath(working_directory)
+            if not isinstance(cwd_str, str):
+                raise TypeError("working_directory PathLike must resolve to str")
+            if "\x00" in cwd_str:
+                raise ValueError("working_directory must not contain NUL bytes")
+            cwd_safe = cwd_str.replace('"', "&quot;")
+            state_attrs.append(f'cwd="{cwd_safe}"')
         built.append(
             PromptSection(
                 name="turn_state",
@@ -520,8 +770,12 @@ class DynamicSuffixBuilder:
         if autotune_params is not None:
             if not isinstance(autotune_params, Mapping):
                 raise ValueError("autotune_params must be a mapping")
+            _validate_json_safe(autotune_params, "autotune_params")
             serialized_at = json.dumps(
-                dict(autotune_params), sort_keys=True, ensure_ascii=False
+                dict(autotune_params),
+                sort_keys=True,
+                ensure_ascii=False,
+                allow_nan=False,
             )
             built.append(
                 PromptSection(
@@ -535,12 +789,24 @@ class DynamicSuffixBuilder:
         if registry_deltas is not None:
             deltas_seq = _require_non_str_sequence(registry_deltas, "registry_deltas")
             if deltas_seq:
-                delta_lines = [
-                    item
-                    if isinstance(item, str)
-                    else json.dumps(dict(item), sort_keys=True, ensure_ascii=False)
-                    for item in deltas_seq
-                ]
+                delta_lines: list[str] = []
+                for item in deltas_seq:
+                    if isinstance(item, str):
+                        delta_lines.append(item)
+                    elif isinstance(item, Mapping):
+                        _validate_json_safe(item, "registry_deltas")
+                        delta_lines.append(
+                            json.dumps(
+                                dict(item),
+                                sort_keys=True,
+                                ensure_ascii=False,
+                                allow_nan=False,
+                            )
+                        )
+                    else:
+                        raise TypeError(
+                            f"registry_deltas items must be str or Mapping, got {type(item).__name__}"
+                        )
                 built.append(
                     PromptSection(
                         name="registry_deltas",
@@ -566,9 +832,23 @@ class DynamicSuffixBuilder:
                             f"{entry.obligation_id}:{entry.status}:{entry.boundary}"
                         )
                     elif isinstance(entry, Mapping):
-                        oid = entry.get("obligation_id") or entry.get("id") or "?"
+                        raw_oid = entry.get("obligation_id")
+                        if raw_oid is None:
+                            raw_oid = entry.get("id")
+                        raw_status = entry.get("status")
+                        raw_boundary = entry.get("boundary")
+                        for fld_val, fld_name in (
+                            (raw_oid, "obligation_id"),
+                            (raw_status, "status"),
+                            (raw_boundary, "boundary"),
+                        ):
+                            if fld_val is not None and not isinstance(fld_val, str):
+                                raise TypeError(
+                                    f"obligations_summary {fld_name} must be str or None, got {type(fld_val).__name__}"
+                                )
+                        oid = raw_oid or "?"
                         obl_lines.append(
-                            f"{oid}:{entry.get('status', '?')}:{entry.get('boundary', '?')}"
+                            f"{oid}:{raw_status if raw_status is not None else '?'}:{raw_boundary if raw_boundary is not None else '?'}"
                         )
                     else:
                         raise ValueError("Invalid entry in obligations_summary")
@@ -586,8 +866,14 @@ class DynamicSuffixBuilder:
         if memory_pyramid is not None:
             if not isinstance(memory_pyramid, Mapping):
                 raise ValueError("memory_pyramid must be a mapping")
-            l2 = str(memory_pyramid.get("L2", "")).strip()
-            l1 = str(memory_pyramid.get("L1", "")).strip()
+            raw_l2 = memory_pyramid.get("L2", "")
+            raw_l1 = memory_pyramid.get("L1", "")
+            if (raw_l2 is not None and not isinstance(raw_l2, str)) or (
+                raw_l1 is not None and not isinstance(raw_l1, str)
+            ):
+                raise TypeError("memory_pyramid L1 and L2 values must be strings")
+            l2 = (raw_l2 or "").strip()
+            l1 = (raw_l1 or "").strip()
             if l2 or l1:
                 built.append(
                     PromptSection(
@@ -603,7 +889,15 @@ class DynamicSuffixBuilder:
                 diag_text = diagnostics.strip()
             else:
                 diag_seq = _require_non_str_sequence(diagnostics, "diagnostics")
-                diag_text = "\n".join(str(x) for x in diag_seq if str(x).strip())
+                diag_items: list[str] = []
+                for x in diag_seq:
+                    if not isinstance(x, str):
+                        raise TypeError(
+                            f"diagnostics items must be str, got {type(x).__name__}"
+                        )
+                    if x.strip():
+                        diag_items.append(x)
+                diag_text = "\n".join(diag_items)
             if diag_text:
                 built.append(
                     PromptSection(
@@ -684,7 +978,7 @@ def truncate_tool_output(
     max_bytes: int = MAX_TOOL_RESULT_BYTES,
 ) -> tuple[str, str, bool]:
     """Proactively cap tool output at max_bytes with UTF-8 safety and ev_<sha256> pointer (F9)."""
-    max_b = _require_non_bool_int(max_bytes, "max_bytes")
+    max_b = _require_bounded_non_bool_int(max_bytes, "max_bytes")
     if max_b <= 0:
         raise ValueError(
             f"max_bytes must be a positive integer (> 0), got {_safe_value_preview(max_b)}"
@@ -765,40 +1059,26 @@ def estimate_text_tokens(text: str) -> int:
 
 def estimate_message_tokens(msg: Union[Message, Mapping[str, Any]]) -> int:
     """Estimate token footprint of a single Message (>= 1 token per message)."""
-    if isinstance(msg, Message):
-        content_bytes = len((msg.content or "").encode("utf-8", errors="replace"))
-        tc_bytes = (
-            len(
-                json.dumps(
-                    msg.tool_calls, separators=(",", ":"), ensure_ascii=False
-                ).encode("utf-8", errors="replace")
-            )
-            if msg.tool_calls
-            else 0
+    coerced_msg = _coerce_message_strict(msg, copy_message=False)
+    content_bytes = len((coerced_msg.content or "").encode("utf-8", errors="replace"))
+    tc_bytes = (
+        len(
+            json.dumps(
+                coerced_msg.tool_calls,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8", errors="replace")
         )
-        name_bytes = len(msg.name.encode("utf-8")) if msg.name else 0
-        id_bytes = len(msg.tool_call_id.encode("utf-8")) if msg.tool_call_id else 0
-    elif isinstance(msg, Mapping):
-        raw_c = msg.get("content") or ""
-        content_bytes = len(str(raw_c).encode("utf-8", errors="replace"))
-        raw_tc = msg.get("tool_calls") or []
-        tc_bytes = (
-            len(
-                json.dumps(raw_tc, separators=(",", ":"), ensure_ascii=False).encode(
-                    "utf-8", errors="replace"
-                )
-            )
-            if raw_tc
-            else 0
-        )
-        raw_name = msg.get("name")
-        name_bytes = len(str(raw_name).encode("utf-8")) if raw_name else 0
-        raw_id = msg.get("tool_call_id")
-        id_bytes = len(str(raw_id).encode("utf-8")) if raw_id else 0
-    else:
-        raise TypeError(
-            f"msg must be Message or Mapping, got {type(msg).__name__}"
-        )
+        if coerced_msg.tool_calls
+        else 0
+    )
+    name_bytes = len(coerced_msg.name.encode("utf-8")) if coerced_msg.name else 0
+    id_bytes = (
+        len(coerced_msg.tool_call_id.encode("utf-8"))
+        if coerced_msg.tool_call_id
+        else 0
+    )
 
     total_bytes = content_bytes + tc_bytes + name_bytes + id_bytes
     return max(1, (total_bytes + 3) // 4)
@@ -816,8 +1096,8 @@ def _extract_declared_call_ids(msg: Message) -> list[str]:
     ids: list[str] = []
     for idx, tc in enumerate(msg.tool_calls):
         raw_id = tc.get("id") or tc.get("tool_call_id")
-        if raw_id is not None and str(raw_id).strip():
-            ids.append(str(raw_id).strip())
+        if isinstance(raw_id, str) and raw_id.strip():
+            ids.append(raw_id.strip())
         else:
             ids.append(f"__anon_call_{idx}__")
     return ids
@@ -829,7 +1109,7 @@ def verify_tool_referential_integrity(
     """Verify 0 orphan role='tool' responses and 0 unanswered assistant.tool_calls."""
     seq = _require_non_str_sequence(messages, "messages")
     coerced: list[Message] = [
-        m if isinstance(m, Message) else Message.from_dict(m) for m in seq
+        _coerce_message_strict(m, copy_message=False) for m in seq
     ]
     errors: list[str] = []
     idx = 0
@@ -916,7 +1196,7 @@ def build_summary_pyramid(
         return {"L0": "", "L1": "", "L2": ""}
 
     msgs: list[Message] = [
-        m if isinstance(m, Message) else Message.from_dict(m) for m in seq
+        _coerce_message_strict(m, copy_message=False) for m in seq
     ]
     l0 = msgs[-1].content or ""
 
@@ -1102,12 +1382,14 @@ class TokenDeficitCompactor:
         max_tool_result_bytes: int = MAX_TOOL_RESULT_BYTES,
         floor_turns: int = 8,
     ) -> None:
-        max_b = _require_non_bool_int(max_tool_result_bytes, "max_tool_result_bytes")
+        max_b = _require_bounded_non_bool_int(
+            max_tool_result_bytes, "max_tool_result_bytes"
+        )
         if max_b <= 0:
             raise ValueError(
                 f"max_tool_result_bytes must be > 0, got {_safe_value_preview(max_b)}"
             )
-        ft = _require_non_bool_int(floor_turns, "floor_turns")
+        ft = _require_bounded_non_bool_int(floor_turns, "floor_turns")
         if ft < 1:
             raise ValueError(
                 f"floor_turns must be >= 1, got {_safe_value_preview(ft)}"
@@ -1119,7 +1401,10 @@ class TokenDeficitCompactor:
     def _count_tokens(self, msgs: Sequence[Message]) -> int:
         if self.token_counter is not None:
             val = self.token_counter(msgs)
-            return max(0, int(val))
+            ival = int(val)
+            if abs(ival).bit_length() > _MAX_BOUND_INT_BITS:
+                raise ValueError("token_counter returned integer exceeding supported bit bound")
+            return max(0, ival)
         return estimate_messages_tokens(msgs)
 
     def _tool_bytes_compliant(self, msgs: Sequence[Message]) -> bool:
@@ -1153,44 +1438,56 @@ class TokenDeficitCompactor:
         """Compact messages across reachable Stages 0..4 until delta_tokens <= 0 and count <= max."""
         raw_seq = _require_non_str_sequence(messages, "messages")
         work_msgs: list[Message] = [
-            copy.deepcopy(m) if isinstance(m, Message) else Message.from_dict(m)
-            for m in raw_seq
+            _coerce_message_strict(m, copy_message=True) for m in raw_seq
         ]
 
-        cw = _require_non_bool_int(context_window_tokens, "context_window_tokens")
+        cw = _require_bounded_non_bool_int(
+            context_window_tokens, "context_window_tokens"
+        )
         if cw <= 0:
             raise ValueError(
                 f"context_window_tokens must be > 0, got {_safe_value_preview(cw)}"
             )
 
-        max_msgs = _require_non_bool_int(max_context_messages, "max_context_messages")
+        max_msgs = _require_bounded_non_bool_int(
+            max_context_messages, "max_context_messages"
+        )
         if max_msgs < 0 or (len(work_msgs) > 0 and max_msgs < 1):
             raise ValueError(
                 f"max_context_messages must be >= 1 when messages are present, got {_safe_value_preview(max_msgs)}"
             )
 
-        if (
-            isinstance(budget_ratio, bool)
-            or not isinstance(budget_ratio, (int, float))
-            or not math.isfinite(float(budget_ratio))
-            or not (0.0 < float(budget_ratio) <= 1.0)
+        if isinstance(budget_ratio, bool) or not isinstance(
+            budget_ratio, (int, float)
         ):
             raise ValueError(
                 f"budget_ratio must be in (0.0, 1.0], got {_safe_value_preview(budget_ratio)}"
             )
+        if isinstance(budget_ratio, int):
+            if budget_ratio != 1:
+                raise ValueError(
+                    f"budget_ratio must be in (0.0, 1.0], got {_safe_value_preview(budget_ratio)}"
+                )
+            ratio_f = 1.0
+        else:
+            if not math.isfinite(budget_ratio) or not (0.0 < budget_ratio <= 1.0):
+                raise ValueError(
+                    f"budget_ratio must be in (0.0, 1.0], got {_safe_value_preview(budget_ratio)}"
+                )
+            ratio_f = float(budget_ratio)
 
         if budget_tokens is not None:
-            eff_budget = _require_non_bool_int(budget_tokens, "budget_tokens")
+            eff_budget = _require_bounded_non_bool_int(budget_tokens, "budget_tokens")
             if eff_budget <= 0:
                 raise ValueError(
                     f"budget_tokens must be > 0, got {_safe_value_preview(eff_budget)}"
                 )
         else:
             if cw.bit_length() > 900:
-                scaled_num = round(float(budget_ratio) * 10000)
+                scaled_num = round(ratio_f * 10000)
                 eff_budget = max(1, (cw * scaled_num) // 10000)
             else:
-                eff_budget = max(1, int(math.floor(cw * float(budget_ratio))))
+                eff_budget = max(1, int(math.floor(cw * ratio_f)))
 
         ctrl = gate_controller if gate_controller is not None else QualityGateController()
 
@@ -1290,11 +1587,15 @@ class TokenDeficitCompactor:
         discarded_msgs: list[Message] = []
 
         def _assemble_stage2(
-            cur_units: list[list[Message]], dropped: list[Message]
+            cur_units: list[list[Message]],
+            dropped: list[Message],
+            *,
+            allow_drop_note: bool = False,
         ) -> list[Message]:
             flat_rem = [m for u in cur_units for m in u]
+            base_msgs = pinned_system + flat_rem
             if not dropped:
-                return pinned_system + flat_rem
+                return base_msgs
             dropped_pyr = build_summary_pyramid(dropped)
             note = Message(
                 role=Role.SYSTEM.value,
@@ -1302,16 +1603,20 @@ class TokenDeficitCompactor:
                 provenance=ProvenanceLevel.USER_DIRECT,
             )
             with_note = pinned_system + [note] + flat_rem
-            if len(with_note) <= max_msgs and self._count_tokens(with_note) <= eff_budget:
+            if len(with_note) > max_msgs:
+                return base_msgs
+            if not allow_drop_note:
                 return with_note
-            # Keep note if it stays smaller than pre-drop state and fits max_msgs - 0
-            if len(with_note) <= max_msgs:
+            if (
+                self._count_tokens(with_note) <= eff_budget
+                or self._count_tokens(base_msgs) > eff_budget
+            ):
                 return with_note
-            return pinned_system + flat_rem
+            return base_msgs
 
         # Stage 2: Sliding window from head of dynamic suffix down to protected floor K
         while len(units) > 1:
-            cand_stage2 = _assemble_stage2(units, discarded_msgs)
+            cand_stage2 = _assemble_stage2(units, discarded_msgs, allow_drop_note=False)
             if _fits(cand_stage2):
                 break
             rem_after_pop = sum(len(u) for u in units[1:])
@@ -1320,13 +1625,13 @@ class TokenDeficitCompactor:
             popped_unit = units.pop(0)
             discarded_msgs.extend(popped_unit)
 
-        stage2_msgs = _assemble_stage2(units, discarded_msgs)
+        stage2_msgs = _assemble_stage2(units, discarded_msgs, allow_drop_note=True)
         if _fits(stage2_msgs):
             return _finalize(stage2_msgs, 2, "")
 
         # Stage 3: Atomic pruning of matched intermediate (assistant tool_calls, tool) pairs inside floor
         while len(units) >= 3:
-            cand_stage3 = _assemble_stage2(units, discarded_msgs)
+            cand_stage3 = _assemble_stage2(units, discarded_msgs, allow_drop_note=False)
             if _fits(cand_stage3):
                 break
             mid_tool_idx: Optional[int] = None
@@ -1339,7 +1644,7 @@ class TokenDeficitCompactor:
             removed_pair = units.pop(mid_tool_idx)
             discarded_msgs.extend(removed_pair)
 
-        stage3_msgs = _assemble_stage2(units, discarded_msgs)
+        stage3_msgs = _assemble_stage2(units, discarded_msgs, allow_drop_note=True)
         if _fits(stage3_msgs):
             return _finalize(stage3_msgs, 3, "")
 
@@ -1386,7 +1691,7 @@ class TokenDeficitCompactor:
         stage4_prefix: list[Message] = []
         if pinned_system and max_slot_count >= 3:
             stage4_prefix.append(copy.deepcopy(pinned_system[0]))
-        if max_slot_count >= 2:
+        if max_slot_count >= 2 and discarded_msgs:
             stage4_prefix.append(brief_msg)
 
         avail_tail_slots = max_slot_count - len(stage4_prefix)
@@ -1420,49 +1725,48 @@ class TokenDeficitCompactor:
                 stage4_msgs = [single]
             elif pinned_system:
                 stage4_msgs = [copy.deepcopy(pinned_system[0])]
-            else:
+            elif discarded_msgs:
                 stage4_msgs = [brief_msg]
+            else:
+                stage4_msgs = []
 
-        # Enforce strict token budget via UTF-8-safe per-message byte bounding if still over eff_budget
-        if self._count_tokens(stage4_msgs) > eff_budget:
-            # First collapse any surviving tool-pair units whose tool_calls JSON alone overflows per-msg share
-            per_share = max(1, eff_budget // len(stage4_msgs))
-            has_heavy_tc = any(
-                m.tool_calls and estimate_message_tokens(m) > per_share
-                for m in stage4_msgs
-            )
-            if has_heavy_tc:
-                rebuilt: list[Message] = []
-                idx_s4 = 0
-                while idx_s4 < len(stage4_msgs):
-                    cur_m = stage4_msgs[idx_s4]
-                    if cur_m.role == Role.ASSISTANT.value and cur_m.tool_calls:
-                        grp = [cur_m]
-                        j_s4 = idx_s4 + 1
-                        while (
-                            j_s4 < len(stage4_msgs)
-                            and stage4_msgs[j_s4].role == Role.TOOL.value
-                        ):
-                            grp.append(stage4_msgs[j_s4])
-                            j_s4 += 1
-                        rebuilt.append(_collapse_tool_unit_to_single_message(grp))
-                        idx_s4 = j_s4
-                    else:
-                        rebuilt.append(cur_m)
-                        idx_s4 += 1
-                stage4_msgs = rebuilt
+        def _collapse_stage4_tool_units(seq_m: list[Message]) -> list[Message]:
+            rebuilt: list[Message] = []
+            idx_s4 = 0
+            while idx_s4 < len(seq_m):
+                cur_m = seq_m[idx_s4]
+                if cur_m.role == Role.ASSISTANT.value and cur_m.tool_calls:
+                    grp = [cur_m]
+                    j_s4 = idx_s4 + 1
+                    while (
+                        j_s4 < len(seq_m)
+                        and seq_m[j_s4].role == Role.TOOL.value
+                    ):
+                        grp.append(seq_m[j_s4])
+                        j_s4 += 1
+                    rebuilt.append(_collapse_tool_unit_to_single_message(grp))
+                    idx_s4 = j_s4
+                elif cur_m.role == Role.TOOL.value:
+                    rebuilt.append(_collapse_tool_unit_to_single_message([cur_m]))
+                    idx_s4 += 1
+                else:
+                    rebuilt.append(cur_m)
+                    idx_s4 += 1
+            return rebuilt
 
-            # Iteratively tighten per-message UTF-8 byte cap until _count_tokens(stage4_msgs) <= eff_budget
-            n_m = len(stage4_msgs)
+        def _trim_stage4_candidate(template_msgs: list[Message]) -> list[Message]:
+            working = [copy.deepcopy(m) for m in template_msgs]
+            if not working or self._count_tokens(working) <= eff_budget:
+                return working
+            n_m = len(working)
             base_tokens = eff_budget // n_m
             rem_tokens = eff_budget % n_m
             byte_caps = [
                 max(1, (base_tokens + (1 if i < rem_tokens else 0)) * 4)
                 for i in range(n_m)
             ]
-
-            for _ in range(20):
-                for i, m in enumerate(stage4_msgs):
+            for _ in range(22):
+                for i, m in enumerate(working):
                     overhead_b = (
                         len(m.name.encode("utf-8")) if m.name else 0
                     ) + (
@@ -1483,10 +1787,58 @@ class TokenDeficitCompactor:
                     m.content = _utf8_safe_head(
                         (m.content or "").encode("utf-8"), content_cap
                     )
-
-                if self._count_tokens(stage4_msgs) <= eff_budget:
+                if self._count_tokens(working) <= eff_budget:
                     break
-                byte_caps = [max(0, cap // 2) for cap in byte_caps]
+                if all(cap == 0 for cap in byte_caps):
+                    break
+                byte_caps = [cap // 2 for cap in byte_caps]
+            return working
+
+        # Enforce strict token budget via UTF-8-safe per-message byte bounding if still over eff_budget
+        if stage4_msgs and self._count_tokens(stage4_msgs) > eff_budget:
+            stage4_template = [copy.deepcopy(m) for m in stage4_msgs]
+            per_share = max(1, eff_budget // len(stage4_template))
+            has_heavy_tc = any(
+                (m.tool_calls or m.role == Role.TOOL.value)
+                and (
+                    estimate_message_tokens(m) > per_share
+                    or self._count_tokens([m]) > per_share
+                )
+                for m in stage4_template
+            )
+            if has_heavy_tc:
+                stage4_template = _collapse_stage4_tool_units(stage4_template)
+
+            trimmed_s4 = _trim_stage4_candidate(stage4_template)
+
+            if self._count_tokens(trimmed_s4) > eff_budget:
+                # (a) Collapse any remaining multi-message or standalone tool units
+                if any(
+                    m.tool_calls or m.role == Role.TOOL.value
+                    for m in stage4_template
+                ):
+                    stage4_template = _collapse_stage4_tool_units(stage4_template)
+                    trimmed_s4 = _trim_stage4_candidate(stage4_template)
+
+                # (b) Iteratively drop leading messages (brief_msg first, then oldest prefix down to 1 msg)
+                while (
+                    self._count_tokens(trimmed_s4) > eff_budget
+                    and len(stage4_template) > 1
+                ):
+                    brief_idx = next(
+                        (
+                            i
+                            for i, m in enumerate(stage4_template[:-1])
+                            if m.role == Role.SYSTEM.value
+                            and (m.content or "").startswith("[BRIEFING] ")
+                        ),
+                        None,
+                    )
+                    drop_idx = brief_idx if brief_idx is not None else 0
+                    stage4_template.pop(drop_idx)
+                    trimmed_s4 = _trim_stage4_candidate(stage4_template)
+
+            stage4_msgs = trimmed_s4
 
         # Ensure tool messages also obey max_tool_result_bytes
         for m in stage4_msgs:
@@ -1523,20 +1875,103 @@ def _compact_line_preserving_ids(line: str, max_chars: int) -> str:
     if len(cleaned) <= max_chars:
         return cleaned
 
-    id_tokens = _CANONICAL_ID_TOKEN_RE.findall(cleaned)
+    id_tokens = list(dict.fromkeys(_CANONICAL_ID_TOKEN_RE.findall(cleaned)))
     if not id_tokens:
         return _bounded_char_slice(cleaned, max_chars)
+
+    kept_ids: list[str] = [id_tokens[0]]
+    cur_len = len(id_tokens[0])
+    for extra_id in id_tokens[1:]:
+        cand_len = cur_len + 1 + len(extra_id)
+        if cand_len <= max_chars:
+            kept_ids.append(extra_id)
+            cur_len = cand_len
+        else:
+            break
+
+    ids_joined = " ".join(kept_ids)
+    if len(ids_joined) >= max_chars:
+        return ids_joined
 
     # Remove IDs from remainder to grab concise context words, then recombine intact IDs + context
     stripped_rest = _CANONICAL_ID_TOKEN_RE.sub("", cleaned)
     stripped_rest = " ".join(stripped_rest.split()).strip(" :;,-|")
-    ids_joined = " ".join(dict.fromkeys(id_tokens))
-    if len(ids_joined) >= max_chars:
-        return ids_joined
     rem_budget = max_chars - len(ids_joined) - 1
     if rem_budget <= 4 or not stripped_rest:
         return ids_joined
     return f"{ids_joined} {_bounded_char_slice(stripped_rest, rem_budget)}"
+
+
+def _split_long_recon_line(s_ln: str) -> list[str]:
+    """Split >320-char single-line logs (clauses, JSON arrays, comma/space blobs) without splitting canonical IDs."""
+    if len(s_ln) <= 320:
+        return [s_ln]
+
+    initial_parts: list[str] = []
+    if "; " in s_ln or ". " in s_ln:
+        for cl in re.split(r"(?<=[.;])\s+", s_ln):
+            if cl.strip():
+                initial_parts.append(cl.strip())
+    else:
+        initial_parts.append(s_ln)
+
+    mid_parts: list[str] = []
+    for part in initial_parts:
+        if len(part) > 320 and ("}" in part and "{" in part):
+            for obj_chunk in re.split(r"(?<=\})\s*,\s*(?=\{)", part):
+                if obj_chunk.strip():
+                    mid_parts.append(obj_chunk.strip())
+        else:
+            mid_parts.append(part)
+
+    out_chunks: list[str] = []
+    for piece in mid_parts:
+        if len(piece) <= 320:
+            out_chunks.append(piece)
+            continue
+        id_spans = [
+            (m.start(), m.end()) for m in _CANONICAL_ID_TOKEN_RE.finditer(piece)
+        ]
+        span_idx = 0
+        pos = 0
+        plen = len(piece)
+        while pos < plen:
+            if plen - pos <= 320:
+                tail_chunk = piece[pos:].strip(" ,;|")
+                if tail_chunk:
+                    out_chunks.append(tail_chunk)
+                break
+            target = min(plen, pos + 240)
+            while span_idx < len(id_spans) and id_spans[span_idx][1] <= pos:
+                span_idx += 1
+            # Pick last delimiter in [pos + 120, min(plen, pos + 280)] that does not cut an ID span
+            win_lo = pos + 120
+            win_hi = min(plen, pos + 280)
+            cut = -1
+            for cand_pos in range(win_hi - 1, win_lo - 1, -1):
+                ch = piece[cand_pos]
+                if ch in (" ", "\t", ",", "|", ";"):
+                    in_id = any(
+                        s_start < cand_pos < s_end
+                        for s_start, s_end in id_spans[span_idx:]
+                        if s_start < win_hi
+                    )
+                    if not in_id:
+                        cut = cand_pos + 1
+                        break
+            if cut == -1:
+                cut = target
+                for s_start, s_end in id_spans[span_idx:]:
+                    if s_start >= cut:
+                        break
+                    if s_start < cut < s_end:
+                        cut = s_end
+                        break
+            chunk_txt = piece[pos:cut].strip(" ,;|")
+            if chunk_txt:
+                out_chunks.append(chunk_txt)
+            pos = max(pos + 1, cut)
+    return out_chunks
 
 
 def _score_recon_line(line: str) -> int:
@@ -1562,7 +1997,7 @@ def distill_recon_output(raw_text: str, max_lines: int = 10) -> DistilledReconRe
         raise TypeError(f"raw_text must be str, got {type(raw_text).__name__}")
     if "\x00" in raw_text:
         raise ValueError("raw_text must not contain NUL bytes")
-    max_l = _require_non_bool_int(max_lines, "max_lines")
+    max_l = _require_bounded_non_bool_int(max_lines, "max_lines")
     if max_l <= 0:
         raise ValueError(
             f"max_lines must be > 0, got {_safe_value_preview(max_l)}"
@@ -1590,13 +2025,7 @@ def distill_recon_output(raw_text: str, max_lines: int = 10) -> DistilledReconRe
         s_ln = raw_ln.strip()
         if not s_ln:
             continue
-        if len(s_ln) > 320 and ("; " in s_ln or ". " in s_ln):
-            clauses = re.split(r"(?<=[.;])\s+", s_ln)
-            for cl in clauses:
-                if cl.strip():
-                    raw_lines.append(cl.strip())
-        else:
-            raw_lines.append(s_ln)
+        raw_lines.extend(_split_long_recon_line(s_ln))
 
     deduped: list[tuple[int, int, str]] = []
     seen_norm: set[str] = set()
@@ -1619,8 +2048,8 @@ def distill_recon_output(raw_text: str, max_lines: int = 10) -> DistilledReconRe
 
     # Enforce >= 100:1 char budget on >= 10KB logs while keeping canonical IDs intact
     if input_chars >= 10_000:
-        total_char_budget = max(80, input_chars // 100)
-        per_line_cap = max(72, min(140, total_char_budget))
+        total_char_budget = input_chars // 100
+        per_line_cap = min(140, total_char_budget)
     else:
         total_char_budget = max(160, input_chars)
         per_line_cap = 160
@@ -1642,7 +2071,7 @@ def distill_recon_output(raw_text: str, max_lines: int = 10) -> DistilledReconRe
         )
         compacted = _compact_line_preserving_ids(text_line, line_cap)
         proj_chars = used_chars + (1 if chosen_with_idx else 0) + len(compacted)
-        if chosen_with_idx and input_chars >= 10_000 and proj_chars > total_char_budget:
+        if input_chars >= 10_000 and proj_chars > total_char_budget:
             continue
         chosen_with_idx.append((orig_idx, compacted))
         used_chars = proj_chars
