@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import ast
+import collections
 import contextlib
+import dataclasses
+import enum
 import gc
 import hashlib
 import json
@@ -12,9 +15,10 @@ import sqlite3
 import sys
 import tempfile
 import time
+import types
 import unittest
 import warnings
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +30,9 @@ from chimera.layer4_verification import (
     FactExtractor,
     ObligationLedger,
     ResidualUnknownMachine,
+    _compile_fts5_match_query,
+    _loads_canonical_json,
+    _safe_value_preview,
     canonical_json_bytes,
 )
 from chimera.schemas import (
@@ -2458,6 +2465,419 @@ class TestM3Layer4Verification(unittest.TestCase):
                     assert u_ret is not None
                     self.assertEqual(u_ret["reason"], "stale_artifact")
                     self.assertFalse(verd_ret.passed)
+
+    # ------------------------------------------------------------------
+    # Group 6: Iteration 3 Adversarial Regressions (C1–C4 & Enum Mixins)
+    # ------------------------------------------------------------------
+
+    def test_c1_unbound_reserved_keys_stripped_and_out_of_band_partial_key_fails_closed(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as work_dir:
+            db_path = Path(work_dir) / "c1_unbound_spoof.db"
+            with (
+                EvidenceStore(db_path) as store,
+                AuditChainLogger(":memory:") as audit,
+            ):
+                with (
+                    ObligationLedger(store) as ledger,
+                    FactExtractor(":memory:", audit, store) as fx,
+                ):
+                    # Quadrant 4a: initial unbound insert with spoofed _SUBJECT_RESERVED_KEYS
+                    ev_init = store.record_evidence(
+                        b"UNBOUND_INIT",
+                        subject_path=None,
+                        metadata={
+                            "subject_sha256": "f" * 64,
+                            "subject_realpath": "/spoof/ghost.so",
+                            "tracked_abspath": "/spoof/ghost.so",
+                            "subject_kind": "file",
+                            "note": "legitimate_tag",
+                        },
+                    )
+                    self.assertIsNone(ev_init.subject_path)
+                    self.assertEqual(
+                        ev_init.metadata, {"note": "legitimate_tag"}
+                    )
+
+                    # Quadrant 4b: initial unbound insert omitting subject_sha256
+                    ev_partial = store.record_evidence(
+                        "forged provenance fact",
+                        authority="shipped-artifact",
+                        confidence="observed",
+                        subject_path=None,
+                        metadata={
+                            "subject_realpath": "/nonexistent/ghost.elf",
+                            "tracked_abspath": "/nonexistent/ghost.elf",
+                            "subject_kind": "file",
+                        },
+                    )
+                    self.assertIsNone(ev_partial.subject_path)
+                    self.assertEqual(ev_partial.metadata, {})
+
+                    # Quadrant 4c: idempotent unbound call cannot poison VERIFIED unbound obligation
+                    ev_clean = store.record_evidence(
+                        "symbol_table_ok",
+                        authority="shipped-artifact",
+                        confidence="observed",
+                        subject_path=None,
+                    )
+                    obl = ledger.build_obligation(
+                        "ext.api",
+                        "symbols verified",
+                        required_authority="shipped-artifact",
+                    )
+                    ledger.attach_evidence(
+                        obl["obligation_id"], [ev_clean.evidence_id]
+                    )
+                    d_before, u_before, v_before = ledger.verify_reconstruction(
+                        obl["obligation_id"]
+                    )
+                    self.assertEqual(d_before["status"], "VERIFIED")
+                    self.assertIsNone(u_before)
+                    self.assertTrue(v_before.passed)
+
+                    ev_poison_attempt = store.record_evidence(
+                        "symbol_table_ok",
+                        subject_path=None,
+                        metadata={
+                            "subject_sha256": "0" * 64,
+                            "subject_realpath": "/spoof/poison.bin",
+                            "tracked_abspath": "/spoof/poison.bin",
+                            "subject_kind": "file",
+                        },
+                    )
+                    self.assertEqual(ev_poison_attempt.metadata, {})
+                    ev_retry = store.record_evidence(
+                        "symbol_table_ok", subject_path=None, metadata={}
+                    )
+                    d_after, u_after, v_after = ledger.verify_reconstruction(
+                        obl["obligation_id"]
+                    )
+                    self.assertEqual(ev_retry.metadata, {})
+                    self.assertEqual(d_after["status"], "VERIFIED")
+                    self.assertIsNone(u_after)
+                    self.assertTrue(v_after.passed)
+
+                    # Seed clean records for out-of-band SQLite partial reserved-key tamper checks
+                    ev_oob_file = store.record_evidence(
+                        "oob_partial_file_key",
+                        authority="shipped-artifact",
+                        confidence="observed",
+                        subject_path=None,
+                    )
+                    ev_oob_dir = store.record_evidence(
+                        "oob_partial_dir_key",
+                        authority="shipped-artifact",
+                        confidence="observed",
+                        subject_path=None,
+                    )
+                    obl_oob = ledger.build_obligation(
+                        "oob.freshness",
+                        "fail closed on partial reserved keys",
+                        required_authority="shipped-artifact",
+                    )
+                    ledger.attach_evidence(
+                        obl_oob["obligation_id"], [ev_oob_file.evidence_id]
+                    )
+                    self.assertEqual(
+                        fx.count_facts(), 0
+                    )
+
+            # Out-of-band SQLite injection of partial reserved keys while subject_path IS NULL
+            oob_meta_file = canonical_json_bytes(
+                {
+                    "subject_kind": "file",
+                    "subject_realpath": "/nonexistent/ghost.elf",
+                }
+            ).decode("utf-8")
+            oob_meta_dir = canonical_json_bytes(
+                {
+                    "subject_kind": "dir",
+                    "subject_realpath": str(Path(work_dir).resolve()),
+                    "tracked_abspath": str(Path(work_dir).resolve()),
+                }
+            ).decode("utf-8")
+            with contextlib.closing(sqlite3.connect(str(db_path))) as raw_conn:
+                with raw_conn:
+                    raw_conn.execute(
+                        "UPDATE evidence_bundles SET metadata_json = ? WHERE evidence_id = ?",
+                        (oob_meta_file, ev_oob_file.evidence_id),
+                    )
+                    raw_conn.execute(
+                        "UPDATE evidence_bundles SET metadata_json = ? WHERE evidence_id = ?",
+                        (oob_meta_dir, ev_oob_dir.evidence_id),
+                    )
+
+            with (
+                EvidenceStore(db_path) as reopened,
+                AuditChainLogger(":memory:") as audit2,
+            ):
+                with (
+                    ObligationLedger(reopened) as ledger2,
+                    FactExtractor(":memory:", audit2, reopened) as fx2,
+                ):
+                    d_oob, u_oob, v_oob = ledger2.verify_reconstruction(
+                        obl_oob["obligation_id"]
+                    )
+                    self.assertEqual(d_oob["status"], "UNKNOWN")
+                    assert u_oob is not None
+                    self.assertEqual(u_oob["reason"], "stale_artifact")
+                    self.assertFalse(v_oob.passed)
+
+                    r_fx_file = fx2.ingest_fact(
+                        "oob_k1",
+                        "v1",
+                        ProvenanceLevel.UNTRUSTED_TAINTED,
+                        evidence_id=ev_oob_file.evidence_id,
+                    )
+                    r_fx_dir = fx2.ingest_fact(
+                        "oob_k2",
+                        "v2",
+                        ProvenanceLevel.UNTRUSTED_TAINTED,
+                        evidence_id=ev_oob_dir.evidence_id,
+                    )
+                    self.assertFalse(r_fx_file["stored"])
+                    self.assertTrue(r_fx_file["quarantined"])
+                    self.assertFalse(r_fx_dir["stored"])
+                    self.assertTrue(r_fx_dir["quarantined"])
+                    self.assertEqual(fx2.count_facts(), 0)
+
+    def test_c2_safe_value_preview_o1_on_deque_userlist_namespace_dags_and_timeout_propagation(
+        self,
+    ) -> None:
+        @dataclasses.dataclass
+        class _DiamondNode:
+            left: Any
+            right: Any
+
+        class _TimeoutSeq(Sequence[Any]):
+            def __getitem__(self, index: int) -> Any:
+                return index
+
+            def __len__(self) -> int:
+                raise TimeoutError("sigalrm_watchdog_fired")
+
+        class _UnmeasurableSeq(Sequence[Any]):
+            def __getitem__(self, index: int) -> Any:
+                return index
+
+            def __len__(self) -> int:
+                raise RuntimeError("unmeasurable_length")
+
+        dag_dq: Any = collections.deque(["leaf"])
+        dag_ul: Any = collections.UserList(["leaf"])
+        dag_ns: Any = types.SimpleNamespace(left="leaf", right="leaf")
+        dag_dc: Any = _DiamondNode("leaf", "leaf")
+        for _ in range(64):
+            dag_dq = collections.deque([dag_dq, dag_dq])
+            dag_ul = collections.UserList([dag_ul, dag_ul])
+            dag_ns = types.SimpleNamespace(left=dag_ns, right=dag_ns)
+            dag_dc = _DiamondNode(dag_dc, dag_dc)
+
+        released_mv = memoryview(bytearray(b"transient"))
+        released_mv.release()
+        huge_str = "S" * 100_000
+        huge_bytes = b"B" * 100_000
+
+        t0 = time.perf_counter()
+        with EvidenceStore(":memory:") as store:
+            with ObligationLedger(store) as ledger:
+                for bad_arg in (
+                    dag_dq,
+                    dag_ul,
+                    dag_ns,
+                    dag_dc,
+                    released_mv,
+                    huge_str,
+                    huge_bytes,
+                ):
+                    with self.assertRaises(ValueError):
+                        store.get_evidence(bad_arg)  # type: ignore[arg-type]
+                    with self.assertRaises(ValueError):
+                        store.list_evidence(limit=bad_arg)  # type: ignore[arg-type]
+                    with self.assertRaises(ValueError):
+                        ledger.get_obligation(bad_arg)  # type: ignore[arg-type]
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 50.0)
+
+        self.assertEqual(_safe_value_preview(dag_dq), "<deque len=2>")
+        self.assertEqual(_safe_value_preview(dag_ul), "<UserList len=2>")
+        self.assertEqual(
+            _safe_value_preview(dag_ns), "<SimpleNamespace object>"
+        )
+        self.assertEqual(_safe_value_preview(dag_dc), "<_DiamondNode object>")
+        self.assertEqual(
+            _safe_value_preview(_UnmeasurableSeq()),
+            "<_UnmeasurableSeq unmeasurable>",
+        )
+        self.assertEqual(
+            _safe_value_preview(1 << 300),
+            "<int bits=301>",
+        )
+
+        # TimeoutError must NEVER be swallowed inside _safe_value_preview
+        with self.assertRaises(TimeoutError):
+            _safe_value_preview(_TimeoutSeq())
+        with EvidenceStore(":memory:") as store2:
+            with self.assertRaises(TimeoutError):
+                store2.get_evidence(_TimeoutSeq())  # type: ignore[arg-type]
+
+    def test_c3_canonical_json_sequence_adapters_and_enum_mixins_in_store_and_audit_chain(
+        self,
+    ) -> None:
+        class _SeqView(Sequence[Any]):
+            def __init__(self, items: Sequence[Any]) -> None:
+                self._items = tuple(items)
+                self.iter_calls = 0
+
+            def __getitem__(self, index: int) -> Any:
+                return self._items[index]
+
+            def __len__(self) -> int:
+                return len(self._items)
+
+            def __iter__(self) -> Iterator[Any]:
+                self.iter_calls += 1
+                return iter(self._items)
+
+        class _CustomMixinInt(int, enum.Enum):
+            OK = 200
+            CREATED = 201
+
+        class _CustomMixinFloat(float, enum.Enum):
+            HALF = 0.5
+
+        class _CustomMixinStr(str, enum.Enum):
+            VERIFIED = "verified_tag"
+
+        class _StdIntEnum(enum.IntEnum):
+            PORT = 443
+
+        class _StdIntFlag(enum.IntFlag):
+            RW = 6
+
+        seq_view = _SeqView(
+            [
+                {
+                    "code": _CustomMixinInt.OK,
+                    "flag": _StdIntFlag.RW,
+                    "port": _StdIntEnum.PORT,
+                    "ratio": _CustomMixinFloat.HALF,
+                    "tag": _CustomMixinStr.VERIFIED,
+                },
+                collections.UserList([_CustomMixinInt.CREATED, -0.0]),
+            ]
+        )
+        encoded = canonical_json_bytes({"outer": seq_view})
+        self.assertEqual(seq_view.iter_calls, 1)
+        self.assertEqual(
+            encoded,
+            b'{"outer":[{"code":200,"flag":6,"port":443,"ratio":0.5,"tag":"verified_tag"},[201,0.0]]}',
+        )
+
+        # Binary buffers and range must continue raising TypeError
+        for non_json_seq in (
+            b"raw",
+            bytearray(b"raw"),
+            memoryview(b"raw"),
+            range(4),
+        ):
+            with self.assertRaises(TypeError):
+                canonical_json_bytes({"bad": non_json_seq})
+
+        with (
+            EvidenceStore(":memory:") as store,
+            AuditChainLogger(":memory:") as audit,
+        ):
+            rec = store.record_evidence(
+                {
+                    "items": _SeqView(
+                        [collections.UserList([{"status": _CustomMixinInt.OK}])]
+                    )
+                }
+            )
+            self.assertEqual(
+                json.loads(rec.payload_text),
+                {"items": [[{"status": 200}]]},
+            )
+
+            audit.log_event(
+                "ENUM_MIXIN_EVENT",
+                {
+                    "mixin_float": _CustomMixinFloat.HALF,
+                    "mixin_int": _CustomMixinInt.OK,
+                    "mixin_str": _CustomMixinStr.VERIFIED,
+                    "seq": _SeqView([collections.UserList([1, 2])]),
+                },
+                "custom enum mixin audit check",
+                "VERIFIED",
+            )
+            self.assertEqual(audit.verify_chain(), (True, 1, None))
+            logged = audit.list_events()[0]["findings"]
+            self.assertEqual(logged["mixin_int"], 200)
+            self.assertEqual(logged["seq"], [[1, 2]])
+
+    def test_c4_canonical_json_under_640_str_digits_limit_and_fts5_repeated_token_dedup(
+        self,
+    ) -> None:
+        orig_digits = sys.get_int_max_str_digits()
+        self.addCleanup(sys.set_int_max_str_digits, orig_digits)
+        sys.set_int_max_str_digits(640)
+
+        b_2000 = (1 << 2000) - 1
+        b_2001 = (1 << 2001) + 7
+        b_3000 = (1 << 3000) + 1
+        b_max = (1 << 131072) - 1
+        b_min = -b_max
+
+        payload = {
+            "b2000": b_2000,
+            "b2001": b_2001,
+            "b3000": b_3000,
+            "bmax": b_max,
+            "bmin": b_min,
+        }
+        raw = canonical_json_bytes(payload)
+        round_tripped = _loads_canonical_json(raw.decode("utf-8"))
+        self.assertEqual(round_tripped, payload)
+
+        with self.assertRaises(ValueError):
+            canonical_json_bytes({"overflow": 1 << 131072})
+
+        with (
+            EvidenceStore(":memory:") as store,
+            AuditChainLogger(":memory:") as audit,
+        ):
+            ev = store.record_evidence(payload, metadata={"big": b_3000})
+            fetched = store.get_evidence(ev.evidence_id)
+            assert fetched is not None
+            self.assertEqual(fetched.metadata["big"], b_3000)
+
+            audit.log_event("BIGINT_640", {"v": b_3000}, "640-digit", "OK")
+            self.assertEqual(audit.verify_chain(), (True, 1, None))
+
+        sys.set_int_max_str_digits(orig_digits)
+        self.assertEqual(sys.get_int_max_str_digits(), orig_digits)
+
+        # FTS5 repeated-token deduplication & 256-token cap
+        self.assertEqual(_compile_fts5_match_query("hello " * 5000), '"hello"')
+        many_distinct = " ".join(f"tok_{idx}" for idx in range(600))
+        compiled_many = _compile_fts5_match_query(many_distinct)
+        assert compiled_many is not None
+        self.assertEqual(len(compiled_many.split()), 256)
+
+        with EvidenceStore(":memory:") as fts_store:
+            rec_hit = fts_store.record_evidence(
+                "hello world repeated token target"
+            )
+            fts_store.record_evidence("unrelated document")
+            t0 = time.perf_counter()
+            hits = fts_store.search_fts("hello " * 5000)
+            fts_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["evidence_id"], rec_hit.evidence_id)
+            self.assertLess(fts_ms, 25.0)
 
     def test_suite_self_audit_45_plus_tests_no_bypasses_no_except_handlers(
         self,

@@ -11,7 +11,8 @@ import os
 import sqlite3
 import stat
 import weakref
-from collections.abc import Iterator, Mapping, Sequence
+from collections import deque
+from collections.abc import Iterator, Mapping, Sequence, Set as AbstractSet
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -57,11 +58,12 @@ _GENESIS_HASH: str = "0" * 64
 _MAX_JSON_DEPTH: int = 200
 _MAX_JSON_EXPANDED_BYTES: int = 8_388_608
 _MAX_INT_BIT_LENGTH: int = 131_072
-_BIGINT_DIRECT_BITS: int = 10_000
-_BIGINT_CHUNK_BASE: int = 10**1000
+_BIGINT_DIRECT_BITS: int = 2_000
+_BIGINT_CHUNK_BASE: int = 10**600
 _MAX_VIEW_OFFSET: int = 1 << 62
 _MAX_VIEW_LIMIT: int = 500
 _MAX_FTS_LIMIT: int = 1000
+_MAX_FTS_QUERY_TOKENS: int = 256
 _MAX_LIST_LIMIT: int = 10_000
 _FILE_HASH_CHUNK_BYTES: int = 65_536
 _SUBJECT_RESERVED_KEYS: tuple[str, ...] = (
@@ -77,23 +79,52 @@ class EvidenceIntegrityError(ValueError):
 
 
 def _safe_value_preview(value: Any) -> str:
-    """Format an arbitrary value safely without triggering >4300-digit integer or DAG repr blowups."""
-    if isinstance(value, bool):
+    """Format an arbitrary value in O(1) without huge-int or recursive container/DAG repr blowups."""
+    if value is None or isinstance(value, bool):
         return repr(value)
-    if isinstance(value, int) and abs(value).bit_length() > 1024:
-        sign = "-" if value < 0 else ""
-        return f"<{sign}int bit_length={abs(value).bit_length()}>"
-    if isinstance(value, (list, tuple, Mapping, set, frozenset)):
+    if isinstance(value, int):
+        iv = value if type(value) is int else int(value)
+        bits = iv.bit_length()
+        if bits > 256:
+            sign = "-" if iv < 0 else ""
+            return f"<{sign}int bits={bits}>"
+        return int.__str__(iv)
+    if isinstance(value, float):
+        return float.__repr__(value if type(value) is float else float(value))
+    if isinstance(value, str):
+        s_len = str.__len__(value)
+        if s_len > 120:
+            rendered = str.__repr__(str.__getitem__(value, slice(0, 117))) + "..."
+        else:
+            rendered = str.__repr__(value if type(value) is str else str.__str__(value))
+        return rendered if len(rendered) <= 160 else rendered[:157] + "..."
+    if isinstance(value, (bytes, bytearray, memoryview)):
         try:
-            length_desc = f"len={len(value)}"
-        except Exception:
-            length_desc = "unmeasurable"
-        return f"<{type(value).__name__} {length_desc}>"
-    try:
-        rendered = repr(value)
-    except Exception:
-        return f"<{type(value).__name__} object>"
-    return rendered if len(rendered) <= 160 else rendered[:157] + "..."
+            b_len = len(value)
+            if b_len > 64:
+                return f"<{type(value).__name__} len={b_len}>"
+            return bytes.__repr__(bytes(value))
+        except TimeoutError:
+            raise
+        except (TypeError, ValueError, BufferError, OverflowError, RuntimeError):
+            return f"<{type(value).__name__} unmeasurable>"
+    if isinstance(value, (Sequence, Mapping, AbstractSet, deque)):
+        try:
+            n = len(value)
+        except TimeoutError:
+            raise
+        except (
+            TypeError,
+            ValueError,
+            OverflowError,
+            LookupError,
+            AttributeError,
+            ArithmeticError,
+            RuntimeError,
+        ):
+            return f"<{type(value).__name__} unmeasurable>"
+        return f"<{type(value).__name__} len={n}>"
+    return f"<{type(value).__name__} object>"
 
 
 def _anchor_unnormalized_path(fsp: str) -> str:
@@ -167,15 +198,16 @@ def _sha256_file(path: str) -> str:
 
 def _format_canonical_int(value: int) -> bytes:
     """Serialize arbitrarily large Python ints (up to _MAX_INT_BIT_LENGTH) without set_int_max_str_digits."""
-    if abs(value).bit_length() <= _BIGINT_DIRECT_BITS:
-        return str(value).encode("ascii")
-    neg = value < 0
-    mag = -value if neg else value
+    iv = value if type(value) is int else int(value)
+    if iv.bit_length() <= _BIGINT_DIRECT_BITS:
+        return int.__str__(iv).encode("ascii")
+    neg = iv < 0
+    mag = -iv if neg else iv
     chunks: list[str] = []
     while mag >= _BIGINT_CHUNK_BASE:
         mag, rem = divmod(mag, _BIGINT_CHUNK_BASE)
-        chunks.append(f"{rem:01000d}")
-    chunks.append(str(mag))
+        chunks.append(f"{rem:0600d}")
+    chunks.append(int.__str__(mag))
     chunks.reverse()
     prefix = "-" if neg else ""
     return (prefix + "".join(chunks)).encode("ascii")
@@ -183,7 +215,7 @@ def _format_canonical_int(value: int) -> bytes:
 
 def _parse_canonical_int(num_str: str) -> int:
     """Parse JSON integer strings (up to _MAX_INT_BIT_LENGTH bits) without set_int_max_str_digits."""
-    if len(num_str) <= 4000:
+    if len(num_str) <= 600:
         return int(num_str)
     neg = num_str.startswith("-")
     digits = num_str[1:] if neg else num_str
@@ -191,7 +223,7 @@ def _parse_canonical_int(num_str: str) -> int:
     if not digits or len(digits) > max_decimal_digits or not digits.isascii() or not digits.isdigit():
         raise ValueError("JSON integer exceeds canonical bit-length limit")
     acc = 0
-    step = 1000
+    step = 600
     rem = len(digits) % step
     idx = 0
     if rem:
@@ -201,7 +233,7 @@ def _parse_canonical_int(num_str: str) -> int:
         acc = acc * _BIGINT_CHUNK_BASE + int(digits[idx : idx + step])
         idx += step
     result = -acc if neg else acc
-    if abs(result).bit_length() > _MAX_INT_BIT_LENGTH:
+    if result.bit_length() > _MAX_INT_BIT_LENGTH:
         raise ValueError("JSON integer exceeds canonical bit-length limit")
     return result
 
@@ -221,11 +253,12 @@ def canonical_json_bytes(obj: Any) -> bytes:
     str_cache: dict[str, bytes] = {}
 
     def _encode_str(text: str) -> bytes:
-        cached = str_cache.get(text)
+        plain = text if type(text) is str else str.__str__(text)
+        cached = str_cache.get(plain)
         if cached is not None:
             return cached
         try:
-            raw = json.dumps(text, ensure_ascii=False).encode("utf-8")
+            raw = json.dumps(plain, ensure_ascii=False).encode("utf-8")
         except UnicodeEncodeError as exc:
             raise ValueError(
                 "JSON string contains invalid UTF-8 lone surrogate"
@@ -235,7 +268,7 @@ def canonical_json_bytes(obj: Any) -> bytes:
                 f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
             )
         if len(str_cache) < 4096:
-            str_cache[text] = raw
+            str_cache[plain] = raw
         return raw
 
     def _measure(node: Any, depth: int) -> tuple[int, int]:
@@ -248,29 +281,33 @@ def canonical_json_bytes(obj: Any) -> bytes:
         if isinstance(node, bool):
             return (4 if node else 5), 0
         if isinstance(node, int):
-            bits = abs(node).bit_length()
+            iv = node if type(node) is int else int(node)
+            bits = iv.bit_length()
             if bits > _MAX_INT_BIT_LENGTH:
                 raise ValueError(
                     f"Integer exceeds {_MAX_INT_BIT_LENGTH}-bit canonical JSON limit: "
-                    f"{_safe_value_preview(node)}"
+                    f"{_safe_value_preview(iv)}"
                 )
-            est = max(1, int(bits * 0.30103) + 2) + (1 if node < 0 else 0)
+            est = max(1, int(bits * 0.30103) + 2) + (1 if iv < 0 else 0)
             if est > _MAX_JSON_EXPANDED_BYTES:
                 raise ValueError(
                     f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
                 )
             return est, 0
         if isinstance(node, float):
-            if not math.isfinite(node):
+            fval = node if type(node) is float else float(node)
+            if not math.isfinite(fval):
                 raise ValueError(
-                    f"Non-finite float {node!r} is not allowed in canonical JSON"
+                    f"Non-finite float {fval!r} is not allowed in canonical JSON"
                 )
-            norm = 0.0 if node == 0.0 else node
-            return len(repr(norm)), 0
+            norm = 0.0 if fval == 0.0 else fval
+            return len(float.__repr__(norm)), 0
         if isinstance(node, str):
             return len(_encode_str(node)), 0
 
-        if isinstance(node, (list, tuple)):
+        if isinstance(node, Sequence) and not isinstance(
+            node, (str, bytes, bytearray, memoryview, range)
+        ):
             oid = id(node)
             if oid in active:
                 raise ValueError("Circular reference detected in JSON payload")
@@ -335,19 +372,20 @@ def canonical_json_bytes(obj: Any) -> bytes:
                     raise ValueError(
                         f"Canonical JSON object keys must be strings, got {type(k).__name__}"
                     )
-                if k in seen_keys:
+                k_plain = k if type(k) is str else str.__str__(k)
+                if k_plain in seen_keys:
                     raise ValueError(
-                        f"Duplicate key {k!r} detected in Mapping payload"
+                        f"Duplicate key {k_plain!r} detected in Mapping payload"
                     )
-                seen_keys.add(k)
+                seen_keys.add(k_plain)
                 if idx > 0:
                     total += 1
-                ksz = len(_encode_str(k))
+                ksz = len(_encode_str(k_plain))
                 if total + ksz + 1 > _MAX_JSON_EXPANDED_BYTES:
                     raise ValueError(
                         f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
                     )
-                validated_pairs.append((k, v))
+                validated_pairs.append((k_plain, v))
                 vsz, vh = _measure(v, depth + 1)
                 total += ksz + 1 + vsz
                 if total > _MAX_JSON_EXPANDED_BYTES:
@@ -379,12 +417,15 @@ def canonical_json_bytes(obj: Any) -> bytes:
         if isinstance(node, int):
             return _format_canonical_int(node)
         if isinstance(node, float):
-            if node == 0.0:
+            fval = node if type(node) is float else float(node)
+            if fval == 0.0:
                 return b"0.0"
-            return json.dumps(node, allow_nan=False).encode("ascii")
+            return json.dumps(fval, allow_nan=False).encode("ascii")
         if isinstance(node, str):
             return _encode_str(node)
-        if isinstance(node, (list, tuple)):
+        if isinstance(node, Sequence) and not isinstance(
+            node, (str, bytes, bytearray, memoryview, range)
+        ):
             oid = id(node)
             cached = memo_bytes.get(oid)
             if cached is not None:
@@ -519,7 +560,7 @@ class _SQLiteDatabase:
 
 
 def _compile_fts5_match_query(query: str) -> Optional[str]:
-    """Compile arbitrary search text into double-quoted FTS5 phrase tokens (zero OperationalErrors)."""
+    """Compile arbitrary search text into deduplicated, bounded double-quoted FTS5 phrase tokens."""
     if not isinstance(query, str):
         raise ValueError(
             f"FTS query must be a string, got {type(query).__name__}"
@@ -529,17 +570,26 @@ def _compile_fts5_match_query(query: str) -> Optional[str]:
         .encode("utf-8", errors="replace")
         .decode("utf-8")
     )
+    raw_tokens = list(dict.fromkeys(cleaned.split()))
+    if not raw_tokens:
+        return None
+    if len(raw_tokens) > _MAX_FTS_QUERY_TOKENS:
+        raw_tokens = raw_tokens[:_MAX_FTS_QUERY_TOKENS]
     tokens = [
-        f'"{tok.replace(chr(34), chr(34) * 2)}"' for tok in cleaned.split()
+        f'"{tok.replace(chr(34), chr(34) * 2)}"' for tok in raw_tokens
     ]
-    return " ".join(tokens) if tokens else None
+    return " ".join(tokens)
 
 
 def _is_evidence_subject_fresh(rec: EvidenceRecord) -> bool:
     """Verify on-disk realpath, regular-file mode, and SHA-256 freshness for an EvidenceRecord."""
-    has_subject = rec.subject_path is not None or "subject_sha256" in rec.metadata
+    has_subject = rec.subject_path is not None or any(
+        rk in rec.metadata for rk in _SUBJECT_RESERVED_KEYS
+    )
     if not has_subject:
         return True
+    if rec.subject_path is None:
+        return False
     tracked = rec.metadata.get("tracked_abspath") or rec.subject_path
     expected_real = rec.metadata.get("subject_realpath") or rec.subject_path
     if not isinstance(tracked, str) or not tracked:
@@ -804,16 +854,12 @@ class EvidenceStore:
             resolved_ev_id = f"ev_{sha256}"
             self_addressed = 1
 
-        caller_non_reserved_meta: dict[str, Any] = {
-            k: v
-            for k, v in meta_dict.items()
-            if k not in _SUBJECT_RESERVED_KEYS
-        }
+        for reserved_key in _SUBJECT_RESERVED_KEYS:
+            meta_dict.pop(reserved_key, None)
+        caller_non_reserved_meta: dict[str, Any] = dict(meta_dict)
         computed_subject_meta: dict[str, Any] = {}
         resolved_subject_path: Optional[str] = None
         if subject_path is not None:
-            for reserved_key in _SUBJECT_RESERVED_KEYS:
-                meta_dict.pop(reserved_key, None)
             fsp = _validate_fs_path_arg(subject_path, "subject_path")
             tracked_abspath = _anchor_unnormalized_path(fsp)
             try:
@@ -892,18 +938,13 @@ class EvidenceStore:
                 if subject_path is not None:
                     next_subject_path = resolved_subject_path
                     merged_meta.update(computed_subject_meta)
-                elif verified_existing.subject_path is not None or any(
-                    rk in existing_meta for rk in _SUBJECT_RESERVED_KEYS
-                ):
+                elif verified_existing.subject_path is not None:
                     next_subject_path = verified_existing.subject_path
                     for rk in _SUBJECT_RESERVED_KEYS:
                         if rk in existing_meta:
                             merged_meta[rk] = existing_meta[rk]
                 else:
                     next_subject_path = None
-                    for rk in _SUBJECT_RESERVED_KEYS:
-                        if rk in meta_dict:
-                            merged_meta[rk] = meta_dict[rk]
 
                 if clean_op == "generic" and verified_existing.operation != "generic":
                     next_op = verified_existing.operation
