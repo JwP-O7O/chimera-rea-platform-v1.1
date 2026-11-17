@@ -34,6 +34,7 @@ from .types import (
     UNKNOWN_ID_RE,
     VALID_AUTHORITIES,
     VALID_CONFIDENCES,
+    VALID_OBLIGATION_STATUSES,
     VALID_UNKNOWN_STATUSES,
     EvidenceRecord,
     GateVerdict,
@@ -72,45 +73,80 @@ _SUBJECT_RESERVED_KEYS: tuple[str, ...] = (
     "subject_kind",
     "subject_sha256",
 )
+_RETAINED_REF_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "kind",
+        "evidence_id",
+        "authority",
+        "confidence",
+        "view_offset",
+        "view_limit",
+    }
+)
+_MAX_RETAINED_REF_STR_LEN: int = 256
 
 
 class EvidenceIntegrityError(ValueError):
     """Raised when stored cryptographic evidence or metadata fails SHA-256 verification."""
 
 
+def _raw_int(value: int) -> int:
+    """Extract underlying PyLongObject value in O(1) without invoking subclass dunders."""
+    return value if type(value) is int else int.__add__(value, 0)
+
+
+def _raw_float(value: float) -> float:
+    """Extract underlying PyFloatObject value in O(1) without invoking subclass dunders."""
+    return value if type(value) is float else float.__mul__(value, 1.0)
+
+
+def _raw_str(value: str) -> str:
+    """Extract underlying PyUnicodeObject value without invoking subclass dunders."""
+    return value if type(value) is str else str.__str__(value)
+
+
+def _cap_preview(rendered: str) -> str:
+    """Bound any rendered preview string to at most 160 characters."""
+    return rendered if len(rendered) <= 160 else rendered[:157] + "..."
+
+
 def _safe_value_preview(value: Any) -> str:
     """Format an arbitrary value in O(1) without huge-int or recursive container/DAG repr blowups."""
-    if value is None or isinstance(value, bool):
-        return repr(value)
+    if value is None:
+        return "None"
+    if isinstance(value, bool):
+        return "True" if value else "False"
     if isinstance(value, int):
-        iv = value if type(value) is int else int(value)
+        iv = _raw_int(value)
         bits = iv.bit_length()
         if bits > 256:
             sign = "-" if iv < 0 else ""
-            return f"<{sign}int bits={bits}>"
+            return _cap_preview(f"<{sign}int bits={bits}>")
         return int.__str__(iv)
     if isinstance(value, float):
-        return float.__repr__(value if type(value) is float else float(value))
+        return _cap_preview(float.__repr__(_raw_float(value)))
     if isinstance(value, str):
         s_len = str.__len__(value)
         if s_len > 120:
             rendered = str.__repr__(str.__getitem__(value, slice(0, 117))) + "..."
         else:
-            rendered = str.__repr__(value if type(value) is str else str.__str__(value))
-        return rendered if len(rendered) <= 160 else rendered[:157] + "..."
+            rendered = str.__repr__(_raw_str(value))
+        return _cap_preview(rendered)
     if isinstance(value, (bytes, bytearray, memoryview)):
         try:
-            b_len = len(value)
-            if b_len > 64:
-                return f"<{type(value).__name__} len={b_len}>"
-            return bytes.__repr__(bytes(value))
+            with memoryview(value) as mv:
+                b_len = mv.nbytes
+                if b_len > 64:
+                    return _cap_preview(f"<{type(value).__name__} len={b_len}>")
+                rendered_b = bytes.__repr__(mv.tobytes())
         except TimeoutError:
             raise
         except (TypeError, ValueError, BufferError, OverflowError, RuntimeError):
-            return f"<{type(value).__name__} unmeasurable>"
+            return _cap_preview(f"<{type(value).__name__} released/unreadable>")
+        return _cap_preview(rendered_b)
     if isinstance(value, (Sequence, Mapping, AbstractSet, deque)):
         try:
-            n = len(value)
+            n = _raw_int(len(value))
         except TimeoutError:
             raise
         except (
@@ -122,9 +158,11 @@ def _safe_value_preview(value: Any) -> str:
             ArithmeticError,
             RuntimeError,
         ):
-            return f"<{type(value).__name__} unmeasurable>"
-        return f"<{type(value).__name__} len={n}>"
-    return f"<{type(value).__name__} object>"
+            return _cap_preview(f"<{type(value).__name__} unmeasurable>")
+        if n.bit_length() > 256:
+            return _cap_preview(f"<{type(value).__name__} len=<huge>>")
+        return _cap_preview(f"<{type(value).__name__} len={int.__str__(n)}>")
+    return _cap_preview(f"<{type(value).__name__} object>")
 
 
 def _anchor_unnormalized_path(fsp: str) -> str:
@@ -133,12 +171,12 @@ def _anchor_unnormalized_path(fsp: str) -> str:
 
 
 def _require_strict_int(value: Any, field_name: str) -> int:
-    """Require a genuine Python int, strictly rejecting bool and float."""
+    """Require a genuine Python int, strictly rejecting bool and float, normalized to plain int."""
     if isinstance(value, (bool, float)) or not isinstance(value, int):
         raise ValueError(
             f"{field_name} must be an integer (not bool or float), got {_safe_value_preview(value)}"
         )
-    return value
+    return _raw_int(value)
 
 
 def _ensure_utf8_str(
@@ -148,22 +186,93 @@ def _ensure_utf8_str(
     allow_empty: bool = False,
     reject_nul: bool = True,
 ) -> str:
-    """Validate that value is a UTF-8 encodable str (no lone surrogates)."""
+    """Validate that value is a UTF-8 encodable str (no lone surrogates) and normalize to plain str."""
     if not isinstance(value, str):
         raise ValueError(
-            f"{field_name} must be a string, got {type(value).__name__}"
+            f"{field_name} must be a string, got {_safe_value_preview(value)}"
         )
+    plain = _raw_str(value)
     try:
-        value.encode("utf-8")
+        plain.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise ValueError(
             f"{field_name} contains invalid UTF-8 lone surrogate characters"
         ) from exc
-    if reject_nul and "\x00" in value:
+    if reject_nul and "\x00" in plain:
         raise ValueError(f"{field_name} must not contain NUL bytes")
-    if not allow_empty and not value.strip():
+    if not allow_empty and not plain.strip():
         raise ValueError(f"{field_name} must be a non-empty string")
-    return value
+    return plain
+
+
+def _validate_evidence_id(value: Any, field_name: str = "evidence_id") -> str:
+    """Validate and C-slot normalize an evidence_id in O(1) with bounded error preview."""
+    if not isinstance(value, str) or str.__len__(value) != 67:
+        raise ValueError(
+            f"Invalid {field_name} {_safe_value_preview(value)}; expected {EVIDENCE_ID_PATTERN}"
+        )
+    plain = _raw_str(value)
+    if not EVIDENCE_ID_RE.match(plain):
+        raise ValueError(
+            f"Invalid {field_name} {_safe_value_preview(value)}; expected {EVIDENCE_ID_PATTERN}"
+        )
+    return plain
+
+
+def _validate_obligation_id(value: Any, field_name: str = "obligation_id") -> str:
+    """Validate and C-slot normalize an obligation_id in O(1) with bounded error preview."""
+    if not isinstance(value, str) or not (12 <= str.__len__(value) <= 68):
+        raise ValueError(
+            f"Invalid {field_name} {_safe_value_preview(value)}; expected {OBLIGATION_ID_PATTERN}"
+        )
+    plain = _raw_str(value)
+    if not OBLIGATION_ID_RE.match(plain):
+        raise ValueError(
+            f"Invalid {field_name} {_safe_value_preview(value)}; expected {OBLIGATION_ID_PATTERN}"
+        )
+    return plain
+
+
+def _validate_unknown_id(value: Any, field_name: str = "unknown_id") -> str:
+    """Validate and C-slot normalize an unknown_id in O(1) with bounded error preview."""
+    if not isinstance(value, str) or str.__len__(value) != 68:
+        raise ValueError(
+            f"Invalid {field_name} {_safe_value_preview(value)}; expected {UNKNOWN_ID_PATTERN}"
+        )
+    plain = _raw_str(value)
+    if not UNKNOWN_ID_RE.match(plain):
+        raise ValueError(
+            f"Invalid {field_name} {_safe_value_preview(value)}; expected {UNKNOWN_ID_PATTERN}"
+        )
+    return plain
+
+
+def _validate_authority(value: Any, field_name: str = "authority") -> str:
+    """Validate and C-slot normalize an authority tier in O(1) with bounded error preview."""
+    if not isinstance(value, str) or str.__len__(value) > 64:
+        raise ValueError(
+            f"Invalid {field_name} {_safe_value_preview(value)}; expected one of {VALID_AUTHORITIES}"
+        )
+    plain = _raw_str(value)
+    if plain not in AUTHORITY_RANK:
+        raise ValueError(
+            f"Invalid {field_name} {_safe_value_preview(value)}; expected one of {VALID_AUTHORITIES}"
+        )
+    return plain
+
+
+def _validate_confidence(value: Any, field_name: str = "confidence") -> str:
+    """Validate and C-slot normalize a confidence tier in O(1) with bounded error preview."""
+    if not isinstance(value, str) or str.__len__(value) > 64:
+        raise ValueError(
+            f"Invalid {field_name} {_safe_value_preview(value)}; expected one of {VALID_CONFIDENCES}"
+        )
+    plain = _raw_str(value)
+    if plain not in CONFIDENCE_RANK:
+        raise ValueError(
+            f"Invalid {field_name} {_safe_value_preview(value)}; expected one of {VALID_CONFIDENCES}"
+        )
+    return plain
 
 
 def _validate_fs_path_arg(raw_path: Any, field_name: str) -> str:
@@ -178,7 +287,17 @@ def _validate_fs_path_arg(raw_path: Any, field_name: str) -> str:
         raise ValueError(
             f"{field_name} must be a str or PathLike, got {type(raw_path).__name__}"
         )
-    fsp = os.fspath(raw_path)
+    if isinstance(raw_path, str):
+        fsp: Union[str, bytes] = _raw_str(raw_path)
+    else:
+        try:
+            fsp = os.fspath(raw_path)
+        except TimeoutError:
+            raise
+        except TypeError as exc:
+            raise ValueError(
+                f"{field_name} PathLike.__fspath__() must return str"
+            ) from exc
     if isinstance(fsp, bytes):
         raise ValueError(f"{field_name} must not be bytes")
     return _ensure_utf8_str(fsp, field_name, allow_empty=False, reject_nul=True)
@@ -198,7 +317,7 @@ def _sha256_file(path: str) -> str:
 
 def _format_canonical_int(value: int) -> bytes:
     """Serialize arbitrarily large Python ints (up to _MAX_INT_BIT_LENGTH) without set_int_max_str_digits."""
-    iv = value if type(value) is int else int(value)
+    iv = _raw_int(value)
     if iv.bit_length() <= _BIGINT_DIRECT_BITS:
         return int.__str__(iv).encode("ascii")
     neg = iv < 0
@@ -253,7 +372,7 @@ def canonical_json_bytes(obj: Any) -> bytes:
     str_cache: dict[str, bytes] = {}
 
     def _encode_str(text: str) -> bytes:
-        plain = text if type(text) is str else str.__str__(text)
+        plain = _raw_str(text)
         cached = str_cache.get(plain)
         if cached is not None:
             return cached
@@ -281,7 +400,7 @@ def canonical_json_bytes(obj: Any) -> bytes:
         if isinstance(node, bool):
             return (4 if node else 5), 0
         if isinstance(node, int):
-            iv = node if type(node) is int else int(node)
+            iv = _raw_int(node)
             bits = iv.bit_length()
             if bits > _MAX_INT_BIT_LENGTH:
                 raise ValueError(
@@ -295,18 +414,71 @@ def canonical_json_bytes(obj: Any) -> bytes:
                 )
             return est, 0
         if isinstance(node, float):
-            fval = node if type(node) is float else float(node)
+            fval = _raw_float(node)
             if not math.isfinite(fval):
                 raise ValueError(
-                    f"Non-finite float {fval!r} is not allowed in canonical JSON"
+                    f"Non-finite float {_safe_value_preview(fval)} is not allowed in canonical JSON"
                 )
             norm = 0.0 if fval == 0.0 else fval
             return len(float.__repr__(norm)), 0
         if isinstance(node, str):
             return len(_encode_str(node)), 0
 
+        if isinstance(node, Mapping):
+            oid = id(node)
+            if oid in active:
+                raise ValueError("Circular reference detected in JSON payload")
+            hit = memo_size.get(oid)
+            if hit is not None:
+                sz, sub_h = hit
+                if depth + sub_h > _MAX_JSON_DEPTH:
+                    raise ValueError(
+                        f"Maximum JSON nesting depth ({_MAX_JSON_DEPTH}) exceeded"
+                    )
+                return sz, sub_h
+            pinned.append(node)
+            validated_pairs: list[tuple[str, Any]] = []
+            pinned.append(validated_pairs)
+            active.add(oid)
+            total = 2
+            max_h = 0
+            seen_keys: set[str] = set()
+            for idx, (k, v) in enumerate(node.items()):
+                if not isinstance(k, str):
+                    raise ValueError(
+                        f"Canonical JSON object keys must be strings, got {_safe_value_preview(k)}"
+                    )
+                k_plain = _raw_str(k)
+                if k_plain in seen_keys:
+                    raise ValueError(
+                        f"Duplicate key {_safe_value_preview(k_plain)} detected in Mapping payload"
+                    )
+                seen_keys.add(k_plain)
+                if idx > 0:
+                    total += 1
+                ksz = len(_encode_str(k_plain))
+                if total + ksz + 1 > _MAX_JSON_EXPANDED_BYTES:
+                    raise ValueError(
+                        f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
+                    )
+                validated_pairs.append((k_plain, v))
+                vsz, vh = _measure(v, depth + 1)
+                total += ksz + 1 + vsz
+                if total > _MAX_JSON_EXPANDED_BYTES:
+                    raise ValueError(
+                        f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
+                    )
+                if vh + 1 > max_h:
+                    max_h = vh + 1
+            map_snap = tuple(sorted(validated_pairs, key=lambda kv: kv[0]))
+            pinned.append(map_snap)
+            active.remove(oid)
+            memo_map[oid] = map_snap
+            memo_size[oid] = (total, max_h)
+            return total, max_h
+
         if isinstance(node, Sequence) and not isinstance(
-            node, (str, bytes, bytearray, memoryview, range)
+            node, (str, bytes, bytearray, memoryview, range, Mapping)
         ):
             oid = id(node)
             if oid in active:
@@ -348,59 +520,6 @@ def canonical_json_bytes(obj: Any) -> bytes:
             memo_size[oid] = (total, max_h)
             return total, max_h
 
-        if isinstance(node, Mapping):
-            oid = id(node)
-            if oid in active:
-                raise ValueError("Circular reference detected in JSON payload")
-            hit = memo_size.get(oid)
-            if hit is not None:
-                sz, sub_h = hit
-                if depth + sub_h > _MAX_JSON_DEPTH:
-                    raise ValueError(
-                        f"Maximum JSON nesting depth ({_MAX_JSON_DEPTH}) exceeded"
-                    )
-                return sz, sub_h
-            pinned.append(node)
-            validated_pairs: list[tuple[str, Any]] = []
-            pinned.append(validated_pairs)
-            active.add(oid)
-            total = 2
-            max_h = 0
-            seen_keys: set[str] = set()
-            for idx, (k, v) in enumerate(node.items()):
-                if not isinstance(k, str):
-                    raise ValueError(
-                        f"Canonical JSON object keys must be strings, got {type(k).__name__}"
-                    )
-                k_plain = k if type(k) is str else str.__str__(k)
-                if k_plain in seen_keys:
-                    raise ValueError(
-                        f"Duplicate key {k_plain!r} detected in Mapping payload"
-                    )
-                seen_keys.add(k_plain)
-                if idx > 0:
-                    total += 1
-                ksz = len(_encode_str(k_plain))
-                if total + ksz + 1 > _MAX_JSON_EXPANDED_BYTES:
-                    raise ValueError(
-                        f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
-                    )
-                validated_pairs.append((k_plain, v))
-                vsz, vh = _measure(v, depth + 1)
-                total += ksz + 1 + vsz
-                if total > _MAX_JSON_EXPANDED_BYTES:
-                    raise ValueError(
-                        f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
-                    )
-                if vh + 1 > max_h:
-                    max_h = vh + 1
-            map_snap = tuple(sorted(validated_pairs, key=lambda kv: kv[0]))
-            pinned.append(map_snap)
-            active.remove(oid)
-            memo_map[oid] = map_snap
-            memo_size[oid] = (total, max_h)
-            return total, max_h
-
         raise TypeError(
             f"Object of type {type(node).__name__} is not canonical JSON serializable"
         )
@@ -417,27 +536,12 @@ def canonical_json_bytes(obj: Any) -> bytes:
         if isinstance(node, int):
             return _format_canonical_int(node)
         if isinstance(node, float):
-            fval = node if type(node) is float else float(node)
+            fval = _raw_float(node)
             if fval == 0.0:
                 return b"0.0"
             return json.dumps(fval, allow_nan=False).encode("ascii")
         if isinstance(node, str):
             return _encode_str(node)
-        if isinstance(node, Sequence) and not isinstance(
-            node, (str, bytes, bytearray, memoryview, range)
-        ):
-            oid = id(node)
-            cached = memo_bytes.get(oid)
-            if cached is not None:
-                return cached
-            seq_snap = memo_seq[oid]
-            encoded = b"[" + b",".join(_encode(item) for item in seq_snap) + b"]"
-            if len(encoded) > _MAX_JSON_EXPANDED_BYTES:
-                raise ValueError(
-                    f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
-                )
-            memo_bytes[oid] = encoded
-            return encoded
         if isinstance(node, Mapping):
             oid = id(node)
             cached = memo_bytes.get(oid)
@@ -448,6 +552,21 @@ def canonical_json_bytes(obj: Any) -> bytes:
             for k, v in map_snap:
                 parts.append(_encode_str(k) + b":" + _encode(v))
             encoded = b"{" + b",".join(parts) + b"}"
+            if len(encoded) > _MAX_JSON_EXPANDED_BYTES:
+                raise ValueError(
+                    f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
+                )
+            memo_bytes[oid] = encoded
+            return encoded
+        if isinstance(node, Sequence) and not isinstance(
+            node, (str, bytes, bytearray, memoryview, range, Mapping)
+        ):
+            oid = id(node)
+            cached = memo_bytes.get(oid)
+            if cached is not None:
+                return cached
+            seq_snap = memo_seq[oid]
+            encoded = b"[" + b",".join(_encode(item) for item in seq_snap) + b"]"
             if len(encoded) > _MAX_JSON_EXPANDED_BYTES:
                 raise ValueError(
                     f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
@@ -501,12 +620,14 @@ class _SQLiteDatabase:
                 st_exists = os.path.exists(fsp)
                 if st_exists and os.path.isdir(fsp):
                     raise ValueError(
-                        f"db_path must point to a SQLite file, not a directory: {fsp!r}"
+                        f"db_path must point to a SQLite file, not a directory: {_safe_value_preview(fsp)}"
                     )
                 abs_p = Path(os.path.abspath(fsp))
                 abs_p.parent.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
-                raise ValueError(f"Invalid SQLite db_path {fsp!r}: {exc}") from exc
+                raise ValueError(
+                    f"Invalid SQLite db_path {_safe_value_preview(fsp)}: {exc}"
+                ) from exc
             self.db_path = abs_p
             with self.connect() as conn:
                 conn.execute("PRAGMA journal_mode = WAL")
@@ -563,10 +684,11 @@ def _compile_fts5_match_query(query: str) -> Optional[str]:
     """Compile arbitrary search text into deduplicated, bounded double-quoted FTS5 phrase tokens."""
     if not isinstance(query, str):
         raise ValueError(
-            f"FTS query must be a string, got {type(query).__name__}"
+            f"FTS query must be a string, got {_safe_value_preview(query)}"
         )
+    plain_query = _raw_str(query)
     cleaned = (
-        query.replace("\x00", " ")
+        plain_query.replace("\x00", " ")
         .encode("utf-8", errors="replace")
         .decode("utf-8")
     )
@@ -588,19 +710,39 @@ def _is_evidence_subject_fresh(rec: EvidenceRecord) -> bool:
     )
     if not has_subject:
         return True
-    if rec.subject_path is None:
+    if not isinstance(rec.subject_path, str) or not rec.subject_path:
         return False
-    tracked = rec.metadata.get("tracked_abspath") or rec.subject_path
-    expected_real = rec.metadata.get("subject_realpath") or rec.subject_path
-    if not isinstance(tracked, str) or not tracked:
+    if "tracked_abspath" in rec.metadata:
+        raw_tracked = rec.metadata["tracked_abspath"]
+        if not isinstance(raw_tracked, str) or not raw_tracked:
+            return False
+        tracked = raw_tracked
+    else:
+        tracked = rec.subject_path
+    if "subject_realpath" in rec.metadata:
+        raw_real = rec.metadata["subject_realpath"]
+        if not isinstance(raw_real, str) or not raw_real:
+            return False
+        expected_real = raw_real
+    else:
+        expected_real = rec.subject_path
+    if "subject_kind" in rec.metadata:
+        kind = rec.metadata["subject_kind"]
+        if kind not in ("file", "dir"):
+            return False
+    else:
+        kind = None
+    if not isinstance(expected_real, str) or not expected_real:
         return False
-    if rec.metadata.get("subject_kind") == "dir" and "subject_sha256" not in rec.metadata:
+    if kind == "dir":
+        if "subject_sha256" in rec.metadata:
+            return False
         try:
             current_real = os.path.realpath(tracked, strict=True)
             st = os.stat(current_real)
             if not stat.S_ISDIR(st.st_mode):
                 return False
-            return not (isinstance(expected_real, str) and current_real != expected_real)
+            return current_real == expected_real
         except OSError:
             return False
     expected_sha = rec.metadata.get("subject_sha256")
@@ -611,7 +753,7 @@ def _is_evidence_subject_fresh(rec: EvidenceRecord) -> bool:
         st = os.stat(current_real)
         if not stat.S_ISREG(st.st_mode):
             return False
-        if isinstance(expected_real, str) and current_real != expected_real:
+        if current_real != expected_real:
             return False
         return _sha256_file(current_real) == expected_sha
     except OSError:
@@ -677,21 +819,23 @@ class EvidenceStore:
 
     @staticmethod
     def _row_to_verified_record(row: sqlite3.Row) -> EvidenceRecord:
+        ev_preview = _safe_value_preview(row["evidence_id"])
         raw_blob = row["payload_blob"]
         if not isinstance(raw_blob, (bytes, bytearray, memoryview)):
             raise EvidenceIntegrityError(
-                f"Corrupted payload_blob type for {row['evidence_id']!r}"
+                f"Corrupted payload_blob type for {ev_preview}"
             )
-        blob = bytes(raw_blob)
+        with memoryview(raw_blob) as mv_blob:
+            blob = mv_blob.tobytes()
         stored_sha = row["sha256"]
         if not isinstance(stored_sha, str) or not SHA256_HEX_RE.match(stored_sha):
             raise EvidenceIntegrityError(
-                f"Corrupted sha256 digest column for {row['evidence_id']!r}"
+                f"Corrupted sha256 digest column for {ev_preview}"
             )
         actual_sha = hashlib.sha256(blob).hexdigest()
         if actual_sha != stored_sha:
             raise EvidenceIntegrityError(
-                f"Evidence bundle SHA-256 mismatch for {row['evidence_id']!r}: "
+                f"Evidence bundle SHA-256 mismatch for {ev_preview}: "
                 f"expected {stored_sha}, computed {actual_sha}"
             )
         stored_len = row["byte_length"]
@@ -701,8 +845,8 @@ class EvidenceStore:
             or stored_len != len(blob)
         ):
             raise EvidenceIntegrityError(
-                f"Evidence bundle byte_length mismatch for {row['evidence_id']!r}: "
-                f"stored {stored_len!r}, actual {len(blob)}"
+                f"Evidence bundle byte_length mismatch for {ev_preview}: "
+                f"stored {_safe_value_preview(stored_len)}, actual {len(blob)}"
             )
 
         kind = row["payload_kind"]
@@ -711,44 +855,44 @@ class EvidenceStore:
                 expected_text = blob.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise EvidenceIntegrityError(
-                    f"Corrupted UTF-8 payload_blob for {row['evidence_id']!r}"
+                    f"Corrupted UTF-8 payload_blob for {ev_preview}"
                 ) from exc
         elif kind == "bytes":
             expected_text = blob.decode("utf-8", errors="replace")
         else:
             raise EvidenceIntegrityError(
-                f"Unknown payload_kind {kind!r} for {row['evidence_id']!r}"
+                f"Unknown payload_kind {_safe_value_preview(kind)} for {ev_preview}"
             )
 
         if row["payload_text"] != expected_text:
             raise EvidenceIntegrityError(
-                f"Tampered payload_text column detected for {row['evidence_id']!r}"
+                f"Tampered payload_text column detected for {ev_preview}"
             )
 
         self_addr = row["self_addressed"]
         if self_addr not in (0, 1):
             raise EvidenceIntegrityError(
-                f"Invalid self_addressed flag {self_addr!r} for {row['evidence_id']!r}"
+                f"Invalid self_addressed flag {_safe_value_preview(self_addr)} for {ev_preview}"
             )
         if self_addr == 1 and row["evidence_id"] != f"ev_{actual_sha}":
             raise EvidenceIntegrityError(
-                f"Self-addressed evidence_id mismatch: {row['evidence_id']!r} != 'ev_{actual_sha}'"
+                f"Self-addressed evidence_id mismatch: {ev_preview} != 'ev_{actual_sha}'"
             )
 
         raw_meta_json = row["metadata_json"]
         if not isinstance(raw_meta_json, str):
             raise EvidenceIntegrityError(
-                f"Corrupted metadata_json for {row['evidence_id']!r}"
+                f"Corrupted metadata_json for {ev_preview}"
             )
         try:
             parsed_meta = _loads_canonical_json(raw_meta_json)
         except Exception as exc:
             raise EvidenceIntegrityError(
-                f"Invalid JSON in metadata_json for {row['evidence_id']!r}"
+                f"Invalid JSON in metadata_json for {ev_preview}"
             ) from exc
         if not isinstance(parsed_meta, dict):
             raise EvidenceIntegrityError(
-                f"metadata_json must decode to an object for {row['evidence_id']!r}"
+                f"metadata_json must decode to an object for {ev_preview}"
             )
 
         try:
@@ -766,7 +910,7 @@ class EvidenceStore:
             )
         except ValueError as exc:
             raise EvidenceIntegrityError(
-                f"Tampered EvidenceRecord fields for {row['evidence_id']!r}: {exc}"
+                f"Tampered EvidenceRecord fields for {ev_preview}: {exc}"
             ) from exc
 
     def record_evidence(
@@ -781,14 +925,8 @@ class EvidenceStore:
     ) -> EvidenceRecord:
         self._ensure_open()
 
-        if not isinstance(authority, str) or authority not in AUTHORITY_RANK:
-            raise ValueError(
-                f"Invalid authority {_safe_value_preview(authority)}; expected one of {VALID_AUTHORITIES}"
-            )
-        if not isinstance(confidence, str) or confidence not in CONFIDENCE_RANK:
-            raise ValueError(
-                f"Invalid confidence {_safe_value_preview(confidence)}; expected one of {VALID_CONFIDENCES}"
-            )
+        authority = _validate_authority(authority, "authority")
+        confidence = _validate_confidence(confidence, "confidence")
         clean_op = _ensure_utf8_str(
             operation, "operation", allow_empty=False, reject_nul=True
         )
@@ -805,15 +943,16 @@ class EvidenceStore:
 
         envelope_ev_id: Optional[str] = None
         if isinstance(payload, (bytes, bytearray, memoryview)):
-            payload_blob = bytes(payload)
+            with memoryview(payload) as mv_payload:
+                payload_blob = mv_payload.tobytes()
             payload_text = payload_blob.decode("utf-8", errors="replace")
             payload_kind = "bytes"
         elif isinstance(payload, str):
-            _ensure_utf8_str(
+            plain_payload = _ensure_utf8_str(
                 payload, "payload", allow_empty=True, reject_nul=False
             )
-            payload_blob = payload.encode("utf-8")
-            payload_text = payload
+            payload_blob = plain_payload.encode("utf-8")
+            payload_text = plain_payload
             payload_kind = "str"
         elif isinstance(payload, Mapping):
             payload_blob = canonical_json_bytes(payload)
@@ -839,13 +978,7 @@ class EvidenceStore:
         sha256 = hashlib.sha256(payload_blob).hexdigest()
 
         if evidence_id is not None:
-            if not isinstance(evidence_id, str) or not EVIDENCE_ID_RE.match(
-                evidence_id
-            ):
-                raise ValueError(
-                    f"Invalid evidence_id {_safe_value_preview(evidence_id)}; expected {EVIDENCE_ID_PATTERN}"
-                )
-            resolved_ev_id = evidence_id
+            resolved_ev_id = _validate_evidence_id(evidence_id, "evidence_id")
             self_addressed = 1 if resolved_ev_id == f"ev_{sha256}" else 0
         elif envelope_ev_id is not None:
             resolved_ev_id = envelope_ev_id
@@ -870,14 +1003,14 @@ class EvidenceStore:
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
                     raise ValueError(
-                        f"Symlink loop detected in subject_path: {fsp!r}"
+                        f"Symlink loop detected in subject_path: {_safe_value_preview(fsp)}"
                     ) from exc
                 if isinstance(exc, PermissionError):
                     resolved_subject_path = os.path.realpath(tracked_abspath)
                     computed_subject_meta["tracked_abspath"] = tracked_abspath
                 else:
                     raise ValueError(
-                        f"Invalid subject_path {fsp!r}: {exc}"
+                        f"Invalid subject_path {_safe_value_preview(fsp)}: {exc}"
                     ) from exc
             else:
                 real_p = os.path.realpath(tracked_abspath, strict=True)
@@ -906,14 +1039,16 @@ class EvidenceStore:
             ).fetchone()
             if existing is not None:
                 verified_existing = self._row_to_verified_record(existing)
+                with memoryview(existing["payload_blob"]) as mv_existing:
+                    existing_blob = mv_existing.tobytes()
                 if (
-                    bytes(existing["payload_blob"]) != payload_blob
+                    existing_blob != payload_blob
                     or existing["sha256"] != sha256
                     or existing["authority"] != authority
                     or existing["confidence"] != confidence
                 ):
                     raise ValueError(
-                        f"Conflicting payload or authority for existing evidence_id {resolved_ev_id!r}"
+                        f"Conflicting payload or authority for existing evidence_id {_safe_value_preview(resolved_ev_id)}"
                     )
 
                 existing_meta = verified_existing.metadata
@@ -1053,16 +1188,11 @@ class EvidenceStore:
 
     def get_evidence(self, evidence_id: str) -> Optional[EvidenceRecord]:
         self._ensure_open()
-        if not isinstance(evidence_id, str) or not EVIDENCE_ID_RE.match(
-            evidence_id
-        ):
-            raise ValueError(
-                f"Invalid evidence_id {_safe_value_preview(evidence_id)}; expected {EVIDENCE_ID_PATTERN}"
-            )
+        clean_ev_id = _validate_evidence_id(evidence_id, "evidence_id")
         with self._db.connect() as conn:
             row = conn.execute(
                 "SELECT * FROM evidence_bundles WHERE evidence_id = ?",
-                (evidence_id,),
+                (clean_ev_id,),
             ).fetchone()
         if row is None:
             return None
@@ -1082,28 +1212,86 @@ class EvidenceStore:
             ).fetchall()
         return [self._row_to_verified_record(row) for row in rows]
 
-    def read_retained_view(self, ref: dict[str, Any]) -> dict[str, Any]:
+    def read_retained_view(self, ref: Mapping[str, Any]) -> dict[str, Any]:
         self._ensure_open()
-        if not isinstance(ref, dict):
+        if not isinstance(ref, Mapping):
             raise ValueError(
-                f"retained-evidence ref must be a dict, got {type(ref).__name__}"
+                f"Invalid retained-evidence reference: expected Mapping, got {_safe_value_preview(ref)}"
             )
-        if "view_offset" in ref:
-            _require_strict_int(ref["view_offset"], "view_offset")
-        if "view_limit" in ref:
-            _require_strict_int(ref["view_limit"], "view_limit")
 
-        valid, errors = validate_retained_evidence_ref(ref)
+        clean_ref: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(ref.items()):
+            if idx >= 32:
+                raise ValueError(
+                    "Invalid retained-evidence reference: too many properties"
+                )
+            if not isinstance(k, str):
+                raise ValueError(
+                    f"Invalid retained-evidence reference: object key {_safe_value_preview(k)} must be a string"
+                )
+            if str.__len__(k) > 128:
+                raise ValueError(
+                    f"Invalid retained-evidence reference: unexpected property {_safe_value_preview(k)}"
+                )
+            k_plain = _raw_str(k)
+            if k_plain in clean_ref:
+                raise ValueError(
+                    f"Invalid retained-evidence reference: duplicate key {_safe_value_preview(k_plain)}"
+                )
+            if k_plain not in _RETAINED_REF_ALLOWED_KEYS:
+                raise ValueError(
+                    f"Invalid retained-evidence reference: unexpected property {_safe_value_preview(k_plain)}"
+                )
+            if isinstance(v, bool):
+                raise ValueError(
+                    f"Invalid retained-evidence reference field {k_plain}: "
+                    f"boolean value {_safe_value_preview(v)} is not allowed"
+                )
+            elif isinstance(v, int):
+                iv = _raw_int(v)
+                if iv.bit_length() > 256:
+                    raise ValueError(
+                        f"Invalid retained-evidence reference field {k_plain}: "
+                        f"integer out of range ({_safe_value_preview(iv)})"
+                    )
+                clean_ref[k_plain] = iv
+            elif isinstance(v, float):
+                fv = _raw_float(v)
+                if not math.isfinite(fv):
+                    raise ValueError(
+                        f"Invalid retained-evidence reference field {k_plain}: "
+                        f"non-finite float {_safe_value_preview(fv)}"
+                    )
+                clean_ref[k_plain] = fv
+            elif isinstance(v, str):
+                if str.__len__(v) > _MAX_RETAINED_REF_STR_LEN:
+                    raise ValueError(
+                        f"Invalid retained-evidence reference field {k_plain}: "
+                        f"string value too long ({_safe_value_preview(v)})"
+                    )
+                clean_ref[k_plain] = _raw_str(v)
+            else:
+                raise ValueError(
+                    f"Invalid retained-evidence reference field {k_plain}: "
+                    f"unsupported value {_safe_value_preview(v)}"
+                )
+
+        if "view_offset" in clean_ref:
+            _require_strict_int(clean_ref["view_offset"], "view_offset")
+        if "view_limit" in clean_ref:
+            _require_strict_int(clean_ref["view_limit"], "view_limit")
+
+        valid, errors = validate_retained_evidence_ref(clean_ref)
         if not valid:
             raise ValueError(
                 f"Invalid retained-evidence reference: {'; '.join(errors)}"
             )
 
         view_offset = _require_strict_int(
-            ref.get("view_offset", 0), "view_offset"
+            clean_ref.get("view_offset", 0), "view_offset"
         )
         view_limit = _require_strict_int(
-            ref.get("view_limit", 200), "view_limit"
+            clean_ref.get("view_limit", 200), "view_limit"
         )
         if view_offset < 0 or view_offset > _MAX_VIEW_OFFSET:
             raise ValueError(
@@ -1114,20 +1302,23 @@ class EvidenceStore:
                 f"view_limit must be in 1..{_MAX_VIEW_LIMIT}, got {_safe_value_preview(view_limit)}"
             )
 
-        rec = self.get_evidence(ref["evidence_id"])
+        ev_id = clean_ref["evidence_id"]
+        rec = self.get_evidence(ev_id)
         if rec is None:
             raise ValueError(
-                f"Evidence bundle not found in EvidenceStore: {ref['evidence_id']!r}"
+                f"Evidence bundle not found in EvidenceStore: {_safe_value_preview(ev_id)}"
             )
-        if ref["authority"] != rec.authority:
+        if clean_ref["authority"] != rec.authority:
             raise ValueError(
                 f"Retained-evidence authority spoofing mismatch: "
-                f"pointer has {ref['authority']!r}, stored bundle has {rec.authority!r}"
+                f"pointer has {_safe_value_preview(clean_ref['authority'])}, "
+                f"stored bundle has {_safe_value_preview(rec.authority)}"
             )
-        if ref["confidence"] != rec.confidence:
+        if clean_ref["confidence"] != rec.confidence:
             raise ValueError(
                 f"Retained-evidence confidence spoofing mismatch: "
-                f"pointer has {ref['confidence']!r}, stored bundle has {rec.confidence!r}"
+                f"pointer has {_safe_value_preview(clean_ref['confidence'])}, "
+                f"stored bundle has {_safe_value_preview(rec.confidence)}"
             )
 
         all_lines = rec.payload_text.splitlines()
@@ -1159,7 +1350,7 @@ class EvidenceStore:
         self._ensure_open()
         if not isinstance(query, str):
             raise ValueError(
-                f"query must be a string, got {type(query).__name__}"
+                f"query must be a string, got {_safe_value_preview(query)}"
             )
         clean_limit = _require_strict_int(limit, "limit")
         if clean_limit < 1 or clean_limit > _MAX_FTS_LIMIT:
@@ -1167,7 +1358,7 @@ class EvidenceStore:
                 f"limit must be in 1..{_MAX_FTS_LIMIT}, got {_safe_value_preview(clean_limit)}"
             )
 
-        compiled = _compile_fts5_match_query(query)
+        compiled = _compile_fts5_match_query(_raw_str(query))
         if compiled is None:
             return []
 
@@ -1306,12 +1497,7 @@ class ResidualUnknownMachine:
         unknown_id: Optional[str] = None,
     ) -> dict[str, Any]:
         self._ensure_open()
-        if not isinstance(obligation_id, str) or not OBLIGATION_ID_RE.match(
-            obligation_id
-        ):
-            raise ValueError(
-                f"Invalid obligation_id {_safe_value_preview(obligation_id)}; expected {OBLIGATION_ID_PATTERN}"
-            )
+        obligation_id = _validate_obligation_id(obligation_id, "obligation_id")
         clean_boundary = _ensure_utf8_str(
             boundary, "boundary", allow_empty=False, reject_nul=True
         ).strip()
@@ -1328,13 +1514,7 @@ class ResidualUnknownMachine:
         if unknown_id is None:
             unk_id = mint_unknown_id(obligation_id, clean_boundary, clean_reason)
         else:
-            if not isinstance(unknown_id, str) or not UNKNOWN_ID_RE.match(
-                unknown_id
-            ):
-                raise ValueError(
-                    f"Invalid unknown_id {_safe_value_preview(unknown_id)}; expected {UNKNOWN_ID_PATTERN}"
-                )
-            unk_id = unknown_id
+            unk_id = _validate_unknown_id(unknown_id, "unknown_id")
 
         now = utc_now_iso()
         with self._db.write_tx() as conn:
@@ -1349,7 +1529,7 @@ class ResidualUnknownMachine:
                     or existing["reason"] != clean_reason
                 ):
                     raise ValueError(
-                        f"Conflicting ResidualUnknown definition for {unk_id!r}"
+                        f"Conflicting ResidualUnknown definition for {_safe_value_preview(unk_id)}"
                     )
                 next_status = (
                     "PROBING" if existing["status"] == "PROBING" else "OPEN"
@@ -1406,16 +1586,11 @@ class ResidualUnknownMachine:
 
     def get_unknown(self, unknown_id: str) -> Optional[dict[str, Any]]:
         self._ensure_open()
-        if not isinstance(unknown_id, str) or not UNKNOWN_ID_RE.match(
-            unknown_id
-        ):
-            raise ValueError(
-                f"Invalid unknown_id {_safe_value_preview(unknown_id)}; expected {UNKNOWN_ID_PATTERN}"
-            )
+        clean_unk_id = _validate_unknown_id(unknown_id, "unknown_id")
         with self._db.connect() as conn:
             row = conn.execute(
                 "SELECT * FROM residual_unknowns WHERE unknown_id = ?",
-                (unknown_id,),
+                (clean_unk_id,),
             ).fetchone()
         if row is None:
             return None
@@ -1431,23 +1606,26 @@ class ResidualUnknownMachine:
         params: list[Any] = []
         if status is not None:
             if not isinstance(status, str):
-                raise ValueError("status filter must be a string")
-            norm_st = status.strip().upper()
+                raise ValueError(
+                    f"status filter must be a string, got {_safe_value_preview(status)}"
+                )
+            if str.__len__(status) > 64:
+                raise ValueError(
+                    f"Invalid status filter {_safe_value_preview(status)}; expected one of {VALID_UNKNOWN_STATUSES}"
+                )
+            norm_st = _raw_str(status).strip().upper()
             if norm_st not in VALID_UNKNOWN_STATUSES:
                 raise ValueError(
-                    f"Invalid status filter {status!r}; expected one of {VALID_UNKNOWN_STATUSES}"
+                    f"Invalid status filter {_safe_value_preview(status)}; expected one of {VALID_UNKNOWN_STATUSES}"
                 )
             clauses.append("status = ?")
             params.append(norm_st)
         if obligation_id is not None:
-            if not isinstance(obligation_id, str) or not OBLIGATION_ID_RE.match(
-                obligation_id
-            ):
-                raise ValueError(
-                    f"Invalid obligation_id filter {_safe_value_preview(obligation_id)}"
-                )
+            clean_obl_id = _validate_obligation_id(
+                obligation_id, "obligation_id filter"
+            )
             clauses.append("obligation_id = ?")
-            params.append(obligation_id)
+            params.append(clean_obl_id)
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._db.connect() as conn:
@@ -1461,12 +1639,7 @@ class ResidualUnknownMachine:
         self, unknown_id: str, recommended_probe: Optional[str] = None
     ) -> dict[str, Any]:
         self._ensure_open()
-        if not isinstance(unknown_id, str) or not UNKNOWN_ID_RE.match(
-            unknown_id
-        ):
-            raise ValueError(
-                f"Invalid unknown_id {_safe_value_preview(unknown_id)}; expected {UNKNOWN_ID_PATTERN}"
-            )
+        unknown_id = _validate_unknown_id(unknown_id, "unknown_id")
         clean_probe: Optional[str] = None
         if recommended_probe is not None:
             clean_probe = _ensure_utf8_str(
@@ -1483,10 +1656,12 @@ class ResidualUnknownMachine:
                 (unknown_id,),
             ).fetchone()
             if row is None:
-                raise ValueError(f"Unknown unknown_id {unknown_id!r}")
+                raise ValueError(
+                    f"Unknown unknown_id {_safe_value_preview(unknown_id)}"
+                )
             if row["status"] == "RESOLVED":
                 raise ValueError(
-                    f"Cannot mark RESOLVED ResidualUnknown {unknown_id!r} as PROBING"
+                    f"Cannot mark RESOLVED ResidualUnknown {_safe_value_preview(unknown_id)} as PROBING"
                 )
             probe_val = (
                 clean_probe
@@ -1552,18 +1727,8 @@ class ResidualUnknownMachine:
         self, unknown_id: str, evidence_id: str
     ) -> dict[str, Any]:
         self._ensure_open()
-        if not isinstance(unknown_id, str) or not UNKNOWN_ID_RE.match(
-            unknown_id
-        ):
-            raise ValueError(
-                f"Invalid unknown_id {_safe_value_preview(unknown_id)}; expected {UNKNOWN_ID_PATTERN}"
-            )
-        if not isinstance(evidence_id, str) or not EVIDENCE_ID_RE.match(
-            evidence_id
-        ):
-            raise ValueError(
-                f"Invalid evidence_id {_safe_value_preview(evidence_id)}; expected {EVIDENCE_ID_PATTERN}"
-            )
+        unknown_id = _validate_unknown_id(unknown_id, "unknown_id")
+        evidence_id = _validate_evidence_id(evidence_id, "evidence_id")
 
         with self._db.connect() as conn:
             existing = conn.execute(
@@ -1571,17 +1736,19 @@ class ResidualUnknownMachine:
                 (unknown_id,),
             ).fetchone()
         if existing is None:
-            raise ValueError(f"Unknown unknown_id {unknown_id!r}")
+            raise ValueError(
+                f"Unknown unknown_id {_safe_value_preview(unknown_id)}"
+            )
         if existing["status"] == "RESOLVED":
             raise ValueError(
-                f"ResidualUnknown {unknown_id!r} is already RESOLVED"
+                f"ResidualUnknown {_safe_value_preview(unknown_id)} is already RESOLVED"
             )
 
         if self.evidence_store is not None:
             rec = self.evidence_store.get_evidence(evidence_id)
             if rec is None:
                 raise ValueError(
-                    f"Evidence bundle {evidence_id!r} not found in EvidenceStore"
+                    f"Evidence bundle {_safe_value_preview(evidence_id)} not found in EvidenceStore"
                 )
             if (
                 not _is_evidence_subject_fresh(rec)
@@ -1599,10 +1766,12 @@ class ResidualUnknownMachine:
                 (unknown_id,),
             ).fetchone()
             if row is None:
-                raise ValueError(f"Unknown unknown_id {unknown_id!r}")
+                raise ValueError(
+                    f"Unknown unknown_id {_safe_value_preview(unknown_id)}"
+                )
             if row["status"] == "RESOLVED":
                 raise ValueError(
-                    f"ResidualUnknown {unknown_id!r} is already RESOLVED"
+                    f"ResidualUnknown {_safe_value_preview(unknown_id)} is already RESOLVED"
                 )
             unk = ResidualUnknown(
                 unknown_id=unknown_id,
@@ -1770,26 +1939,14 @@ class ObligationLedger:
         clean_claim = _ensure_utf8_str(
             claim, "claim", allow_empty=False, reject_nul=True
         ).strip()
-        if (
-            not isinstance(required_authority, str)
-            or required_authority not in AUTHORITY_RANK
-        ):
-            raise ValueError(
-                f"Invalid required_authority {_safe_value_preview(required_authority)}; "
-                f"expected one of {VALID_AUTHORITIES}"
-            )
+        required_authority = _validate_authority(
+            required_authority, "required_authority"
+        )
 
         if obligation_id is None:
             obl_id = mint_obligation_id(clean_boundary, clean_claim)
         else:
-            if not isinstance(obligation_id, str) or not OBLIGATION_ID_RE.match(
-                obligation_id
-            ):
-                raise ValueError(
-                    f"Invalid obligation_id {_safe_value_preview(obligation_id)}; "
-                    f"expected {OBLIGATION_ID_PATTERN}"
-                )
-            obl_id = obligation_id
+            obl_id = _validate_obligation_id(obligation_id, "obligation_id")
 
         stored_art_path: Optional[str] = None
         art_sha256: Optional[str] = None
@@ -1809,7 +1966,7 @@ class ObligationLedger:
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
                     raise ValueError(
-                        f"Symlink loop detected in artifact_path: {fsp!r}"
+                        f"Symlink loop detected in artifact_path: {_safe_value_preview(fsp)}"
                     ) from exc
                 if isinstance(exc, PermissionError):
                     stored_art_path = os.path.realpath(tracked_abspath)
@@ -1817,12 +1974,12 @@ class ObligationLedger:
                     art_sha256 = None
                 else:
                     raise ValueError(
-                        f"Invalid artifact_path {fsp!r}: {exc}"
+                        f"Invalid artifact_path {_safe_value_preview(fsp)}: {exc}"
                     ) from exc
             else:
                 if not stat.S_ISREG(st.st_mode):
                     raise ValueError(
-                        f"artifact_path must reference a regular file, got {fsp!r}"
+                        f"artifact_path must reference a regular file, got {_safe_value_preview(fsp)}"
                     )
                 stored_art_path = real_p
                 baseline_realpath = real_p
@@ -1858,7 +2015,7 @@ class ObligationLedger:
                     or existing["artifact_path"] != stored_art_path
                 ):
                     raise ValueError(
-                        f"Conflicting ObligationRecord definition for {obl_id!r}"
+                        f"Conflicting ObligationRecord definition for {_safe_value_preview(obl_id)}"
                     )
                 return self._emit_verified_obligation_dict(
                     self._row_to_record(existing)
@@ -1891,16 +2048,11 @@ class ObligationLedger:
 
     def get_obligation(self, obligation_id: str) -> Optional[dict[str, Any]]:
         self._ensure_open()
-        if not isinstance(obligation_id, str) or not OBLIGATION_ID_RE.match(
-            obligation_id
-        ):
-            raise ValueError(
-                f"Invalid obligation_id {_safe_value_preview(obligation_id)}; expected {OBLIGATION_ID_PATTERN}"
-            )
+        clean_obl_id = _validate_obligation_id(obligation_id, "obligation_id")
         with self._db.connect() as conn:
             row = conn.execute(
                 "SELECT * FROM obligations WHERE obligation_id = ?",
-                (obligation_id,),
+                (clean_obl_id,),
             ).fetchone()
         if row is None:
             return None
@@ -1914,10 +2066,18 @@ class ObligationLedger:
         where_sql = ""
         if status is not None:
             if not isinstance(status, str):
-                raise ValueError("status filter must be a string")
-            norm_st = status.strip().upper()
-            if norm_st not in ("PENDING", "VERIFIED", "UNKNOWN"):
-                raise ValueError(f"Invalid status filter {status!r}")
+                raise ValueError(
+                    f"status filter must be a string, got {_safe_value_preview(status)}"
+                )
+            if str.__len__(status) > 64:
+                raise ValueError(
+                    f"Invalid status filter {_safe_value_preview(status)}; expected one of {VALID_OBLIGATION_STATUSES}"
+                )
+            norm_st = _raw_str(status).strip().upper()
+            if norm_st not in VALID_OBLIGATION_STATUSES:
+                raise ValueError(
+                    f"Invalid status filter {_safe_value_preview(status)}; expected one of {VALID_OBLIGATION_STATUSES}"
+                )
             where_sql = "WHERE status = ?"
             params = (norm_st,)
         with self._db.connect() as conn:
@@ -1934,12 +2094,7 @@ class ObligationLedger:
         self, obligation_id: str, evidence_ids: Sequence[str]
     ) -> None:
         self._ensure_open()
-        if not isinstance(obligation_id, str) or not OBLIGATION_ID_RE.match(
-            obligation_id
-        ):
-            raise ValueError(
-                f"Invalid obligation_id {_safe_value_preview(obligation_id)}; expected {OBLIGATION_ID_PATTERN}"
-            )
+        obligation_id = _validate_obligation_id(obligation_id, "obligation_id")
         if (
             evidence_ids is None
             or isinstance(
@@ -1953,12 +2108,9 @@ class ObligationLedger:
 
         cleaned_new: list[str] = []
         for ev_id in evidence_ids:
-            if not isinstance(ev_id, str) or not EVIDENCE_ID_RE.match(ev_id):
-                raise ValueError(
-                    f"Invalid evidence_id {_safe_value_preview(ev_id)}; expected {EVIDENCE_ID_PATTERN}"
-                )
-            if ev_id not in cleaned_new:
-                cleaned_new.append(ev_id)
+            clean_ev_id = _validate_evidence_id(ev_id, "evidence_id")
+            if clean_ev_id not in cleaned_new:
+                cleaned_new.append(clean_ev_id)
 
         now = utc_now_iso()
         with self._db.write_tx() as conn:
@@ -1967,7 +2119,9 @@ class ObligationLedger:
                 (obligation_id,),
             ).fetchone()
             if row is None:
-                raise ValueError(f"Unknown obligation_id {obligation_id!r}")
+                raise ValueError(
+                    f"Unknown obligation_id {_safe_value_preview(obligation_id)}"
+                )
             merged: list[str] = list(
                 json.loads(row["supporting_evidence_json"])
             )
@@ -1988,16 +2142,29 @@ class ObligationLedger:
             )
 
     def _is_bound_obligation_artifact_fresh(self, row: sqlite3.Row) -> bool:
-        if row["artifact_path"] is None:
-            return True
-        expected_sha = row["artifact_sha256"]
+        art_path = row["artifact_path"]
+        raw_tracked = row["tracked_abspath"]
         baseline_real = row["baseline_realpath"]
-        tracked = row["tracked_abspath"] or row["artifact_path"]
+        expected_sha = row["artifact_sha256"]
+        if art_path is None:
+            return (
+                raw_tracked is None
+                and baseline_real is None
+                and expected_sha is None
+            )
+        if not isinstance(art_path, str) or not art_path:
+            return False
+        if raw_tracked is not None:
+            if not isinstance(raw_tracked, str) or not raw_tracked:
+                return False
+            tracked = raw_tracked
+        else:
+            tracked = art_path
         if (
             not isinstance(expected_sha, str)
             or not SHA256_HEX_RE.match(expected_sha)
             or not isinstance(baseline_real, str)
-            or not isinstance(tracked, str)
+            or not baseline_real
         ):
             return False
         try:
@@ -2019,12 +2186,7 @@ class ObligationLedger:
         _preferred_evidence_id: Optional[str] = None,
     ) -> tuple[dict[str, Any], Optional[dict[str, Any]], GateVerdict]:
         self._ensure_open()
-        if not isinstance(obligation_id, str) or not OBLIGATION_ID_RE.match(
-            obligation_id
-        ):
-            raise ValueError(
-                f"Invalid obligation_id {_safe_value_preview(obligation_id)}; expected {OBLIGATION_ID_PATTERN}"
-            )
+        obligation_id = _validate_obligation_id(obligation_id, "obligation_id")
 
         with self._db.connect() as conn:
             row = conn.execute(
@@ -2032,7 +2194,9 @@ class ObligationLedger:
                 (obligation_id,),
             ).fetchone()
         if row is None:
-            raise ValueError(f"Unknown obligation_id {obligation_id!r}")
+            raise ValueError(
+                f"Unknown obligation_id {_safe_value_preview(obligation_id)}"
+            )
 
         sup_ev_ids: list[str] = list(
             json.loads(row["supporting_evidence_json"])
@@ -2298,37 +2462,29 @@ class ObligationLedger:
         self, unknown_id: str, evidence_id: str
     ) -> dict[str, Any]:
         self._ensure_open()
-        if not isinstance(unknown_id, str) or not UNKNOWN_ID_RE.match(
-            unknown_id
-        ):
-            raise ValueError(
-                f"Invalid unknown_id {_safe_value_preview(unknown_id)}; expected {UNKNOWN_ID_PATTERN}"
-            )
-        if not isinstance(evidence_id, str) or not EVIDENCE_ID_RE.match(
-            evidence_id
-        ):
-            raise ValueError(
-                f"Invalid evidence_id {_safe_value_preview(evidence_id)}; expected {EVIDENCE_ID_PATTERN}"
-            )
+        unknown_id = _validate_unknown_id(unknown_id, "unknown_id")
+        evidence_id = _validate_evidence_id(evidence_id, "evidence_id")
 
         unk = self.unknown_machine.get_unknown(unknown_id)
         if unk is None:
-            raise ValueError(f"Unknown unknown_id {unknown_id!r}")
+            raise ValueError(
+                f"Unknown unknown_id {_safe_value_preview(unknown_id)}"
+            )
         if unk["status"] == "RESOLVED":
             raise ValueError(
-                f"ResidualUnknown {unknown_id!r} is already RESOLVED"
+                f"ResidualUnknown {_safe_value_preview(unknown_id)} is already RESOLVED"
             )
 
         rec = self.evidence_store.get_evidence(evidence_id)
         if rec is None:
             raise ValueError(
-                f"Evidence bundle {evidence_id!r} does not exist in EvidenceStore"
+                f"Evidence bundle {_safe_value_preview(evidence_id)} does not exist in EvidenceStore"
             )
 
         obl_id = unk["obligation_id"]
         if self.get_obligation(obl_id) is None:
             raise ValueError(
-                f"Linked obligation {obl_id!r} not found in ObligationLedger"
+                f"Linked obligation {_safe_value_preview(obl_id)} not found in ObligationLedger"
             )
 
         self.attach_evidence(obl_id, [evidence_id])
@@ -2866,6 +3022,7 @@ class FactExtractor:
         self, evidence_id: str
     ) -> tuple[bool, Optional[EvidenceRecord], bool, str]:
         """Return (ok, record, stale_detected, failure_reason)."""
+        ev_preview = _safe_value_preview(evidence_id)
         if self.evidence_store is None:
             return (
                 False,
@@ -2880,21 +3037,21 @@ class FactExtractor:
                 False,
                 None,
                 False,
-                f"Evidence bundle integrity check failed for {evidence_id!r}: {exc}",
+                f"Evidence bundle integrity check failed for {ev_preview}: {exc}",
             )
         if rec is None:
             return (
                 False,
                 None,
                 False,
-                f"Evidence bundle {evidence_id!r} not found in EvidenceStore.",
+                f"Evidence bundle {ev_preview} not found in EvidenceStore.",
             )
         if not _is_evidence_subject_fresh(rec):
             return (
                 False,
                 rec,
                 True,
-                f"Evidence bundle {evidence_id!r} references a stale or missing artifact.",
+                f"Evidence bundle {ev_preview} references a stale or missing artifact.",
             )
         if (
             rec.metadata.get("contradiction") is True
@@ -2904,7 +3061,7 @@ class FactExtractor:
                 False,
                 rec,
                 False,
-                f"Evidence bundle {evidence_id!r} carries contradiction or tool_failure flag.",
+                f"Evidence bundle {ev_preview} carries contradiction or tool_failure flag.",
             )
         if AUTHORITY_RANK[rec.authority] <= AUTHORITY_RANK["analyst-inference"]:
             return (
@@ -2931,13 +3088,29 @@ class FactExtractor:
             value, "value", allow_empty=True, reject_nul=True
         )
 
-        if provenance is None or not isinstance(
-            provenance, (ProvenanceLevel, str)
-        ):
+        if isinstance(provenance, ProvenanceLevel):
+            prov = provenance
+        elif isinstance(provenance, str):
+            if str.__len__(provenance) > 64:
+                raise ValueError(
+                    f"Invalid provenance {_safe_value_preview(provenance)}; "
+                    "expected 'user_direct', 'rea_verified', or 'untrusted_tainted'"
+                )
+            prov_norm = _raw_str(provenance).strip().lower()
+            if prov_norm not in (
+                "user_direct",
+                "rea_verified",
+                "untrusted_tainted",
+            ):
+                raise ValueError(
+                    f"Invalid provenance {_safe_value_preview(provenance)}; "
+                    "expected 'user_direct', 'rea_verified', or 'untrusted_tainted'"
+                )
+            prov = ProvenanceLevel(prov_norm)
+        else:
             raise ValueError(
-                f"provenance must be a ProvenanceLevel or non-empty string, got {type(provenance).__name__}"
+                f"provenance must be a ProvenanceLevel or non-empty string, got {_safe_value_preview(provenance)}"
             )
-        prov = ProvenanceLevel.coerce(provenance)
 
         if not isinstance(user_confirmed, bool):
             raise ValueError(
@@ -2945,12 +3118,7 @@ class FactExtractor:
             )
 
         if evidence_id is not None:
-            if not isinstance(evidence_id, str) or not EVIDENCE_ID_RE.match(
-                evidence_id
-            ):
-                raise ValueError(
-                    f"Invalid evidence_id {_safe_value_preview(evidence_id)}; expected {EVIDENCE_ID_PATTERN}"
-                )
+            evidence_id = _validate_evidence_id(evidence_id, "evidence_id")
 
         promoted_by_rea = False
         allowed = False

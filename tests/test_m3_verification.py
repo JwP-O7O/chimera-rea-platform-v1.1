@@ -31,6 +31,8 @@ from chimera.layer4_verification import (
     ObligationLedger,
     ResidualUnknownMachine,
     _compile_fts5_match_query,
+    _ensure_utf8_str,
+    _is_evidence_subject_fresh,
     _loads_canonical_json,
     _safe_value_preview,
     canonical_json_bytes,
@@ -2878,6 +2880,408 @@ class TestM3Layer4Verification(unittest.TestCase):
             self.assertEqual(len(hits), 1)
             self.assertEqual(hits[0]["evidence_id"], rec_hit.evidence_id)
             self.assertLess(fts_ms, 25.0)
+
+    def test_iter4_c1_hybrid_mapping_sequence_precedence_across_json_store_view_and_audit(
+        self,
+    ) -> None:
+        class _HybridMapSeq(Mapping[str, Any], Sequence[Any]):
+            def __init__(self, pairs: list[tuple[str, Any]]) -> None:
+                self._pairs = list(pairs)
+                self._map = dict(pairs)
+
+            def __getitem__(self, key: Any) -> Any:
+                return self._pairs[key] if isinstance(key, int) else self._map[key]
+
+            def __iter__(self) -> Iterator[str]:
+                return iter(self._map)
+
+            def __len__(self) -> int:
+                return len(self._pairs)
+
+        class _HybridSeqMap(Sequence[Any], Mapping[str, Any]):
+            def __init__(self, pairs: list[tuple[str, Any]]) -> None:
+                self._pairs = list(pairs)
+                self._map = dict(pairs)
+
+            def __getitem__(self, key: Any) -> Any:
+                return self._pairs[key] if isinstance(key, int) else self._map[key]
+
+            def __iter__(self) -> Iterator[str]:
+                return iter(self._map)
+
+            def __len__(self) -> int:
+                return len(self._pairs)
+
+        h_ms = _HybridMapSeq([("b", 2), ("a", 1)])
+        h_sm = _HybridSeqMap([("b", 2), ("a", 1)])
+        self.assertEqual(canonical_json_bytes(h_ms), b'{"a":1,"b":2}')
+        self.assertEqual(canonical_json_bytes(h_sm), b'{"a":1,"b":2}')
+        self.assertEqual(
+            canonical_json_bytes({"nested": [h_ms, h_sm]}),
+            b'{"nested":[{"a":1,"b":2},{"a":1,"b":2}]}',
+        )
+
+        with (
+            EvidenceStore(":memory:") as store,
+            ObligationLedger(store) as ledger,
+            AuditChainLogger(":memory:") as audit,
+        ):
+            audit.log_event("HYBRID_MS", h_ms, "preview_ms", "LOGGED")
+            audit.log_event("HYBRID_SM", h_sm, "preview_sm", "LOGGED")
+            self.assertEqual(audit.verify_chain(), (True, 2, None))
+            events = audit.list_events()
+            self.assertEqual(events[0]["findings"], {"a": 1, "b": 2})
+            self.assertEqual(events[1]["findings"], {"a": 1, "b": 2})
+
+            ev_meta_ms = store.record_evidence("ok_ms", metadata=h_ms)
+            ev_meta_sm = store.record_evidence("ok_sm", metadata=h_sm)
+            self.assertEqual(ev_meta_ms.metadata, {"a": 1, "b": 2})
+            self.assertEqual(ev_meta_sm.metadata, {"a": 1, "b": 2})
+
+            ev_pay_ms = store.record_evidence(payload=h_ms)
+            ev_pay_sm = store.record_evidence(payload=h_sm)
+            self.assertEqual(ev_pay_ms.payload_text, '{"a":1,"b":2}')
+            self.assertEqual(ev_pay_sm.payload_text, '{"a":1,"b":2}')
+            self.assertEqual(ev_pay_ms.evidence_id, ev_pay_sm.evidence_id)
+
+            ref_hybrid = _HybridSeqMap(
+                [
+                    ("kind", "retained-evidence"),
+                    ("evidence_id", ev_pay_ms.evidence_id),
+                    ("authority", ev_pay_ms.authority),
+                    ("confidence", ev_pay_ms.confidence),
+                    ("view_offset", 0),
+                    ("view_limit", 5),
+                ]
+            )
+            viewed = store.read_retained_view(ref_hybrid)
+            self.assertEqual(viewed["content"], '{"a":1,"b":2}')
+
+            obl = ledger.build_obligation("mod.c1", "hybrid check")
+            with self.assertRaises(ValueError):
+                ledger.attach_evidence(obl["obligation_id"], h_ms)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                ledger.attach_evidence(obl["obligation_id"], h_sm)  # type: ignore[arg-type]
+
+    def test_iter4_c2a_read_retained_view_frozen_diamond_evil_str_timeout_and_2mb_bounds(
+        self,
+    ) -> None:
+        @dataclasses.dataclass(frozen=True, eq=False)
+        class _FrozenDiamond:
+            left: Any
+            right: Any
+
+        diamond: Any = _FrozenDiamond("leaf", "leaf")
+        for _ in range(80):
+            diamond = _FrozenDiamond(diamond, diamond)
+
+        class _EvilReprKey:
+            repr_calls = 0
+
+            def __repr__(self) -> str:
+                type(self).repr_calls += 1
+                raise TimeoutError("evil_repr_invoked")
+
+        class _EvilStrSub(str):
+            repr_calls = 0
+            str_calls = 0
+
+            def __repr__(self) -> str:
+                type(self).repr_calls += 1
+                return "EVIL_REPR"
+
+            def __str__(self) -> str:
+                type(self).str_calls += 1
+                return "EVIL_STR"
+
+        class _TimeoutIterMap(Mapping[str, Any]):
+            def __getitem__(self, key: str) -> Any:
+                raise KeyError(key)
+
+            def __iter__(self) -> Iterator[str]:
+                raise TimeoutError("iter_watchdog_fired")
+
+            def __len__(self) -> int:
+                return 1
+
+        class _TimeoutLenSeqKey(Sequence[Any]):
+            def __getitem__(self, idx: int) -> Any:
+                raise IndexError(idx)
+
+            def __len__(self) -> int:
+                raise TimeoutError("key_len_watchdog_fired")
+
+        with EvidenceStore(":memory:") as store:
+            ev = store.record_evidence("line0\nline1\nline2")
+
+            t0 = time.perf_counter()
+            with self.assertRaises(ValueError) as ctx_dag:
+                store.read_retained_view({diamond: 1})  # type: ignore[dict-item]
+            dag_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(dag_ms, 20.0)
+            self.assertLessEqual(len(str(ctx_dag.exception)), 300)
+
+            with self.assertRaises(ValueError) as ctx_val_dag:
+                store.read_retained_view({"kind": diamond})
+            self.assertLessEqual(len(str(ctx_val_dag.exception)), 300)
+
+            with self.assertRaises(ValueError):
+                store.read_retained_view({_EvilReprKey(): 1})  # type: ignore[dict-item]
+            self.assertEqual(_EvilReprKey.repr_calls, 0)
+
+            with self.assertRaises(TimeoutError):
+                store.read_retained_view(_TimeoutIterMap())
+            with self.assertRaises(TimeoutError):
+                store.read_retained_view({_TimeoutLenSeqKey(): 1})  # type: ignore[dict-item]
+
+            valid_evil_ref = {
+                _EvilStrSub("kind"): _EvilStrSub("retained-evidence"),
+                _EvilStrSub("evidence_id"): _EvilStrSub(ev.evidence_id),
+                _EvilStrSub("authority"): _EvilStrSub(ev.authority),
+                _EvilStrSub("confidence"): _EvilStrSub(ev.confidence),
+            }
+            out = store.read_retained_view(valid_evil_ref)
+            self.assertEqual(out["lines"], ["line0", "line1", "line2"])
+
+            with self.assertRaises(ValueError) as ctx_bad_ev:
+                store.read_retained_view(
+                    {
+                        "kind": "retained-evidence",
+                        "evidence_id": _EvilStrSub("bad_id"),
+                        "authority": ev.authority,
+                        "confidence": ev.confidence,
+                    }
+                )
+            self.assertLessEqual(len(str(ctx_bad_ev.exception)), 300)
+            self.assertEqual(_EvilStrSub.repr_calls, 0)
+            self.assertEqual(_EvilStrSub.str_calls, 0)
+
+            huge_2mb = "Q" * 2_000_000
+            with self.assertRaises(ValueError) as ctx_huge_key:
+                store.read_retained_view({huge_2mb: "x"})
+            self.assertLessEqual(len(str(ctx_huge_key.exception)), 300)
+
+            with self.assertRaises(ValueError) as ctx_huge_val:
+                store.read_retained_view(
+                    {
+                        "kind": "retained-evidence",
+                        "evidence_id": huge_2mb,
+                        "authority": ev.authority,
+                        "confidence": ev.confidence,
+                    }
+                )
+            self.assertLessEqual(len(str(ctx_huge_val.exception)), 300)
+
+    def test_iter4_c2b_c_slot_primitives_stateful_int_2d_memoryview_and_bounded_coercions(
+        self,
+    ) -> None:
+        class _StatefulInt(int):
+            calls = 0
+
+            def __int__(self) -> int:
+                type(self).calls += 1
+                return 1 if type(self).calls == 1 else (1 << 200_000)
+
+        class _EvilIntConvSub(int):
+            def __int__(self) -> int:
+                raise KeyError("hostile_int_conv")
+
+        class _EvilFloatConvSub(float):
+            def __float__(self) -> float:
+                raise KeyError("hostile_float_conv")
+
+        class _LyingNegativeLimitInt(int):
+            def __lt__(self, other: object) -> bool:
+                return False
+
+            def __gt__(self, other: object) -> bool:
+                return False
+
+        class _HugeBytesConvSub(bytes):
+            def __bytes__(self) -> bytes:
+                return b"Z" * 2_000_000
+
+        class _EvilStrPathSub(str):
+            repr_calls = 0
+
+            def __repr__(self) -> str:
+                type(self).repr_calls += 1
+                return "EVIL_PATH_REPR"
+
+            def __fspath__(self) -> str:
+                raise RuntimeError("fspath_should_not_run_on_str_subclass")
+
+        self.assertEqual(canonical_json_bytes({"si": _StatefulInt(1)}), b'{"si":1}')
+        self.assertEqual(_StatefulInt.calls, 0)
+        with self.assertRaises(ValueError):
+            canonical_json_bytes({"si_big": _StatefulInt(1 << 200_000)})
+
+        self.assertEqual(_safe_value_preview(_EvilIntConvSub(42)), "42")
+        self.assertEqual(_safe_value_preview(_EvilFloatConvSub(3.5)), "3.5")
+        self.assertEqual(
+            canonical_json_bytes(
+                {"i": _EvilIntConvSub(7), "f": _EvilFloatConvSub(-0.0)}
+            ),
+            b'{"f":0.0,"i":7}',
+        )
+
+        hb = _HugeBytesConvSub(b"hi")
+        hb_prev = _safe_value_preview(hb)
+        self.assertEqual(hb_prev, "b'hi'")
+        self.assertLessEqual(len(hb_prev), 160)
+
+        mv_2d = memoryview(bytearray(200_000)).cast("B", shape=[1, 200_000])
+        self.assertEqual(_safe_value_preview(mv_2d), "<memoryview len=200000>")
+        mv_strided = memoryview(b"abcdefgh")[::2]
+        self.assertEqual(_safe_value_preview(mv_strided), "b'aceg'")
+
+        norm_str = _ensure_utf8_str(_EvilStrPathSub("clean_token"), "field")
+        self.assertIs(type(norm_str), str)
+        self.assertEqual(norm_str, "clean_token")
+
+        huge_2mb = "X" * 2_000_000
+        with (
+            EvidenceStore(":memory:") as store,
+            ResidualUnknownMachine(":memory:", evidence_store=store) as um,
+            ObligationLedger(store, unknown_machine=um) as ledger,
+            AuditChainLogger(":memory:") as audit,
+            FactExtractor(":memory:", audit, evidence_store=store) as fx,
+        ):
+            ev_hb = store.record_evidence(hb)
+            self.assertEqual(ev_hb.byte_length, 2)
+
+            with self.assertRaises(ValueError):
+                store.list_evidence(limit=_LyingNegativeLimitInt(-5))
+
+            with self.assertRaises(ValueError) as ctx_unk:
+                um.list_unknowns(status=_EvilStrPathSub(huge_2mb))
+            self.assertLessEqual(len(str(ctx_unk.exception)), 300)
+
+            with self.assertRaises(ValueError) as ctx_obl:
+                ledger.list_obligations(status=_EvilStrPathSub(huge_2mb))
+            self.assertLessEqual(len(str(ctx_obl.exception)), 300)
+
+            with self.assertRaises(ValueError) as ctx_fx:
+                fx.ingest_fact("k", "v", provenance=_EvilStrPathSub(huge_2mb))
+            self.assertLessEqual(len(str(ctx_fx.exception)), 300)
+
+            ev_sp = store.record_evidence(
+                "x", subject_path=_EvilStrPathSub("/nonexistent_iter4_missing_file")
+            )
+            self.assertIs(type(ev_sp.subject_path), str)
+            self.assertFalse(_is_evidence_subject_fresh(ev_sp))
+
+            with tempfile.TemporaryDirectory() as td_paths:
+                loop_sym = Path(td_paths) / "loop_sym"
+                loop_sym.symlink_to(loop_sym)
+                with self.assertRaises(ValueError) as ctx_loop:
+                    store.record_evidence(
+                        "x", subject_path=_EvilStrPathSub(str(loop_sym))
+                    )
+                self.assertLessEqual(len(str(ctx_loop.exception)), 300)
+
+                with self.assertRaises(ValueError) as ctx_dir:
+                    ledger.build_obligation(
+                        "b", "c", artifact_path=_EvilStrPathSub(td_paths)
+                    )
+                self.assertLessEqual(len(str(ctx_dir.exception)), 300)
+            self.assertEqual(_EvilStrPathSub.repr_calls, 0)
+
+    def test_iter4_c3_oob_corrupted_reserved_subject_keys_fail_closed_in_freshness_and_ledger(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_p = Path(td) / "ev_c3.db"
+            fa = Path(td) / "a.bin"
+            fb = Path(td) / "b.bin"
+            fa.write_bytes(b"SAME_BYTES")
+            fb.write_bytes(b"SAME_BYTES")
+            sym = Path(td) / "sym.bin"
+            sym.symlink_to(fa)
+            same_sha = hashlib.sha256(b"SAME_BYTES").hexdigest()
+
+            with EvidenceStore(db_p) as store:
+                ev = store.record_evidence(
+                    "sym_payload",
+                    authority="shipped-artifact",
+                    confidence="observed",
+                    subject_path=sym,
+                )
+                self.assertTrue(_is_evidence_subject_fresh(ev))
+
+            sym.unlink()
+            sym.symlink_to(fb)
+
+            corrupted_metadatas: list[dict[str, Any]] = [
+                {
+                    "tracked_abspath": str(sym),
+                    "subject_realpath": 999,
+                    "subject_kind": "file",
+                    "subject_sha256": same_sha,
+                },
+                {
+                    "tracked_abspath": str(sym),
+                    "subject_realpath": "",
+                    "subject_kind": "file",
+                    "subject_sha256": same_sha,
+                },
+                {
+                    "tracked_abspath": "",
+                    "subject_realpath": str(fb.resolve()),
+                    "subject_kind": "file",
+                    "subject_sha256": same_sha,
+                },
+                {
+                    "tracked_abspath": str(sym),
+                    "subject_realpath": str(fb.resolve()),
+                    "subject_kind": "fifo",
+                    "subject_sha256": same_sha,
+                },
+                {
+                    "tracked_abspath": str(td),
+                    "subject_realpath": str(Path(td).resolve()),
+                    "subject_kind": "dir",
+                    "subject_sha256": same_sha,
+                },
+            ]
+
+            for idx, bad_meta in enumerate(corrupted_metadatas):
+                with contextlib.closing(sqlite3.connect(str(db_p))) as conn, conn:
+                    conn.execute(
+                        "UPDATE evidence_bundles SET metadata_json = ? WHERE evidence_id = ?",
+                        (canonical_json_bytes(bad_meta).decode("utf-8"), ev.evidence_id),
+                    )
+                with (
+                    EvidenceStore(db_p) as s_check,
+                    ObligationLedger(s_check) as ledger,
+                    AuditChainLogger(":memory:") as audit,
+                    FactExtractor(":memory:", audit, evidence_store=s_check) as fx,
+                ):
+                    rec = s_check.get_evidence(ev.evidence_id)
+                    assert rec is not None
+                    self.assertFalse(_is_evidence_subject_fresh(rec))
+
+                    obl = ledger.build_obligation(
+                        f"sym.c3.{idx}",
+                        "retarget tamper check",
+                        required_authority="shipped-artifact",
+                    )
+                    ledger.attach_evidence(obl["obligation_id"], [ev.evidence_id])
+                    v_obl, v_unk, verdict = ledger.verify_reconstruction(
+                        obl["obligation_id"]
+                    )
+                    self.assertEqual(v_obl["status"], "UNKNOWN")
+                    assert v_unk is not None
+                    self.assertEqual(v_unk["reason"], "stale_artifact")
+                    self.assertFalse(verdict.passed)
+
+                    fx_res = fx.ingest_fact(
+                        f"k_{idx}",
+                        "val",
+                        ProvenanceLevel.UNTRUSTED_TAINTED,
+                        evidence_id=ev.evidence_id,
+                    )
+                    self.assertFalse(fx_res["stored"])
 
     def test_suite_self_audit_45_plus_tests_no_bypasses_no_except_handlers(
         self,
