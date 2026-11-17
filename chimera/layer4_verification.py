@@ -64,6 +64,12 @@ _MAX_VIEW_LIMIT: int = 500
 _MAX_FTS_LIMIT: int = 1000
 _MAX_LIST_LIMIT: int = 10_000
 _FILE_HASH_CHUNK_BYTES: int = 65_536
+_SUBJECT_RESERVED_KEYS: tuple[str, ...] = (
+    "tracked_abspath",
+    "subject_realpath",
+    "subject_kind",
+    "subject_sha256",
+)
 
 
 class EvidenceIntegrityError(ValueError):
@@ -71,17 +77,28 @@ class EvidenceIntegrityError(ValueError):
 
 
 def _safe_value_preview(value: Any) -> str:
-    """Format an arbitrary value safely without triggering >4300-digit integer conversion errors."""
+    """Format an arbitrary value safely without triggering >4300-digit integer or DAG repr blowups."""
     if isinstance(value, bool):
         return repr(value)
     if isinstance(value, int) and abs(value).bit_length() > 1024:
         sign = "-" if value < 0 else ""
         return f"<{sign}int bit_length={abs(value).bit_length()}>"
+    if isinstance(value, (list, tuple, Mapping, set, frozenset)):
+        try:
+            length_desc = f"len={len(value)}"
+        except Exception:
+            length_desc = "unmeasurable"
+        return f"<{type(value).__name__} {length_desc}>"
     try:
         rendered = repr(value)
     except Exception:
         return f"<{type(value).__name__} object>"
     return rendered if len(rendered) <= 160 else rendered[:157] + "..."
+
+
+def _anchor_unnormalized_path(fsp: str) -> str:
+    """Anchor relative paths to cwd without lexically collapsing symlink/.. segments."""
+    return fsp if os.path.isabs(fsp) else os.path.join(os.getcwd(), fsp)
 
 
 def _require_strict_int(value: Any, field_name: str) -> int:
@@ -199,6 +216,8 @@ def canonical_json_bytes(obj: Any) -> bytes:
     pinned: list[Any] = []
     active: set[int] = set()
     memo_size: dict[int, tuple[int, int]] = {}
+    memo_seq: dict[int, tuple[Any, ...]] = {}
+    memo_map: dict[int, tuple[tuple[str, Any], ...]] = {}
     str_cache: dict[str, bytes] = {}
 
     def _encode_str(text: str) -> bytes:
@@ -264,12 +283,19 @@ def canonical_json_bytes(obj: Any) -> bytes:
                     )
                 return sz, sub_h
             pinned.append(node)
+            seq_items: list[Any] = []
+            pinned.append(seq_items)
             active.add(oid)
             total = 2
             max_h = 0
             for idx, item in enumerate(node):
                 if idx > 0:
                     total += 1
+                if total > _MAX_JSON_EXPANDED_BYTES:
+                    raise ValueError(
+                        f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
+                    )
+                seq_items.append(item)
                 csz, ch = _measure(item, depth + 1)
                 total += csz
                 if total > _MAX_JSON_EXPANDED_BYTES:
@@ -278,7 +304,10 @@ def canonical_json_bytes(obj: Any) -> bytes:
                     )
                 if ch + 1 > max_h:
                     max_h = ch + 1
+            seq_snap = tuple(seq_items)
+            pinned.append(seq_snap)
             active.remove(oid)
+            memo_seq[oid] = seq_snap
             memo_size[oid] = (total, max_h)
             return total, max_h
 
@@ -295,6 +324,8 @@ def canonical_json_bytes(obj: Any) -> bytes:
                     )
                 return sz, sub_h
             pinned.append(node)
+            validated_pairs: list[tuple[str, Any]] = []
+            pinned.append(validated_pairs)
             active.add(oid)
             total = 2
             max_h = 0
@@ -312,6 +343,11 @@ def canonical_json_bytes(obj: Any) -> bytes:
                 if idx > 0:
                     total += 1
                 ksz = len(_encode_str(k))
+                if total + ksz + 1 > _MAX_JSON_EXPANDED_BYTES:
+                    raise ValueError(
+                        f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
+                    )
+                validated_pairs.append((k, v))
                 vsz, vh = _measure(v, depth + 1)
                 total += ksz + 1 + vsz
                 if total > _MAX_JSON_EXPANDED_BYTES:
@@ -320,7 +356,10 @@ def canonical_json_bytes(obj: Any) -> bytes:
                     )
                 if vh + 1 > max_h:
                     max_h = vh + 1
+            map_snap = tuple(sorted(validated_pairs, key=lambda kv: kv[0]))
+            pinned.append(map_snap)
             active.remove(oid)
+            memo_map[oid] = map_snap
             memo_size[oid] = (total, max_h)
             return total, max_h
 
@@ -350,7 +389,8 @@ def canonical_json_bytes(obj: Any) -> bytes:
             cached = memo_bytes.get(oid)
             if cached is not None:
                 return cached
-            encoded = b"[" + b",".join(_encode(item) for item in node) + b"]"
+            seq_snap = memo_seq[oid]
+            encoded = b"[" + b",".join(_encode(item) for item in seq_snap) + b"]"
             if len(encoded) > _MAX_JSON_EXPANDED_BYTES:
                 raise ValueError(
                     f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
@@ -362,8 +402,9 @@ def canonical_json_bytes(obj: Any) -> bytes:
             cached = memo_bytes.get(oid)
             if cached is not None:
                 return cached
+            map_snap = memo_map[oid]
             parts: list[bytes] = []
-            for k, v in sorted(node.items(), key=lambda kv: kv[0]):
+            for k, v in map_snap:
                 parts.append(_encode_str(k) + b":" + _encode(v))
             encoded = b"{" + b",".join(parts) + b"}"
             if len(encoded) > _MAX_JSON_EXPANDED_BYTES:
@@ -381,6 +422,8 @@ def canonical_json_bytes(obj: Any) -> bytes:
         raise ValueError(
             f"Canonical JSON expansion exceeds {_MAX_JSON_EXPANDED_BYTES}-byte limit"
         )
+    if pinned:
+        pinned.clear()
     return result
 
 
@@ -726,13 +769,18 @@ class EvidenceStore:
             payload_blob = canonical_json_bytes(payload)
             payload_text = payload_blob.decode("utf-8")
             payload_kind = "dict"
-            cand = payload.get("evidence_id")
-            if cand is None and isinstance(
-                payload.get("structuredContent"), Mapping
-            ):
-                cand = payload["structuredContent"].get("evidence_id")
-            if isinstance(cand, str) and EVIDENCE_ID_RE.match(cand):
-                envelope_ev_id = cand
+            if '"evidence_id"' in payload_text:
+                parsed_payload = _loads_canonical_json(payload_text)
+                if isinstance(parsed_payload, dict):
+                    cand = parsed_payload.get("evidence_id")
+                    if cand is None and isinstance(
+                        parsed_payload.get("structuredContent"), dict
+                    ):
+                        cand = parsed_payload["structuredContent"].get(
+                            "evidence_id"
+                        )
+                    if isinstance(cand, str) and EVIDENCE_ID_RE.match(cand):
+                        envelope_ev_id = cand
         else:
             raise TypeError(
                 f"payload must be bytes, str, or Mapping, got {type(payload).__name__}"
@@ -756,47 +804,51 @@ class EvidenceStore:
             resolved_ev_id = f"ev_{sha256}"
             self_addressed = 1
 
+        caller_non_reserved_meta: dict[str, Any] = {
+            k: v
+            for k, v in meta_dict.items()
+            if k not in _SUBJECT_RESERVED_KEYS
+        }
+        computed_subject_meta: dict[str, Any] = {}
         resolved_subject_path: Optional[str] = None
         if subject_path is not None:
-            for reserved_key in (
-                "tracked_abspath",
-                "subject_realpath",
-                "subject_kind",
-                "subject_sha256",
-            ):
+            for reserved_key in _SUBJECT_RESERVED_KEYS:
                 meta_dict.pop(reserved_key, None)
             fsp = _validate_fs_path_arg(subject_path, "subject_path")
-            tracked_abspath = os.path.abspath(fsp)
+            tracked_abspath = _anchor_unnormalized_path(fsp)
             try:
-                st = os.stat(fsp)
+                st = os.stat(tracked_abspath)
             except FileNotFoundError:
-                resolved_subject_path = os.path.realpath(fsp)
-                meta_dict["tracked_abspath"] = tracked_abspath
+                resolved_subject_path = os.path.realpath(tracked_abspath)
+                computed_subject_meta["tracked_abspath"] = tracked_abspath
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
                     raise ValueError(
                         f"Symlink loop detected in subject_path: {fsp!r}"
                     ) from exc
                 if isinstance(exc, PermissionError):
-                    resolved_subject_path = os.path.realpath(fsp)
-                    meta_dict["tracked_abspath"] = tracked_abspath
+                    resolved_subject_path = os.path.realpath(tracked_abspath)
+                    computed_subject_meta["tracked_abspath"] = tracked_abspath
                 else:
                     raise ValueError(
                         f"Invalid subject_path {fsp!r}: {exc}"
                     ) from exc
             else:
-                real_p = os.path.realpath(fsp, strict=True)
+                real_p = os.path.realpath(tracked_abspath, strict=True)
                 resolved_subject_path = real_p
-                meta_dict["tracked_abspath"] = tracked_abspath
-                meta_dict["subject_realpath"] = real_p
+                computed_subject_meta["tracked_abspath"] = tracked_abspath
+                computed_subject_meta["subject_realpath"] = real_p
                 if stat.S_ISREG(st.st_mode):
-                    meta_dict["subject_kind"] = "file"
+                    computed_subject_meta["subject_kind"] = "file"
                     try:
-                        meta_dict["subject_sha256"] = _sha256_file(real_p)
+                        computed_subject_meta["subject_sha256"] = _sha256_file(
+                            real_p
+                        )
                     except PermissionError:
                         pass
                 elif stat.S_ISDIR(st.st_mode):
-                    meta_dict["subject_kind"] = "dir"
+                    computed_subject_meta["subject_kind"] = "dir"
+            meta_dict.update(computed_subject_meta)
 
         meta_json = canonical_json_bytes(meta_dict).decode("utf-8")
         created_at = utc_now_iso()
@@ -817,6 +869,95 @@ class EvidenceStore:
                     raise ValueError(
                         f"Conflicting payload or authority for existing evidence_id {resolved_ev_id!r}"
                     )
+
+                existing_meta = verified_existing.metadata
+                merged_meta: dict[str, Any] = {
+                    k: v
+                    for k, v in existing_meta.items()
+                    if k not in _SUBJECT_RESERVED_KEYS
+                }
+                merged_meta.update(caller_non_reserved_meta)
+
+                if (
+                    existing_meta.get("contradiction") is True
+                    or caller_non_reserved_meta.get("contradiction") is True
+                ):
+                    merged_meta["contradiction"] = True
+                if (
+                    existing_meta.get("tool_failure") is True
+                    or caller_non_reserved_meta.get("tool_failure") is True
+                ):
+                    merged_meta["tool_failure"] = True
+
+                if subject_path is not None:
+                    next_subject_path = resolved_subject_path
+                    merged_meta.update(computed_subject_meta)
+                elif verified_existing.subject_path is not None or any(
+                    rk in existing_meta for rk in _SUBJECT_RESERVED_KEYS
+                ):
+                    next_subject_path = verified_existing.subject_path
+                    for rk in _SUBJECT_RESERVED_KEYS:
+                        if rk in existing_meta:
+                            merged_meta[rk] = existing_meta[rk]
+                else:
+                    next_subject_path = None
+                    for rk in _SUBJECT_RESERVED_KEYS:
+                        if rk in meta_dict:
+                            merged_meta[rk] = meta_dict[rk]
+
+                if clean_op == "generic" and verified_existing.operation != "generic":
+                    next_op = verified_existing.operation
+                else:
+                    next_op = clean_op
+
+                next_meta_json = canonical_json_bytes(merged_meta).decode(
+                    "utf-8"
+                )
+                if (
+                    existing["subject_path"] != next_subject_path
+                    or existing["operation"] != next_op
+                    or existing["metadata_json"] != next_meta_json
+                ):
+                    conn.execute(
+                        """
+                        UPDATE evidence_bundles
+                        SET operation = ?, subject_path = ?, metadata_json = ?
+                        WHERE evidence_id = ?
+                        """,
+                        (
+                            next_op,
+                            next_subject_path,
+                            next_meta_json,
+                            resolved_ev_id,
+                        ),
+                    )
+                    fts_rows = conn.execute(
+                        "SELECT rowid FROM evidence_fts WHERE evidence_id = ?",
+                        (resolved_ev_id,),
+                    ).fetchall()
+                    for fts_row in fts_rows:
+                        conn.execute(
+                            "DELETE FROM evidence_fts WHERE rowid = ?",
+                            (fts_row["rowid"],),
+                        )
+                    conn.execute(
+                        """
+                        INSERT INTO evidence_fts (evidence_id, payload_text, operation, subject_path)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (
+                            resolved_ev_id,
+                            verified_existing.payload_text,
+                            next_op,
+                            next_subject_path or "",
+                        ),
+                    )
+                    updated_row = conn.execute(
+                        "SELECT * FROM evidence_bundles WHERE evidence_id = ?",
+                        (resolved_ev_id,),
+                    ).fetchone()
+                    assert updated_row is not None
+                    return self._row_to_verified_record(updated_row)
                 return verified_existing
 
             conn.execute(
@@ -1616,12 +1757,12 @@ class ObligationLedger:
 
         if artifact_path is not None:
             fsp = _validate_fs_path_arg(artifact_path, "artifact_path")
-            tracked_abspath = os.path.abspath(fsp)
+            tracked_abspath = _anchor_unnormalized_path(fsp)
             try:
-                real_p = os.path.realpath(fsp, strict=True)
+                real_p = os.path.realpath(tracked_abspath, strict=True)
                 st = os.stat(real_p)
             except FileNotFoundError:
-                stored_art_path = os.path.realpath(fsp)
+                stored_art_path = os.path.realpath(tracked_abspath)
                 baseline_realpath = None
                 art_sha256 = None
             except OSError as exc:
@@ -1630,7 +1771,7 @@ class ObligationLedger:
                         f"Symlink loop detected in artifact_path: {fsp!r}"
                     ) from exc
                 if isinstance(exc, PermissionError):
-                    stored_art_path = os.path.realpath(fsp)
+                    stored_art_path = os.path.realpath(tracked_abspath)
                     baseline_realpath = None
                     art_sha256 = None
                 else:
@@ -1979,9 +2120,37 @@ class ObligationLedger:
                 )
             return obl_dict, unk_dict, verdict
 
+        req_rank = AUTHORITY_RANK[req_auth]
+
+        def _record_satisfies_obligation(rec: EvidenceRecord) -> bool:
+            if not _is_evidence_subject_fresh(rec):
+                return False
+            if (
+                rec.metadata.get("contradiction") is True
+                or rec.metadata.get("tool_failure") is True
+            ):
+                return False
+            rank = AUTHORITY_RANK[rec.authority]
+            if rank < req_rank:
+                return False
+            if is_empirical and rank <= AUTHORITY_RANK["analyst-inference"]:
+                return False
+            return True
+
+        qualifying_records = [
+            r for r in loaded_records if _record_satisfies_obligation(r)
+        ]
+        best_pool = qualifying_records if qualifying_records else loaded_records
         best_ev_id = max(
-            loaded_records, key=lambda r: (r.authority_rank, r.confidence_rank)
+            best_pool, key=lambda r: (r.authority_rank, r.confidence_rank)
         ).evidence_id
+
+        effective_preferred_ev_id: Optional[str] = None
+        if _preferred_evidence_id is not None:
+            for r in qualifying_records:
+                if r.evidence_id == _preferred_evidence_id:
+                    effective_preferred_ev_id = _preferred_evidence_id
+                    break
 
         candidate_obl = ObligationRecord(
             obligation_id=obligation_id,
@@ -2048,7 +2217,7 @@ class ObligationLedger:
             obligation_id=obligation_id,
             evidence_id=best_ev_id,
             preferred_unknown_id=_preferred_unknown_id,
-            preferred_ev_id=_preferred_evidence_id,
+            preferred_ev_id=effective_preferred_ev_id,
         )
         obl_dict = self._emit_verified_obligation_dict(candidate_obl)
         with self._db.write_tx() as conn:

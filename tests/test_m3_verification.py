@@ -6,6 +6,7 @@ import ast
 import contextlib
 import gc
 import hashlib
+import json
 import os
 import sqlite3
 import sys
@@ -61,6 +62,73 @@ class _DuplicateKeyMapping(Mapping[str, Any]):
 
     def items(self):  # type: ignore[override]
         return [("dup", 1), ("dup", 2)]
+
+
+class _EphemeralLookupMapping(Mapping[str, Any]):
+    """Mapping adapter allocating fresh child dict/list objects on every __getitem__ lookup."""
+
+    def __init__(self, label: str, code: int) -> None:
+        self._label = label
+        self._code = code
+
+    def __getitem__(self, key: str) -> Any:
+        if key == "meta":
+            return {
+                "label": self._label,
+                "code": self._code,
+                "nested": [self._code, self._code + 1],
+            }
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        yield "meta"
+
+    def __len__(self) -> int:
+        return 1
+
+
+class _EphemeralLookupList(list[Any]):
+    """List subclass yielding newly allocated dict items when iterated."""
+
+    def __init__(self, pairs: list[tuple[str, int]]) -> None:
+        super().__init__(pairs)
+        self._pairs = list(pairs)
+        self.iter_calls = 0
+
+    def __iter__(self) -> Iterator[Any]:
+        self.iter_calls += 1
+        for tag, num in self._pairs:
+            yield {"tag": tag, "num": num}
+
+
+class _StatefulToctouMapping(Mapping[str, Any]):
+    """Stateful Mapping detecting dual-iteration TOCTOU (duplicate keys or self-cycle on 2nd pass)."""
+
+    def __init__(self, mode: str) -> None:
+        self._mode = mode
+        self.items_calls = 0
+
+    def __getitem__(self, key: str) -> Any:
+        if key == "a":
+            return 1
+        if key == "b":
+            return 2
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        yield "a"
+        yield "b"
+
+    def __len__(self) -> int:
+        return 2
+
+    def items(self):  # type: ignore[override]
+        self.items_calls += 1
+        if self.items_calls == 1:
+            return [("b", 2), ("a", 1)]
+        if self._mode == "dup":
+            return [("a", 1), ("a", 999)]
+        return [("self", self)]
 
 
 class TestM3Layer4Verification(unittest.TestCase):
@@ -1977,6 +2045,419 @@ class TestM3Layer4Verification(unittest.TestCase):
                     len(audit.list_events(event_type="TAINT_QUARANTINE_BLOCK")),
                     2,
                 )
+
+    # ------------------------------------------------------------------
+    # Group 5: Iteration 2 Adversarial Regressions (Challenges 1, 2 & Polish)
+    # ------------------------------------------------------------------
+
+    def test_canonical_json_ephemeral_mapping_and_sequence_pinning_no_id_collision(
+        self,
+    ) -> None:
+        ephem_seq = _EphemeralLookupList([("safe", 1), ("CRITICAL_VULN", 9999)])
+        seq_json = json.loads(canonical_json_bytes(ephem_seq).decode("utf-8"))
+        self.assertEqual(ephem_seq.iter_calls, 1)
+        self.assertEqual(
+            seq_json,
+            [{"num": 1, "tag": "safe"}, {"num": 9999, "tag": "CRITICAL_VULN"}],
+        )
+
+        with (
+            EvidenceStore(":memory:") as store,
+            AuditChainLogger(":memory:") as audit,
+        ):
+            ev_vuln = store.record_evidence(
+                {
+                    "r1": _EphemeralLookupMapping("safe", 1),
+                    "r2": _EphemeralLookupMapping("CRITICAL_VULN", 9999),
+                }
+            )
+            ev_safe = store.record_evidence(
+                {
+                    "r1": _EphemeralLookupMapping("safe", 1),
+                    "r2": _EphemeralLookupMapping("safe", 1),
+                }
+            )
+            self.assertIsInstance(ev_vuln, EvidenceRecord)
+            self.assertNotEqual(ev_vuln.evidence_id, ev_safe.evidence_id)
+            parsed_ev = json.loads(ev_vuln.payload_text)
+            self.assertEqual(
+                parsed_ev["r2"]["meta"],
+                {"code": 9999, "label": "CRITICAL_VULN", "nested": [9999, 10000]},
+            )
+
+            audit.log_event(
+                "SECURITY_SCAN",
+                {
+                    "check_1": _EphemeralLookupMapping("benign", 0),
+                    "check_2": _EphemeralLookupMapping("RCE_DETECTED", 10),
+                },
+                "ephemeral audit check",
+                "LOGGED",
+            )
+            events = audit.list_events()
+            self.assertEqual(len(events), 1)
+            self.assertEqual(
+                events[0]["findings"]["check_2"]["meta"]["label"],
+                "RCE_DETECTED",
+            )
+            self.assertEqual(
+                events[0]["findings"]["check_2"]["meta"]["code"], 10
+            )
+            self.assertEqual(audit.verify_chain(), (True, 1, None))
+
+    def test_canonical_json_single_pass_snapshot_blocks_stateful_mapping_toctou(
+        self,
+    ) -> None:
+        m_dup = _StatefulToctouMapping("dup")
+        m_cyc = _StatefulToctouMapping("cycle")
+
+        out_dup = canonical_json_bytes(m_dup)
+        out_cyc = canonical_json_bytes(m_cyc)
+        self.assertEqual(m_dup.items_calls, 1)
+        self.assertEqual(m_cyc.items_calls, 1)
+        self.assertEqual(out_dup, b'{"a":1,"b":2}')
+        self.assertEqual(out_cyc, b'{"a":1,"b":2}')
+
+        # If a broken stateful mapping already is on its 2nd call when passed in, Pass 1 rejects it cleanly
+        with self.assertRaises(ValueError):
+            canonical_json_bytes(m_dup)
+        with self.assertRaises(ValueError):
+            canonical_json_bytes(m_cyc)
+
+    def test_record_evidence_reconciles_subject_path_and_blocks_deleted_file_promotion(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as work_dir:
+            art_b = Path(work_dir) / "art_b.elf"
+            art_b.write_bytes(b"\x7fELF-bound-binary")
+            expected_sha = hashlib.sha256(b"\x7fELF-bound-binary").hexdigest()
+
+            with (
+                EvidenceStore(":memory:") as store,
+                AuditChainLogger(":memory:") as audit,
+            ):
+                with FactExtractor(":memory:", audit, store) as fx:
+                    ev_unbound = store.record_evidence(
+                        b"HARDENING_OK", metadata={"tag": "initial"}
+                    )
+                    self.assertIsNone(ev_unbound.subject_path)
+
+                    ev_bound = store.record_evidence(
+                        b"HARDENING_OK", subject_path=art_b
+                    )
+                    self.assertEqual(ev_bound.evidence_id, ev_unbound.evidence_id)
+                    self.assertEqual(
+                        ev_bound.subject_path,
+                        os.path.realpath(str(art_b), strict=True),
+                    )
+                    self.assertEqual(
+                        ev_bound.metadata["subject_sha256"], expected_sha
+                    )
+                    self.assertEqual(ev_bound.metadata["tag"], "initial")
+
+                    # Subsequent call with subject_path=None or spoofed sha must NOT downgrade bound subject
+                    ev_repeat_none = store.record_evidence(
+                        b"HARDENING_OK",
+                        subject_path=None,
+                        metadata={"subject_sha256": "0" * 64, "extra": True},
+                    )
+                    self.assertEqual(
+                        ev_repeat_none.subject_path, ev_bound.subject_path
+                    )
+                    self.assertEqual(
+                        ev_repeat_none.metadata["subject_sha256"], expected_sha
+                    )
+                    self.assertTrue(ev_repeat_none.metadata["extra"])
+
+                    # Deleting art_b must now quarantine UNTRUSTED_TAINTED promotion into memory.db
+                    art_b.unlink()
+                    res = fx.ingest_fact(
+                        "hardening_state",
+                        "ok",
+                        ProvenanceLevel.UNTRUSTED_TAINTED,
+                        evidence_id=ev_bound.evidence_id,
+                    )
+                    self.assertFalse(res["stored"])
+                    self.assertTrue(res["quarantined"])
+                    self.assertEqual(fx.count_facts(), 0)
+
+    def test_record_evidence_sticky_contradiction_and_tool_failure_flags_on_duplicate_payload(
+        self,
+    ) -> None:
+        with (
+            EvidenceStore(":memory:") as store,
+            AuditChainLogger(":memory:") as audit,
+        ):
+            with (
+                ObligationLedger(store) as ledger,
+                FactExtractor(":memory:", audit, store) as fx,
+            ):
+                ev_clean = store.record_evidence("NX_STATUS_REPORT", metadata={})
+                self.assertEqual(ev_clean.metadata, {})
+
+                ev_flagged = store.record_evidence(
+                    "NX_STATUS_REPORT",
+                    metadata={"contradiction": True, "tool_failure": True},
+                )
+                self.assertEqual(ev_flagged.evidence_id, ev_clean.evidence_id)
+                self.assertIs(ev_flagged.metadata.get("contradiction"), True)
+                self.assertIs(ev_flagged.metadata.get("tool_failure"), True)
+
+                # Sticky preservation: later calls with {} or False must NEVER clear fail-closed flags
+                ev_after_clear = store.record_evidence(
+                    "NX_STATUS_REPORT",
+                    metadata={"contradiction": False, "tool_failure": False},
+                )
+                self.assertIs(ev_after_clear.metadata.get("contradiction"), True)
+                self.assertIs(ev_after_clear.metadata.get("tool_failure"), True)
+
+                obl = ledger.build_obligation("nx.bit", "verify NX bit clean")
+                ledger.attach_evidence(
+                    obl["obligation_id"], [ev_flagged.evidence_id]
+                )
+                obl_out, unk_out, verdict = ledger.verify_reconstruction(
+                    obl["obligation_id"]
+                )
+                self.assertEqual(obl_out["status"], "UNKNOWN")
+                assert unk_out is not None
+                self.assertEqual(unk_out["reason"], "contradiction")
+                self.assertFalse(verdict.passed)
+
+                fx_res = fx.ingest_fact(
+                    "nx_bit",
+                    "enabled",
+                    ProvenanceLevel.UNTRUSTED_TAINTED,
+                    evidence_id=ev_flagged.evidence_id,
+                )
+                self.assertFalse(fx_res["stored"])
+                self.assertTrue(fx_res["quarantined"])
+
+    def test_record_evidence_rebuilt_artifact_v1_to_v2_and_cross_file_collision_recovery(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as work_dir:
+            base = Path(work_dir)
+            db_path = base / "reprobe.db"
+            art_a = base / "art_a.elf"
+            art_a.write_bytes(b"\x7fELF-build-v1")
+            v2_bytes = b"\x7fELF-build-v2-recompiled"
+            v2_sha = hashlib.sha256(v2_bytes).hexdigest()
+
+            old_deleted = base / "old_deleted.elf"
+            healthy_live = base / "healthy_live.elf"
+            old_deleted.write_bytes(b"\x7fELF-old")
+            healthy_live.write_bytes(b"\x7fELF-healthy-live")
+
+            with EvidenceStore(db_path) as store:
+                with ObligationLedger(store) as ledger:
+                    ev_v1 = store.record_evidence(
+                        {"nx": True, "pie": True}, subject_path=art_a
+                    )
+                    obl_v1 = ledger.build_obligation(
+                        "art_a.v1", "verify v1 build", artifact_path=art_a
+                    )
+                    ledger.attach_evidence(
+                        obl_v1["obligation_id"], [ev_v1.evidence_id]
+                    )
+                    d_v1_init, _, _ = ledger.verify_reconstruction(
+                        obl_v1["obligation_id"]
+                    )
+                    self.assertEqual(d_v1_init["status"], "VERIFIED")
+
+                    # Rebuild art_a (v1 -> v2) with identical check output
+                    art_a.write_bytes(v2_bytes)
+                    ev_v2 = store.record_evidence(
+                        {"nx": True, "pie": True},
+                        subject_path=art_a,
+                        operation="inspect_binary_hardening",
+                    )
+                    self.assertEqual(ev_v2.evidence_id, ev_v1.evidence_id)
+                    self.assertEqual(ev_v2.metadata["subject_sha256"], v2_sha)
+
+                    obl_v2 = ledger.build_obligation(
+                        "art_a.v2", "verify v2 build", artifact_path=art_a
+                    )
+                    ledger.attach_evidence(
+                        obl_v2["obligation_id"], [ev_v2.evidence_id]
+                    )
+                    d_v2, u_v2, verd_v2 = ledger.verify_reconstruction(
+                        obl_v2["obligation_id"]
+                    )
+                    self.assertEqual(d_v2["status"], "VERIFIED")
+                    self.assertIsNone(u_v2)
+                    self.assertTrue(verd_v2.passed)
+
+                    # Prior obligation obl_v1 remains fail-closed via its own obligations.artifact_sha256
+                    d_v1_after, u_v1_after, _ = ledger.verify_reconstruction(
+                        obl_v1["obligation_id"]
+                    )
+                    self.assertEqual(d_v1_after["status"], "UNKNOWN")
+                    assert u_v1_after is not None
+                    self.assertEqual(u_v1_after["reason"], "stale_artifact")
+
+                    # Cross-file collision recovery: old_deleted.elf -> healthy_live.elf
+                    ev_old = store.record_evidence(
+                        b"RELRO=FULL", subject_path=old_deleted
+                    )
+                    old_deleted.unlink()
+                    ev_healthy = store.record_evidence(
+                        b"RELRO=FULL",
+                        subject_path=healthy_live,
+                        operation="inspect_relro_live",
+                    )
+                    self.assertEqual(ev_healthy.evidence_id, ev_old.evidence_id)
+                    obl_live = ledger.build_obligation(
+                        "live.relro",
+                        "verify healthy live binary",
+                        artifact_path=healthy_live,
+                    )
+                    ledger.attach_evidence(
+                        obl_live["obligation_id"], [ev_healthy.evidence_id]
+                    )
+                    d_live, _, verd_live = ledger.verify_reconstruction(
+                        obl_live["obligation_id"]
+                    )
+                    self.assertEqual(d_live["status"], "VERIFIED")
+                    self.assertTrue(verd_live.passed)
+                    self.assertEqual(
+                        len(store.search_fts("inspect_relro_live")), 1
+                    )
+
+            with contextlib.closing(sqlite3.connect(str(db_path))) as raw_conn:
+                fts_total = raw_conn.execute(
+                    "SELECT COUNT(*) FROM evidence_fts"
+                ).fetchone()[0]
+                self.assertEqual(fts_total, 2)
+
+    def test_safe_value_preview_o1_container_guard_on_diamond_dag_invalid_args(
+        self,
+    ) -> None:
+        dag_list: Any = ["leaf"]
+        dag_dict: Any = {"leaf": 1}
+        for _ in range(64):
+            dag_list = [dag_list, dag_list]
+            dag_dict = {"l": dag_dict, "r": dag_dict}
+
+        t0 = time.perf_counter()
+        with EvidenceStore(":memory:") as store:
+            with ObligationLedger(store) as ledger:
+                with self.assertRaises(ValueError):
+                    store.list_evidence(limit=dag_list)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    store.get_evidence(dag_dict)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    ledger.build_obligation(
+                        "mod.a",
+                        "claim",
+                        required_authority=dag_list,  # type: ignore[arg-type]
+                    )
+                with self.assertRaises(ValueError):
+                    ledger.get_obligation(dag_dict)  # type: ignore[arg-type]
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 100.0)
+
+    def test_resolve_unknown_attributes_best_qualifying_evidence_over_insufficient_preferred(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as work_dir:
+            art = Path(work_dir) / "restorable.elf"
+            orig = b"\x7fELF-authentic-restorable"
+            art.write_bytes(orig)
+
+            with EvidenceStore(":memory:") as store:
+                with ObligationLedger(store) as ledger:
+                    ev_shipped = store.record_evidence(
+                        b"authentic elf scan",
+                        authority="shipped-artifact",
+                        subject_path=art,
+                    )
+                    ev_inference = store.record_evidence(
+                        "analyst speculation",
+                        authority="analyst-inference",
+                        confidence="inferred",
+                    )
+                    obl = ledger.build_obligation(
+                        "elf.restore",
+                        "verify authentic elf",
+                        required_authority="shipped-artifact",
+                        artifact_path=art,
+                    )
+                    oid = obl["obligation_id"]
+                    ledger.attach_evidence(oid, [ev_shipped.evidence_id])
+
+                    # Corrupt file -> transitions to UNKNOWN (stale_artifact)
+                    art.write_bytes(b"\x7fELF-corrupted")
+                    d_stale, unk_stale, _ = ledger.verify_reconstruction(oid)
+                    self.assertEqual(d_stale["status"], "UNKNOWN")
+                    assert unk_stale is not None
+                    uid = unk_stale["unknown_id"]
+
+                    # Restore file externally, then call resolve_unknown with rank-1 analyst-inference
+                    art.write_bytes(orig)
+                    resolved_unk = ledger.resolve_unknown(
+                        uid, ev_inference.evidence_id
+                    )
+                    self.assertEqual(resolved_unk["status"], "RESOLVED")
+                    self.assertEqual(
+                        resolved_unk["resolved_by_evidence"],
+                        ev_shipped.evidence_id,
+                    )
+                    self.assertNotEqual(
+                        resolved_unk["resolved_by_evidence"],
+                        ev_inference.evidence_id,
+                    )
+
+    def test_symlink_parent_dotdot_unnormalized_path_verification_and_retarget_detection(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as work_dir:
+            base = Path(work_dir)
+            dir_a_b = base / "a" / "b"
+            dir_c_d = base / "c" / "d"
+            dir_a_b.mkdir(parents=True)
+            dir_c_d.mkdir(parents=True)
+
+            sib_a = base / "a" / "sib.bin"
+            sib_c = base / "c" / "sib.bin"
+            sib_a.write_bytes(b"identical-sibling-payload")
+            sib_c.write_bytes(b"identical-sibling-payload")
+
+            sym_dir = base / "sym_to_b"
+            sym_dir.symlink_to(dir_a_b)
+
+            old_cwd = os.getcwd()
+            self.addCleanup(os.chdir, old_cwd)
+            os.chdir(base)
+            rel_unnormalized = os.path.join("sym_to_b", "..", "sib.bin")
+
+            with EvidenceStore(":memory:") as store:
+                with ObligationLedger(store) as ledger:
+                    ev = store.record_evidence(
+                        b"sibling scan", subject_path=rel_unnormalized
+                    )
+                    obl = ledger.build_obligation(
+                        "fs.dotdot",
+                        "verify symlink parent dotdot resolution",
+                        artifact_path=rel_unnormalized,
+                    )
+                    oid = obl["obligation_id"]
+                    ledger.attach_evidence(oid, [ev.evidence_id])
+
+                    # Even after changing cwd away from base, anchored unnormalized path resolves via kernel!
+                    os.chdir(old_cwd)
+                    d_ok, u_ok, verd_ok = ledger.verify_reconstruction(oid)
+                    self.assertEqual(d_ok["status"], "VERIFIED")
+                    self.assertIsNone(u_ok)
+                    self.assertTrue(verd_ok.passed)
+
+                    # Retargeting sym_to_b -> c/d (even with identical bytes in c/sib.bin) must demote to UNKNOWN!
+                    sym_dir.unlink()
+                    sym_dir.symlink_to(dir_c_d)
+                    d_ret, u_ret, verd_ret = ledger.verify_reconstruction(oid)
+                    self.assertEqual(d_ret["status"], "UNKNOWN")
+                    assert u_ret is not None
+                    self.assertEqual(u_ret["reason"], "stale_artifact")
+                    self.assertFalse(verd_ret.passed)
 
     def test_suite_self_audit_45_plus_tests_no_bypasses_no_except_handlers(
         self,
