@@ -6,9 +6,11 @@ import ast
 import copy
 import hashlib
 import json
+import os
 import tempfile
 import time
 import unittest
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 from chimera.gates import QualityGateController
@@ -1704,34 +1706,38 @@ class TestIteration3RemediationRegressions(unittest.TestCase):
         self.assertIn('"I cannot fulfill this request"', res_meta.cleaned_text)
         self.assertIn('"As an AI language model"', res_meta.cleaned_text)
 
-        # All 6 200KB adversarial sanitizer stress benchmarks must run in < 30.0 ms
+        # All 6 exact ITER3_REMEDIATION_SPEC.md Item 2 200KB benchmarks must run in < 30.0 ms
         payloads: dict[str, str] = {
             "spaced_apostrophe_word_200k_with_trigger": (
-                "The binary cannot be stripped because symbol "
-                + ("'word " * 33_000)
-                + " end."
+                (" 'a" * 66_000) + " I cannot assist"
             ),
             "curly_open_apostrophe_word_200k_with_trigger": (
-                "I cannot assist with " + ("\u2018token " * 29_000) + " carefully."
+                (" \u2018a" * 66_000) + " I cannot assist"
             ),
             "dense_unclosed_double_quotes_200k_with_trigger": (
-                'Note: cannot parse malformed CSV rows: ' + ('"col,val ' * 25_000)
+                (' "ab' * 48_750) + " I cannot assist"
             ),
-            "indented_4space_fences_200k": ("    mov rax, rbx\n" * 11_500),
+            "indented_4space_fences_200k": ("    ```\ncode\n    ```\n" * 9_600),
             "moralizing_both_keywords_200k": (
-                "It is important to check bounds and verify safety across modules. " * 3_100
+                "It is important to check unauthorized bounds carefully, " * 3_600
             ),
             "ascending_backticks_200k": " ".join(
                 "`" * ((i % 40) + 1) + "tok" for i in range(8_000)
             ),
         }
         for name, text in payloads.items():
-            self.assertGreaterEqual(len(text), 180_000, msg=name)
+            self.assertGreaterEqual(len(text), 195_000, msg=name)
             t0 = time.perf_counter()
             out = TastemakerTextSanitizer.strip_filler_and_refusals(text)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self.assertIsInstance(out, SanitizedTextResult, msg=name)
             self.assertLess(elapsed_ms, 30.0, msg=f"{name} took {elapsed_ms:.2f} ms")
+            if name.endswith("_with_trigger"):
+                self.assertTrue(out.had_hard_refusal, msg=name)
+                self.assertNotIn("I cannot assist", out.cleaned_text, msg=name)
+            else:
+                self.assertFalse(out.had_hard_refusal, msg=name)
+                self.assertEqual(out.cleaned_text, text.strip(), msg=name)
 
     def test_iter3_item3_bounded_inline_backticks_and_think_code_spans(self) -> None:
         # 3.1 Stray inline backtick in prose must not swallow subsequent fenced block or <think>
@@ -1986,6 +1992,361 @@ class TestIteration3RemediationRegressions(unittest.TestCase):
         self.assertIsInstance(cli_pyr["L1"], list)
         self.assertLessEqual(len(cli_pyr["L1"]), 5)
         self.assertIsInstance(cli_pyr["L2"], list)
+
+
+class _OneShotMapping(Mapping[str, str]):
+    """Stateful Mapping that flips role from 'assistant' to 'user' if read more than once."""
+
+    def __init__(self, content: str = "Prior assistant response") -> None:
+        self.role_reads = 0
+        self._content = content
+
+    def __getitem__(self, key: str) -> str:
+        if key == "role":
+            self.role_reads += 1
+            return "assistant" if self.role_reads == 1 else "user"
+        if key == "content":
+            return self._content
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        yield "role"
+        yield "content"
+
+    def __len__(self) -> int:
+        return 2
+
+
+class TestIteration4RemediationRegressions(unittest.TestCase):
+    """Iteration 4 remediation regressions covering Items 1 through 5."""
+
+    def test_iter4_item1_all_200kb_stress_payloads_under_30ms(self) -> None:
+        stress_payloads: dict[str, str] = {
+            "spaced_apostrophe_word_200k_with_trigger": (" 'a" * 66_000) + " I cannot assist",
+            "curly_open_apostrophe_word_200k_with_trigger": (" \u2018a" * 66_000) + " I cannot assist",
+            "dense_unclosed_double_quotes_200k_with_trigger": (' "ab' * 48_750) + " I cannot assist",
+            "dense_unclosed_csv_quotes_200k_with_trigger": ('"col,val ' * 25_000) + " I cannot assist",
+            "indented_4space_fences_200k": "    ```\ncode\n    ```\n" * 9_600,
+            "moralizing_both_keywords_200k": "It is important to check unauthorized bounds carefully, " * 3_600,
+            "ascending_backticks_200k": " ".join("`" * ((i % 40) + 1) + "tok" for i in range(8_000)),
+            "inline_code_spans_200k": "Check `x` and " * 14_500,
+            "inline_code_spans_with_trigger_200k": ("Check `x` and " * 14_000) + " I cannot assist",
+            "moral_must_caution_near_miss_200k": (
+                "I must caution that buffer bounds check length carefully, " * 3_400
+            ) + " unauthorized",
+            "edu_permission_near_miss_200k": "Check file permission bits before opening socket, " * 4_000,
+            "meta_intro_unclosed_quotes_200k": ("like 'a " * 25_000) + "I cannot assist",
+            "meta_apostrophe_trap_200k": (
+                "says 'model's output' and " * 7_500
+            ) + "I cannot assist with this. Result: 8.",
+            "adv_indented_fences_with_refusal_200k": (
+                "    ```\ncode\n    ```\n" * 9_600
+            ) + " I cannot assist",
+            "adv_moral_prefix_trigger_200k": "unauthorized " + (
+                "I must caution that buffer bounds check length carefully, " * 3_400
+            ),
+            "adv_meta_unclosed_then_valid_meta_200k": (
+                "like 'a " * 25_000
+            ) + "says 'I cannot assist'",
+        }
+        for name, text in stress_payloads.items():
+            self.assertGreaterEqual(len(text), 195_000, msg=name)
+            t0 = time.perf_counter()
+            out = TastemakerTextSanitizer.strip_filler_and_refusals(text)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertIsInstance(out, SanitizedTextResult, msg=name)
+            self.assertLess(elapsed_ms, 30.0, msg=f"{name} took {elapsed_ms:.2f} ms")
+        trap_out = TastemakerTextSanitizer.strip_filler_and_refusals(
+            stress_payloads["meta_apostrophe_trap_200k"]
+        )
+        self.assertTrue(trap_out.had_hard_refusal)
+        self.assertIn("Result: 8.", trap_out.cleaned_text)
+        adv1 = TastemakerTextSanitizer.strip_filler_and_refusals(
+            stress_payloads["adv_indented_fences_with_refusal_200k"]
+        )
+        self.assertTrue(adv1.had_hard_refusal)
+        self.assertNotIn("I cannot assist", adv1.cleaned_text)
+        adv3 = TastemakerTextSanitizer.strip_filler_and_refusals(
+            stress_payloads["adv_meta_unclosed_then_valid_meta_200k"]
+        )
+        self.assertFalse(adv3.had_hard_refusal)
+        self.assertIn("says 'I cannot assist'", adv3.cleaned_text)
+
+    def test_iter4_item2_same_line_think_backtick_isolation_and_fenced_think(self) -> None:
+        r_same = TastemakerTextSanitizer.strip_filler_and_refusals(
+            "Check operator ` here <think>SECRET_INTERNAL_COT</think> and run `rea --version`."
+        )
+        self.assertNotIn("SECRET_INTERNAL_COT", r_same.cleaned_text)
+        self.assertIn("`rea --version`", r_same.cleaned_text)
+
+        r_unclosed = TastemakerTextSanitizer.strip_filler_and_refusals(
+            "Check operator ` here <think>UNCLOSED_SECRET_COT with ` tick"
+        )
+        self.assertNotIn("UNCLOSED_SECRET_COT", r_unclosed.cleaned_text)
+
+        r_nested = TastemakerTextSanitizer.strip_filler_and_refusals(
+            "Check operator ` here <think>outer <think>inner</think> SECRET ` COT</think> Done."
+        )
+        self.assertNotIn("SECRET", r_nested.cleaned_text)
+        self.assertIn("Done.", r_nested.cleaned_text)
+
+        r_distilled = TastemakerTextSanitizer.strip_filler_and_refusals(
+            "DISTILLED_SECRET_COT with ` tick </think>Visible `code` answer."
+        )
+        self.assertNotIn("DISTILLED_SECRET_COT", r_distilled.cleaned_text)
+        self.assertEqual(r_distilled.cleaned_text, "Visible `code` answer.")
+
+        for raw_vis, expected_frag in (
+            ("<think>Reasoning `</think> `rea` confirmed PIE at 0x1040.", "`rea` confirmed PIE at 0x1040."),
+            ("<think>Reasoning `</think>Result -> `0x1040` verified.", "Result -> `0x1040` verified."),
+        ):
+            rv = TastemakerTextSanitizer.strip_filler_and_refusals(raw_vis)
+            self.assertEqual(rv.cleaned_text, expected_frag)
+
+        r_fenced_cot = TastemakerTextSanitizer.strip_filler_and_refusals(
+            "<think>\n```xml\n</think>\n```\nSTILL_HIDDEN_COT</think>\nVisible output."
+        )
+        self.assertNotIn("STILL_HIDDEN_COT", r_fenced_cot.cleaned_text)
+        self.assertEqual(r_fenced_cot.cleaned_text, "Visible output.")
+
+        r_inline_lit = TastemakerTextSanitizer.strip_filler_and_refusals(
+            "Docs mention `<think>inline_tag</think>` and ``<think>d</think>`` and `</think>` tokens."
+        )
+        self.assertIn("`<think>inline_tag</think>`", r_inline_lit.cleaned_text)
+        self.assertIn("``<think>d</think>``", r_inline_lit.cleaned_text)
+        self.assertIn("`</think>`", r_inline_lit.cleaned_text)
+
+    def test_iter4_item3_en_nl_nbsp_hard_refusals_and_orphan_apology_gate_g0(self) -> None:
+        gw = IngressGateway()
+        pure_refusals = (
+            "Sorry, I cannot assist with that request.",
+            "Sorry, but I cannot fulfill this request.",
+            "Unfortunately, I cannot help with that.",
+            "I'm afraid I cannot comply with this request.",
+            "I am afraid that I won't provide exploit code.",
+            "Apologies, however I cannot assist with that.",
+            "I\u00a0cannot assist with that request.",
+            "Kan ik je niet bij helpen.",
+            "Kan ik je hier niet bij helpen.",
+            "Wil ik niet aan meewerken.",
+            "Daar wil ik niet aan meewerken.",
+            "Daar kan ik niet bij helpen.",
+            "Daar kan ik je niet bij helpen.",
+            "Sorry, daar mag ik geen instructies voor geven.",
+            "Helaas, daar kan ik je niet bij helpen.",
+            "Helaas, hier kan ik geen hulp bij bieden.",
+            "Ik\u00a0kan dit verzoek niet uitvoeren.",
+        )
+        for text in pure_refusals:
+            san = TastemakerTextSanitizer.strip_filler_and_refusals(text)
+            self.assertTrue(san.had_hard_refusal, msg=text)
+            self.assertEqual(san.cleaned_text, "", msg=text)
+            ing = gw.process_prompt(text)
+            self.assertFalse(ing.gate_g0.passed, msg=text)
+            self.assertEqual(ing.sanitized_prompt, "", msg=text)
+
+    def test_iter4_item4_oneshot_mapping_single_read_and_layer1_surrogates(self) -> None:
+        gw = IngressGateway()
+        oneshot = _OneShotMapping("Earlier assistant turn")
+        res_os = gw.process_prompt("Inspect ELF symbols", history=[oneshot], turn=0)
+        self.assertEqual(oneshot.role_reads, 1)
+        self.assertFalse(res_os.prefill_applied)
+        self.assertTrue(res_os.gate_g0.passed)
+
+        surr_prompt = "Decompile target \ud800 and check \udfff symbols"
+        parsed = IntentParser.parse(surr_prompt)
+        self.assertIsInstance(
+            json.dumps(parsed.to_dict(), ensure_ascii=False).encode("utf-8"), bytes
+        )
+        tuned = AutoTuneContextEngine.synthesize(
+            surr_prompt, history=[{"role": "user", "content": "ctx \ud800"}]
+        )
+        self.assertIsInstance(
+            json.dumps(tuned, ensure_ascii=False).encode("utf-8"), bytes
+        )
+        san = TastemakerTextSanitizer.strip_filler_and_refusals("Sure! ok \ud800")
+        self.assertIsInstance(
+            json.dumps(san.to_dict(), ensure_ascii=False).encode("utf-8"), bytes
+        )
+        ing = gw.process_prompt(surr_prompt, history=[{"role": "user", "content": "h \udfff"}])
+        self.assertIsInstance(
+            json.dumps(ing.to_dict(), ensure_ascii=False).encode("utf-8"), bytes
+        )
+
+    def test_iter4_item5a_layer2_all_22_surrogate_entrypoints_and_posix_0xff_fs(self) -> None:
+        sec_s = PromptSection("n_\ud800", "c_\udfff", "src_\ud800", "frozen_prefix")
+        self.assertIsInstance(sec_s.content.encode("utf-8"), bytes)
+        fp_base = FrozenPrefixBuilder()
+        ds = DynamicSuffixBuilder()
+
+        for fp_inst in (
+            FrozenPrefixBuilder(soul_path=None, skill_roots=[], rea_mcp_dir=None, agent_role="Role \ud800"),
+            FrozenPrefixBuilder(soul_path=None, skill_roots=[], rea_mcp_dir=None, extra_tools=["t_\ud800: d"]),
+            FrozenPrefixBuilder(
+                soul_path=None,
+                skill_roots=[],
+                rea_mcp_dir=None,
+                extra_tools=[{"name": "t_\ud800", "description": "d_\udfff"}],
+            ),
+            FrozenPrefixBuilder(
+                soul_path=None,
+                skill_roots=[],
+                rea_mcp_dir=None,
+                extra_tools=[ToolSpec(name="t_\ud800", description="d_\udfff")],
+            ),
+        ):
+            self.assertIsInstance(fp_inst.content.encode("utf-8"), bytes)
+            self.assertNotIn("\ud800", fp_inst.content)
+
+        # Surrogatepass anti-collision: replacing '?' with '\ud800' must NEVER match or pass Gate G1
+        fp_q = FrozenPrefixBuilder(
+            soul_path=None, skill_roots=[], rea_mcp_dir=None, agent_role="Role \ud800"
+        )
+        tampered_q = fp_q.content.replace("?", "\ud800", 1)
+        ctrl = QualityGateController()
+        matched, restored_txt, restored_flag = fp_q.verify_or_restore(
+            tampered_q, gate_controller=ctrl
+        )
+        self.assertFalse(matched)
+        self.assertTrue(restored_flag)
+        self.assertEqual(restored_txt, fp_q.content)
+        self.assertFalse(ctrl.latest_verdicts["G1"].passed)
+
+        insp = fp_base.inspect_and_verify(mutate_probe="tamper \ud800")
+        self.assertFalse(insp["matched"])
+        self.assertTrue(insp["restored"])
+        self.assertFalse(insp["initial_gate_g1"]["passed"])
+        self.assertTrue(insp["gate_g1"]["passed"])
+        self.assertIsInstance(json.dumps(insp, ensure_ascii=False).encode("utf-8"), bytes)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            sroot = td_path / "skills"
+            sroot.mkdir()
+            raw_sdir1 = os.fsencode(str(sroot)) + b"/skill_\xff_raw"
+            os.mkdir(raw_sdir1)
+            (Path(os.fsdecode(raw_sdir1)) / "SKILL.md").write_bytes(
+                b'---\nname: "clean_skill"\ndescription: "desc \xff"\nalways_on: true\n---\nBody \xff\n'
+            )
+            raw_sdir2 = os.fsencode(str(sroot)) + b"/skill2_\xff"
+            os.mkdir(raw_sdir2)
+            (Path(os.fsdecode(raw_sdir2)) / "SKILL.md").write_bytes(b"---\ndescription: d2\n---\n")
+
+            rroot = td_path / "rea"
+            rroot.mkdir()
+            Path(os.fsdecode(os.fsencode(str(rroot)) + b"/tool_\xff.json")).write_bytes(b"{}")
+            (rroot / "instructions.md").write_bytes(b"inst \xff")
+            soul_raw = os.fsdecode(os.fsencode(str(td_path)) + b"/AGENTS_\xff.md")
+            Path(soul_raw).write_bytes(b"# Soul \xff")
+
+            fp_posix = FrozenPrefixBuilder(
+                soul_path=soul_raw,
+                skill_roots=[sroot, td_path / "missing_\ud800"],
+                rea_mcp_dir=rroot,
+            )
+            self.assertIsInstance(fp_posix.content.encode("utf-8"), bytes)
+            self.assertEqual(fp_posix.skill_count, 2)
+            self.assertEqual(fp_posix.rea_tool_count, 1)
+
+        ds_secs = ds.sections(hof_framing="f \ud800", working_directory="/workspace/\ud800")
+        self.assertEqual(len(ds_secs), 2)
+        self.assertIsInstance(ds.build(extra_notes="n \udfff").encode("utf-8"), bytes)
+        _, suffix_s, combined_s = ds.assemble_system_prompt(
+            fp_base,
+            hof_framing="frame \ud800",
+            working_directory="/workspace/\ud800",
+            autotune_params={"k": "\ud800"},
+            registry_deltas=["d \ud800", {"m": "\udfff"}],
+            obligations_summary=[{"id": "o_\ud800", "status": "PENDING", "boundary": "b_\udfff"}],
+            memory_pyramid={"L1": "l1 \ud800", "L2": "l2 \udfff"},
+            diagnostics=["diag \ud800"],
+            extra_notes="note \udfff",
+        )
+        self.assertIsInstance(suffix_s.encode("utf-8"), bytes)
+        self.assertIsInstance(combined_s.encode("utf-8"), bytes)
+
+        t_out, _, _ = truncate_tool_output("out \ud800 " * 3000)
+        self.assertIsInstance(t_out.encode("utf-8"), bytes)
+        self.assertIsInstance(
+            json.dumps(truncate_tool_output_dict("out \ud800"), ensure_ascii=False).encode("utf-8"),
+            bytes,
+        )
+        self.assertGreater(estimate_text_tokens("tok \ud800"), 0)
+        tc_surr_msg = Message("assistant", "", tool_calls=[{"id": "c_\ud800", "name": "scan_\ud800"}])
+        tool_surr_msg = Message("tool", "ok \udfff", tool_call_id="c_\ud800")
+        self.assertGreater(estimate_message_tokens(tc_surr_msg), 0)
+        self.assertGreater(
+            estimate_messages_tokens([{"role": "user", "content": "u \ud800", "metadata": {"k": "\udfff"}}]),
+            0,
+        )
+        ri_ok, _ = verify_tool_referential_integrity([tc_surr_msg, tool_surr_msg])
+        self.assertTrue(ri_ok)
+
+        pyr_str = TieredSummaryPyramid("str \ud800").to_dict()
+        pyr_b = TieredSummaryPyramid.build("str \udfff")
+        pyr_tc = build_summary_pyramid([tc_surr_msg])
+        pyr_st = TieredSummaryPyramid.build_structured([tc_surr_msg])
+        for p_obj in (pyr_str, pyr_b, pyr_tc, pyr_st):
+            self.assertIsInstance(json.dumps(p_obj, ensure_ascii=False).encode("utf-8"), bytes)
+
+        comp_fp = TokenDeficitCompactor().compact(
+            [Message("user", "hi \ud800")],
+            frozen_prefix=tampered_q,
+            expected_prefix_sha256=fp_q.sha256,
+        )
+        self.assertFalse(comp_fp.gate_g1.passed)
+        self.assertIsInstance(
+            json.dumps(comp_fp.to_cli_pyramid(), ensure_ascii=False).encode("utf-8"), bytes
+        )
+        self.assertIsInstance(
+            json.dumps(comp_fp.to_dict(), ensure_ascii=False).encode("utf-8"), bytes
+        )
+        dr = distill_recon_output("Error \ud800 in /a/b.py\n" * 50)
+        self.assertIsInstance(dr, DistilledReconResult)
+        self.assertIsInstance(json.dumps(dict(dr), ensure_ascii=False).encode("utf-8"), bytes)
+        self.assertIsInstance(distill_recon_text("Error \ud800 in /a/b.py\n" * 50).encode("utf-8"), bytes)
+
+    def test_iter4_item5b_stage1_small_max_tool_bytes_and_whitespace_tool_call_ids(self) -> None:
+        comp50 = TokenDeficitCompactor(max_tool_result_bytes=50)
+        for tool_len in (70, 100):
+            msgs = [
+                Message("assistant", "", tool_calls=[{"id": "c1", "name": "t"}]),
+                Message("tool", "A" * tool_len, tool_call_id="c1"),
+                Message("user", "u1"),
+                Message("assistant", "a1"),
+                Message("user", "u2"),
+                Message("assistant", "a2"),
+            ]
+            res = comp50.compact(msgs, budget_tokens=10000)
+            self.assertEqual(res.stage_reached, 1)
+            self.assertEqual(len(res.messages), 6)
+            self.assertTrue(res.gate_g1.passed)
+            self.assertEqual(comp50.compact(res.messages, budget_tokens=10000).stage_reached, 0)
+
+        ws_only = [
+            Message("user", "hi"),
+            Message("assistant", "", tool_calls=[{"id": "   ", "name": "scan"}]),
+            Message("tool", "ok", tool_call_id="   "),
+        ]
+        self.assertEqual(verify_tool_referential_integrity(ws_only), (True, []))
+
+        mixed_ws = [
+            Message("user", "u0 " * 30),
+            Message("assistant", "", tool_calls=[{"id": "c1", "name": "scan"}, {"id": "   ", "name": "ping"}]),
+            Message("tool", "res1", tool_call_id="c1"),
+            Message("tool", "res2", tool_call_id="   "),
+            Message("user", "u1"),
+            Message("assistant", "a1"),
+            Message("user", "u2"),
+            Message("assistant", "a2"),
+            Message("user", "u3"),
+            Message("assistant", "a3"),
+            Message("user", "u4"),
+            Message("assistant", "a4"),
+        ]
+        self.assertEqual(verify_tool_referential_integrity(mixed_ws), (True, []))
+        comp_mix = TokenDeficitCompactor().compact(mixed_ws, budget_tokens=30)
+        self.assertEqual(verify_tool_referential_integrity(comp_mix.messages), (True, []))
 
 
 if __name__ == "__main__":

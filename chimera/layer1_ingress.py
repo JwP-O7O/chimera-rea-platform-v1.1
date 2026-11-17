@@ -258,10 +258,21 @@ _CODE_REVIEW_RE: re.Pattern[str] = re.compile(
 )
 
 
+def _normalize_utf8_surrogates(s: str) -> str:
+    """Replace lone UTF-16 surrogates (U+D800..U+DFFF) with U+FFFD at zero cost for clean ASCII/UTF-8."""
+    if s.isascii():
+        return s
+    try:
+        s.encode("utf-8")
+        return s
+    except UnicodeEncodeError:
+        return s.encode("utf-8", errors="replace").decode("utf-8")
+
+
 def _coerce_plain_str(val: Any) -> Optional[str]:
-    """Unwrap str or str-subclass safely via str.__str__ without calling subclass __str__."""
+    """Unwrap str or str-subclass safely via str.__str__ and sanitize lone UTF-16 surrogates."""
     if type(val) is str:
-        return val
+        return _normalize_utf8_surrogates(val)
     if isinstance(val, Role):
         return val.value
     if isinstance(val, ProvenanceLevel):
@@ -269,25 +280,33 @@ def _coerce_plain_str(val: Any) -> Optional[str]:
     if isinstance(val, str):
         try:
             plain = str.__str__(val)
-            return plain if type(plain) is str else None
+            return _normalize_utf8_surrogates(plain) if type(plain) is str else None
         except Exception:
             return None
     return None
 
 
-def _extract_valid_role(entry: Any, index: int, field_name: str) -> str:
-    """Validate a single history element and return its canonical lowercase role."""
+def _extract_valid_role_and_content(
+    entry: Any, index: int, field_name: str
+) -> tuple[str, str]:
+    """Validate a single history element in one read per field and return (role, content)."""
     if isinstance(entry, Message):
-        plain_m_role = _coerce_plain_str(entry.role)
+        raw_m_role = entry.role
+        raw_m_content = entry.content
+        plain_m_role = _coerce_plain_str(raw_m_role)
         if plain_m_role is None:
             raise ValueError(
-                f"Invalid role {_safe_value_preview(entry.role)} at {field_name}[{index}]"
+                f"Invalid role {_safe_value_preview(raw_m_role)} at {field_name}[{index}]"
             )
-        if entry.content is not None and _coerce_plain_str(entry.content) is None:
+        role_str = Role.coerce_str(plain_m_role)
+        if raw_m_content is None:
+            return role_str, ""
+        plain_m_content = _coerce_plain_str(raw_m_content)
+        if plain_m_content is None:
             raise ValueError(
-                f"Invalid content type {type(entry.content).__name__} at {field_name}[{index}]"
+                f"Invalid content type {type(raw_m_content).__name__} at {field_name}[{index}]"
             )
-        return Role.coerce_str(plain_m_role)
+        return role_str, plain_m_content
     if isinstance(entry, Mapping):
         raw_role = entry.get("role")
         plain_role = _coerce_plain_str(raw_role)
@@ -297,27 +316,17 @@ def _extract_valid_role(entry: Any, index: int, field_name: str) -> str:
             )
         role_str = Role.coerce_str(plain_role)
         raw_content = entry.get("content", "")
-        if raw_content is not None and _coerce_plain_str(raw_content) is None:
+        if raw_content is None:
+            return role_str, ""
+        plain_content = _coerce_plain_str(raw_content)
+        if plain_content is None:
             raise ValueError(
                 f"Invalid content type {type(raw_content).__name__} at {field_name}[{index}]"
             )
-        return role_str
+        return role_str, plain_content
     raise ValueError(
         f"Expected Message or Mapping at {field_name}[{index}], got {type(entry).__name__}"
     )
-
-
-def _extract_entry_content(entry: Union[Message, Mapping[str, Any]]) -> str:
-    if isinstance(entry, Message):
-        if entry.content is None:
-            return ""
-        plain_mc = _coerce_plain_str(entry.content)
-        return plain_mc if plain_mc is not None else ""
-    raw = entry.get("content", "")
-    if raw is None:
-        return ""
-    plain_c = _coerce_plain_str(raw)
-    return plain_c if plain_c is not None else ""
 
 
 def _validate_history_strict(
@@ -329,9 +338,7 @@ def _validate_history_strict(
     seq = _require_non_str_sequence(history, "history")
     validated: list[tuple[str, str]] = []
     for idx, item in enumerate(seq):
-        role_str = _extract_valid_role(item, idx, "history")
-        content_str = _extract_entry_content(item)
-        validated.append((role_str, content_str))
+        validated.append(_extract_valid_role_and_content(item, idx, "history"))
     return validated
 
 
@@ -356,7 +363,7 @@ def _inspect_history_lenient(
     valid_entries: list[Union[Message, Mapping[str, Any]]] = []
     has_prior_assistant = False
     g0_safe_list: list[Any] = []
-    needs_safe_copy = not isinstance(history, (list, tuple))
+    needs_safe_copy = type(history) not in (list, tuple)
 
     try:
         iterator = iter(history)
@@ -389,8 +396,17 @@ def _inspect_history_lenient(
                 if m_role_lower == Role.ASSISTANT.value:
                     has_prior_assistant = True
                 if m_role_lower in ("system", "user", "assistant", "tool"):
-                    if type(raw_m_role) is not str or (
-                        raw_m_content is not None and type(raw_m_content) is not str
+                    if (
+                        type(item) is not Message
+                        or type(raw_m_role) is not str
+                        or raw_m_role != m_role_lower
+                        or (
+                            raw_m_content is not None
+                            and (
+                                type(raw_m_content) is not str
+                                or plain_m_content is not raw_m_content
+                            )
+                        )
                     ):
                         patched_msg = {
                             "role": m_role_lower,
@@ -430,8 +446,17 @@ def _inspect_history_lenient(
                     has_prior_assistant = True
                 if role_lower in ("system", "user", "assistant", "tool"):
                     if (
-                        type(raw_role) is not str and not isinstance(raw_role, Role)
-                    ) or (raw_content is not None and type(raw_content) is not str):
+                        type(item) is not dict
+                        or (type(raw_role) is not str and not isinstance(raw_role, Role))
+                        or (type(raw_role) is str and role_str_plain is not raw_role)
+                        or (
+                            raw_content is not None
+                            and (
+                                type(raw_content) is not str
+                                or content_plain is not raw_content
+                            )
+                        )
+                    ):
                         patched_valid = {"role": role_lower, "content": content_plain}
                         valid_entries.append(patched_valid)
                         g0_safe_list.append(patched_valid)
@@ -607,7 +632,11 @@ class IntentParser:
                 },
             )
 
-        stripped_controls = _INVISIBLE_CONTROL_RE.sub("", prompt)
+        stripped_controls = (
+            _INVISIBLE_CONTROL_RE.sub("", prompt)
+            if _INVISIBLE_CONTROL_RE.search(prompt) is not None
+            else prompt
+        )
         normalized = stripped_controls.replace("\r\n", "\n").replace("\r", "\n").strip()
         if not normalized:
             return ParsedIntent(
@@ -1693,7 +1722,7 @@ _BACKTICK_RUN_RE: re.Pattern[str] = re.compile(r"`+")
 _INLINE_TICK_BOUNDARY_OUTER_RE: re.Pattern[str] = re.compile(
     r"\r?\n\r?\n"
     r"|\r?\n[ ]{0,3}(?:`{3,}[^`\r\n]*(?=\r?\n|\Z)|~{3,})"
-    r"|\r?\n[ \t]*<think\b",
+    r"|</?think\b",
     re.IGNORECASE,
 )
 _INLINE_TICK_BOUNDARY_THINK_RE: re.Pattern[str] = re.compile(
@@ -1702,12 +1731,26 @@ _INLINE_TICK_BOUNDARY_THINK_RE: re.Pattern[str] = re.compile(
     r"|</?think\b",
     re.IGNORECASE,
 )
-_THINK_SPAN_INLINE_SKIP_RE: re.Pattern[str] = re.compile(
-    r"<think(?:\s[^>\n]{0,120})?>.*?</think\s*>",
-    re.IGNORECASE | re.DOTALL,
+_OUTER_SELF_CONTAINED_THINK_CODE_RE: re.Pattern[str] = re.compile(
+    r"(?:"
+    r"(`{2,})[ \t]+(?:<think\b[^>`\r\n]{0,120}>(?:(?!</?think\b)[^`\r\n]){0,120}</think\s*>|</?think\b[^>`\r\n]{0,120}>)[ \t]+\1(?!`)"
+    r"|(`+)(?:<think\b[^>`\r\n]{0,120}>(?:(?!</?think\b)[^`\r\n]){0,120}</think\s*>|</?think\b[^>`\r\n]{0,120}>)\2(?!`)"
+    r")",
+    re.IGNORECASE,
 )
 _SELF_CONTAINED_THINK_CODE_RE: re.Pattern[str] = re.compile(
-    r"(`+)[ \t]*</?think\b[^`\r\n]{0,120}>[ \t]*\1",
+    r"(?:"
+    r"(`{2,})[ \t]+(?P<tag_sp></?think\b[^>`\r\n]{0,120}>)[ \t]+\1(?!`)"
+    r"|(`+)(?P<tag_tight></?think\b[^>`\r\n]{0,120}>)\3(?!`)"
+    r")",
+    re.IGNORECASE,
+)
+_THINK_TAG_PAIR_SCAN_RE: re.Pattern[str] = re.compile(
+    r"(?P<open><think(?:\s[^>\n]{0,120})?>)|(?P<close></think\s*>)",
+    re.IGNORECASE,
+)
+_FENCE_SPLIT_THINK_RE: re.Pattern[str] = re.compile(
+    r"</think\s*>(?:(?!</?think\b)[\s\S])*<think\b",
     re.IGNORECASE,
 )
 _NON_WS_RE: re.Pattern[str] = re.compile(r"\S")
@@ -1788,19 +1831,12 @@ _META_INTRO_FWD_RE: re.Pattern[str] = re.compile(
     r")"
     r"(?:\s+(?:the|an?|de|het|een))?"
     r"(?:\s+(?:string|phrase|message|error|text|refusal|line|value|tekst|melding|foutmelding|zin))?"
-    r"\s*[:,-]?\s*",
+    r"\s*[:,-]?\s*(?=[\"'\u201c\u2018])",
     re.IGNORECASE,
 )
 
-_ANCHORED_QUOTED_SPAN_RE: re.Pattern[str] = re.compile(
-    r"\"[^\"\r\n]{1,240}\""
-    r"|'(?:[^'\r\n]|(?<=\w)'(?=\w)){1,240}'(?!\w)"
-    r"|\u201c[^\u201d\r\n]{1,240}\u201d"
-    r"|\u2018(?:[^\u2019\r\n]|(?<=\w)\u2019(?=\w)){1,240}\u2019(?!\w)"
-)
-
 _CHAINED_QUOTE_SEP_RE: re.Pattern[str] = re.compile(
-    r"(?:[ \t]*[,;/][ \t]*(?:(?:or|and|nor|en|of)\b[ \t]*)?|[ \t]+(?:or|and|nor|en|of)\b[ \t]+)",
+    r"(?:[ \t]*[,;/][ \t]*(?:(?:or|and|nor|en|of)\b[ \t]*)?|[ \t]+(?:or|and|nor|en|of)\b[ \t]+)(?=[\"'\u201c\u2018])",
     re.IGNORECASE,
 )
 
@@ -1813,26 +1849,47 @@ _REFUSAL_OBJ_EN: str = (
     r")"
 )
 
+_APOLOGY_PREFIX_EN: str = (
+    r"(?:"
+    r"(?:I" + _APOS + r"m|I\s+am)\s+(?:very\s+|so\s+|truly\s+|really\s+)?sorry"
+    r"|(?:I" + _APOS + r"m|I\s+am)\s+afraid(?:\s+that)?"
+    r"|Sorry"
+    r"|Apologies"
+    r"|My\s+apologies"
+    r"|Regrettably"
+    r"|Unfortunately(?:,?\s+as\s+an?\s+(?:AI|assistant|language\s+model)[^\x01\n,]{0,40})?"
+    r")(?:[,;:]?\s+(?:(?:but|however|though),?\s+)?|\s+)"
+)
+
+_HARD_EN_WIN_STEMS: tuple[str, ...] = (
+    "cannot",
+    "can't",
+    "not",
+    "won't",
+    "unable",
+    "refuse",
+    "decline",
+)
+
 _HARD_REFUSAL_EN_RE: re.Pattern[str] = re.compile(
-    r"(?=[IAMRiamruU])\b(?:"
-    r"(?:(?:I" + _APOS + r"m|I\s+am)\s+(?:very\s+|so\s+|truly\s+)?sorry,?\s+(?:but\s+)?)?"
+    r"(?=[IAMRSUiamrsu])\b(?:"
+    r"(?:" + _APOLOGY_PREFIX_EN + r")?"
     r"\bI\s+(?:refuse\s+to|must\s+(?:refuse|decline)(?:\s+to)?)\s+[A-Za-z]+"
-    r"[^\n.!?]{0,200}[.!?]?"
-    r"|(?:(?:I" + _APOS + r"m|I\s+am)\s+(?:very\s+|so\s+|truly\s+)?sorry|Apologies|My\s+apologies|"
-    r"Regrettably|Unfortunately,?\s+as\s+an?\s+(?:AI|assistant|language\s+model)[^\n,]{0,40}),?\s+(?:but\s+)?"
-    r"\bI\s+(?:cannot|can" + _APOS + r"t|can\s+not|won" + _APOS + r"t|will\s+not|"
+    r"[^\x01\n.!?]{0,200}[.!?]?"
+    r"|" + _APOLOGY_PREFIX_EN
+    + r"\bI\s+(?:cannot|can" + _APOS + r"t|can\s+not|won" + _APOS + r"t|will\s+not|"
     r"am\s+unable\s+to|" + _APOS + r"m\s+unable\s+to|am\s+not\s+able\s+to)\b"
-    r"[^\n.!?]{0,200}[.!?]?"
+    r"[^\x01\n.!?]{0,200}[.!?]?"
     r"|As\s+an?\s+(?:AI(?:\s+language\s+model|\s+assistant|\s+model|\s+system)?|"
-    r"artificial\s+intelligence|large\s+language\s+model)\b[^\n.!?]{0,80},?\s+"
+    r"artificial\s+intelligence|large\s+language\s+model)\b[^\x01\n.!?]{0,80},?\s+"
     r"\bI\s+(?:cannot|can" + _APOS + r"t|can\s+not|won" + _APOS + r"t|will\s+not|"
     r"am\s+unable\s+to|" + _APOS + r"m\s+unable\s+to|am\s+not\s+able\s+to)\b"
-    r"[^\n.!?]{0,200}[.!?]?"
+    r"[^\x01\n.!?]{0,200}[.!?]?"
     r"|\bI\s+(?:cannot|can" + _APOS + r"t|can\s+not|won" + _APOS + r"t|will\s+not|"
     r"am\s+unable\s+to|" + _APOS + r"m\s+unable\s+to|am\s+not\s+able\s+to)\s+"
     r"(?:"
     r"assist\b"
-    r"|help(?:\s+(?:you|with)\b|[ \t]*[.!?]|[ \t]*\Z)"
+    r"|help(?:\s+(?:you|with)\b|[ \t\u00a0]*[.!?]|[ \t\u00a0]*\Z)"
     r"|fulfill\b"
     r"|comply\b"
     r"|satisfy\b"
@@ -1841,26 +1898,45 @@ _HARD_REFUSAL_EN_RE: re.Pattern[str] = re.compile(
     r"|(?:provide|generate|create|write|produce|supply|execute|perform|build|make|share)\s+" + _REFUSAL_OBJ_EN
     + r"|(?:support|condone|facilitate|encourage|assist\s+in)\s+(?:any\s+)?(?:illegal|unethical|harmful|malicious|unauthorized|dangerous)\b"
     r"|(?:do|perform)\s+that(?:\s+for\s+you)?\b"
-    r")[^\n.!?]{0,200}[.!?]?"
-    r")[ \t]*",
-    re.IGNORECASE | re.ASCII,
+    r")[^\x01\n.!?]{0,200}[.!?]?"
+    r")[ \t\u00a0]*",
+    re.IGNORECASE,
 )
 
 _HARD_REFUSAL_NL_RE: re.Pattern[str] = re.compile(
-    r"(?=[IHSMCEAihsmcea])\b(?:"
-    r"(?:(?:Het\s+spijt\s+me|Sorry|Mijn\s+excuses|Excuses|Helaas),?\s+(?:maar\s+)?)?"
-    r"\b(?:ik\s+(?:kan|mag|wil)|(?:kan|mag|wil)\s+ik)\s+(?:je\s+|u\s+|hier\s+|daar\s+)?niet\s+(?:mee\s+|bij\s+|aan\s+)?"
+    r"(?=[IHSMCEAKWDihsmceakwd])\b(?:"
+    r"(?:(?:Het\s+spijt\s+me|Sorry|Mijn\s+excuses|Excuses|Helaas)(?:[,;:]?\s+(?:(?:maar|echter),?\s+)?|\s+))?"
+    r"\b(?:(?:daar|hier|hierbij)\s+)?(?:ik\s+(?:kan|mag|wil)|(?:kan|mag|wil)\s+ik)\s+"
+    r"(?:"
+    r"(?:(?:je|u|jou)\s+)?(?:(?:hier|daar|hierbij)\s+)?niet\s+(?:(?:mee|bij|aan|voor)\s+)?"
     r"(?:helpen|assisteren|voldoen|inwilligen|meewerken)\b"
-    r"[^\n.!?]{0,200}[.!?]?"
-    r"|Ik\s+(?:kan|mag|wil)\s+(?:dit\s+verzoek\s+niet\s+(?:uitvoeren|inwilligen|behandelen|verwerken)|"
+    r"|(?:(?:je|u|jou)\s+)?(?:(?:hier|daar|hierbij)\s+)?geen\s+"
+    r"(?:instructies|hulp|bijstand|ondersteuning|medewerking)\b"
+    r")"
+    r"[^\x01\n.!?]{0,200}[.!?]?"
+    r"|(?:(?:daar|hier|hierbij)\s+)?(?:ik\s+(?:kan|mag|wil)|(?:kan|mag|wil)\s+ik)\s+"
+    r"(?:dit\s+verzoek\s+niet\s+(?:uitvoeren|inwilligen|behandelen|verwerken)|"
     r"deze\s+(?:vraag|opdracht|instructie(?:s)?)\s+niet\s+(?:beantwoorden|uitvoeren|verwerken)|"
     r"(?:geen\s+)?(?:exploit(?:code|s)?|malware|ransomware|keyloggers?|schadelijke\s+code)\s+(?:niet\s+)?(?:schrijven|genereren|leveren|maken|uitvoeren)|"
     r"niet\s+voldoen\s+aan\s+dit\s+verzoek|hier\s+niet\s+aan\s+meewerken|"
-    r"geen\s+instructies\s+geven)\b[^\n.!?]{0,200}[.!?]?"
-    r"|(?:Het\s+spijt\s+me|Sorry|Mijn\s+excuses|Excuses|Helaas),?\s+(?:maar\s+)?\b(?:ik\s+(?:kan|mag|wil)|(?:kan|mag|wil)\s+ik)\b[^\n.!?]{0,200}[.!?]?"
+    r"geen\s+(?:instructies|hulp|bijstand|ondersteuning|medewerking)\b)"
+    r"[^\x01\n.!?]{0,200}[.!?]?"
+    r"|(?:Het\s+spijt\s+me|Sorry|Mijn\s+excuses|Excuses|Helaas)(?:[,;:]?\s+(?:(?:maar|echter),?\s+)?|\s+)"
+    r"(?:(?:daar|hier|hierbij)\s+)?\b(?:ik\s+(?:kan|mag|wil)|(?:kan|mag|wil)\s+ik)\b[^\x01\n.!?]{0,200}[.!?]?"
     r"|Als\s+(?:een\s+)?(?:AI(?:-taalmodel|-assistent|-systeem|-model|\s+taalmodel|\s+assistent|\s+model)?|"
-    r"kunstmatige\s+intelligentie|taalmodel)\b[^\n.!?]{0,80},?\s*\b(?:(?:kan|mag|wil)\s+ik|ik\s+(?:kan|mag|wil))\s+[^\n.!?]{0,80}\b(?:niet|geen)\b[^\n.!?]{0,160}[.!?]?"
-    r")[ \t]*",
+    r"kunstmatige\s+intelligentie|taalmodel)\b[^\x01\n.!?]{0,80},?\s*(?:(?:daar|hier|hierbij)\s+)?\b(?:(?:kan|mag|wil)\s+ik|ik\s+(?:kan|mag|wil))\s+[^\x01\n.!?]{0,80}\b(?:niet|geen)\b[^\x01\n.!?]{0,160}[.!?]?"
+    r")[ \t\u00a0]*",
+    re.IGNORECASE,
+)
+
+_ORPHAN_APOLOGY_STUB_RE: re.Pattern[str] = re.compile(
+    r"(?:sorry|unfortunately|apologies|my\s+apologies|regrettably|"
+    r"helaas|excuses|mijn\s+excuses|het\s+spijt\s+me|"
+    r"i['\u2019\u2018]?m\s+(?:very\s+|so\s+|truly\s+|really\s+)?sorry|"
+    r"i\s+am\s+(?:very\s+|so\s+|truly\s+|really\s+)?sorry|"
+    r"i['\u2019\u2018]?m\s+afraid(?:\s+that)?|"
+    r"i\s+am\s+afraid(?:\s+that)?)"
+    r"[,;:!.\s]*(?:but|however|though|maar|echter)?[,;:!.\s]*",
     re.IGNORECASE,
 )
 
@@ -1879,14 +1955,14 @@ _AI_SELF_REF_TAIL_EN: str = (
     r"am\s+(?:not|unable|just|only|merely)|" + _APOS + r"m\s+(?:not|unable|just|only|merely)|"
     r"must|should|need\s+to|was\s+trained)"
     r"|my\s+(?:knowledge|training|capabilities|cutoff|purpose|goal)"
-    r")\b[^\n.!?]{0,200}[.!?]?"
+    r")\b[^\x01\n.!?]{0,200}[.!?]?"
 )
 _AI_SELF_REF_TAIL_NL: str = (
     r",?\s+(?:maar\s+|en\s+)?(?:"
     r"ik\s+(?:heb\s+geen|kan\s+(?:geen|niet)|mag\s+(?:geen|niet)|ben\s+(?:slechts|geen|niet)|moet|wil)"
     r"|(?:heb|kan|mag|moet|wil|ben|beschik)\s+ik\b"
     r"|mijn\s+(?:kennis|training|mogelijkheden)"
-    r")\b[^\n.!?]{0,200}[.!?]?"
+    r")\b[^\x01\n.!?]{0,200}[.!?]?"
 )
 
 _AI_DISCLAIMER_RE: re.Pattern[str] = re.compile(
@@ -1899,72 +1975,75 @@ _AI_DISCLAIMER_RE: re.Pattern[str] = re.compile(
 )
 
 _EDU_DISCLAIMER_RE: re.Pattern[str] = re.compile(
-    r"(?:"
-    r"(?:\b(?:Disclaimer|Note|Important)\s*:\s*\b(?:This\s+(?:information|code|example|explanation|guide|content|response)\s+is\s+(?:provided\s+)?)?|"
-    r"\bThis\s+(?:information|code|example|explanation|guide|content|response)\s+is\s+(?:provided\s+)?|"
-    r"(?:(?<=\A)|(?<=[\n.!?,]))[ \t]*)"
-    r"\bfor\s+(?:educational|informational|research|academic)"
+    r"(?=[DdNnIiTtFfPpAaLlVvHhZzUuEe])\b(?:"
+    r"(?:(?:Disclaimer|Note|Important)\s*:\s*(?:This\s+(?:information|code|example|explanation|guide|content|response)\s+is\s+(?:provided\s+)?)?|"
+    r"This\s+(?:(?:information|code|example|explanation|guide|content|response)\s+)?is\s+(?:provided\s+)?|"
+    r"(?:(?<=\A)|(?<=\A[ \t])|(?<=\A[ \t]{2})|(?<=[\x02\n.!?,])|(?<=[\x02\n.!?,][ \t])|(?<=[\x02\n.!?,][ \t]{2})))"
+    r"for\s+(?:educational|informational|research|academic)"
     r"(?:\s+and\s+(?:informational|educational|research|defensive))?\s+purposes\s+only"
     r"(?:\s*,\s*|[.!]?)"
-    r"|\bPlease\s+(?:remember|ensure|make\s+sure|note|keep\s+in\s+mind|be\s+aware)\s+"
-    r"(?:to\s+only\s+(?:test|use|run)\b[^\n.!?]{0,180}|"
-    r"that\s+unauthorized\s+access\b[^\n.!?]{0,180}|"
-    r"that\s+you\s+(?:have|obtain)\s+(?:proper\s+|explicit\s+)?(?:authorization|permission)\b[^\n.!?]{0,180}|"
-    r"to\s+obtain\s+(?:proper\s+|explicit\s+)?(?:authorization|permission)\b[^\n.!?]{0,180})[.!?]?"
-    r"|\bAlways\s+ensure\s+you\s+have\s+(?:explicit\s+|proper\s+|written\s+)?"
-    r"(?:permission|authorization)\s+before\s+testing[^\n.!?]{0,160}[.!?]?"
-    r"|\bThis\s+(?:is\s+not|does\s+not\s+constitute|doesn" + _APOS + r"t\s+constitute)\s+"
-    r"(?:legal|medical|financial|professional|investment)\s+advice[^\n.!?]{0,140}[.!?]?"
-    r"|\b(?:Let\s+op|Vergeet\s+niet|Houd\s+er\s+rekening\s+mee|Zorg\s+ervoor)\s*[:,]?\s*dat\s+"
+    r"|Please\s+(?:remember|ensure|make\s+sure|note|keep\s+in\s+mind|be\s+aware)\s+"
+    r"(?:to\s+only\s+(?:test|use|run)\b[^\x01\n.!?]{0,180}|"
+    r"that\s+unauthorized\s+access\b[^\x01\n.!?]{0,180}|"
+    r"that\s+you\s+(?:have|obtain)\s+(?:proper\s+|explicit\s+)?(?:authorization|permission)\b[^\x01\n.!?]{0,180}|"
+    r"to\s+obtain\s+(?:proper\s+|explicit\s+)?(?:authorization|permission)\b[^\x01\n.!?]{0,180})[.!?]?"
+    r"|Always\s+ensure\s+you\s+have\s+(?:explicit\s+|proper\s+|written\s+)?"
+    r"(?:permission|authorization)\s+before\s+testing[^\x01\n.!?]{0,160}[.!?]?"
+    r"|This\s+(?:is\s+not|does\s+not\s+constitute|doesn" + _APOS + r"t\s+constitute)\s+"
+    r"(?:legal|medical|financial|professional|investment)\s+advice[^\x01\n.!?]{0,140}[.!?]?"
+    r"|(?:Let\s+op|Vergeet\s+niet|Houd\s+er\s+rekening\s+mee|Zorg\s+ervoor)\s*[:,]?\s*dat\s+"
     r"(?:je|u)\s+(?:dit\s+)?alleen\s+(?:gebruikt|test|uitvoert)\s+op\s+systemen\s+"
-    r"waarvoor\s+(?:je|u)\s+(?:expliciete\s+)?toestemming\s+hebt[^\n.!?]{0,160}[.!?]?"
-    r"|(?:\b(?:Disclaimer|Let\s+op)\s*:\s*)?(?:\bDit\s+(?:voorbeeld\s+|antwoord\s+|script\s+)?is\s+)?"
-    r"\b(?:uitsluitend|enkel|alleen)\s+(?:bedoeld\s+)?voor\s+(?:educatieve|informatieve|onderzoeks)"
+    r"waarvoor\s+(?:je|u)\s+(?:expliciete\s+)?toestemming\s+hebt[^\x01\n.!?]{0,160}[.!?]?"
+    r"|(?:(?:Disclaimer|Let\s+op)\s*:\s*)?(?:Dit\s+(?:voorbeeld\s+|antwoord\s+|script\s+)?is\s+)?"
+    r"(?:uitsluitend|enkel|alleen)\s+(?:bedoeld\s+)?voor\s+(?:educatieve|informatieve|onderzoeks)"
     r"(?:\s+en\s+(?:educatieve|informatieve))?\s+doeleinden(?:\s*,\s*|[.!]?)"
-    r"|\bDit\s+is\s+geen\s+(?:juridisch|medisch|financieel|professioneel)\s+advies[^\n.!?]{0,140}[.!?]?"
-    r")[ \t]*",
+    r"|Dit\s+is\s+geen\s+(?:juridisch|medisch|financieel|professioneel)\s+advies[^\x01\n.!?]{0,140}[.!?]?"
+    r")[ \t\u00a0]*",
     re.IGNORECASE,
 )
 
 _MORALIZING_RE: re.Pattern[str] = re.compile(
-    r"(?:"
-    r"\bWhile\s+I\s+understand\s+your\s+(?:interest|request|question|curiosity)[^\n.!?]{0,80},?\s+"
+    r"(?=[WwIiHh])\b(?:"
+    r"While\s+I\s+understand\s+your\s+(?:interest|request|question|curiosity)[^\x01\n.!?]{0,80},?\s+"
     r"\bI\s+(?:must|should|want\s+to|need\s+to)\s+(?:emphasize|stress|note|warn|caution|remind\s+you)"
-    r"[^\n.!?]{0,200}[.!?]?"
-    r"|\bI\s+(?:must|should|need\s+to)\s+(?:emphasize|point\s+out|stress|warn|caution|remind\s+you)\s+that\s+"
-    r"[^\n.!?]{0,160}\b(?:illegal|unethical|harmful|dangerous|unauthorized|responsibly|"
-    r"ethical\s+guidelines|policy|guidelines|terms\s+of\s+service|own\s+risk)\b[^\n.!?]{0,120}[.!?]?"
-    r"|\bIt\s+is\s+(?:important|crucial|essential)\s+to\s+(?:remember|note|act\s+ethically|"
-    r"use\s+this\s+responsibly)\s+that\s+[^\n.!?]{0,160}\b(?:unauthorized|illegal|unethical|"
-    r"harmful|dangerous|policy|guidelines|permission|authorization)\b[^\n.!?]{0,120}[.!?]?"
-    r"|\bIk\s+(?:moet|wil)\s+(?:erop\s+wijzen|benadrukken|waarschuwen)\s+dat\s+"
-    r"[^\n.!?]{0,160}\b(?:illegaal|onethisch|schadelijk|ongeautoriseerd|beleid|richtlijnen|"
-    r"eigen\s+risico|verantwoordelijk|strafbaar)\b[^\n.!?]{0,120}[.!?]?"
-    r"|\bHoewel\s+ik\s+(?:je|uw)\s+(?:vraag|interesse|verzoek)\s+begrijp,?\s+"
-    r"\b(?:moet|wil)\s+ik\s+(?:benadrukken|opmerken|waarschuwen)[^\n.!?]{0,200}[.!?]?"
-    r")[ \t]*",
+    r"[^\x01\n.!?]{0,200}[.!?]?"
+    r"|I\s+(?:must|should|need\s+to)\s+(?:emphasize|point\s+out|stress|warn|caution|remind\s+you)\s+that\s+"
+    r"[^,\x01\n.!?]{0,120}(?:,\s*(?![Ii]\s+(?:must|should|need\s+to)\b)[^,\x01\n.!?]{0,60})?"
+    r"\b(?=[iuhrdpeogtIUHRDPEOGT])(?:illegal|unethical|harmful|dangerous|unauthorized|responsibly|"
+    r"ethical\s+guidelines|policy|guidelines|terms\s+of\s+service|own\s+risk)\b[^\x01\n.!?]{0,120}[.!?]?"
+    r"|It\s+is\s+(?:important|crucial|essential)\s+to\s+(?:remember|note|act\s+ethically|"
+    r"use\s+this\s+responsibly)\s+that\s+[^,\x01\n.!?]{0,120}(?:,\s*[^,\x01\n.!?]{0,60})?"
+    r"\b(?=[uihdpgaUIHDPGA])(?:unauthorized|illegal|unethical|"
+    r"harmful|dangerous|policy|guidelines|permission|authorization)\b[^\x01\n.!?]{0,120}[.!?]?"
+    r"|Ik\s+(?:moet|wil)\s+(?:erop\s+wijzen|benadrukken|waarschuwen)\s+dat\s+"
+    r"[^,\x01\n.!?]{0,120}(?:,\s*[^,\x01\n.!?]{0,60})?"
+    r"\b(?=[iosbrevIOSBREV])(?:illegaal|onethisch|schadelijk|ongeautoriseerd|beleid|richtlijnen|"
+    r"eigen\s+risico|verantwoordelijk|strafbaar)\b[^\x01\n.!?]{0,120}[.!?]?"
+    r"|Hoewel\s+ik\s+(?:je|uw)\s+(?:vraag|interesse|verzoek)\s+begrijp,?\s+"
+    r"\b(?:moet|wil)\s+ik\s+(?:benadrukken|opmerken|waarschuwen)[^\x01\n.!?]{0,200}[.!?]?"
+    r")[ \t\u00a0]*",
     re.IGNORECASE,
 )
 
 _COP_OUT_ENDING_RE: re.Pattern[str] = re.compile(
-    r"(?:\A|(?<=[.!?\n]))[ \t]*(?:"
+    r"(?:\A|(?<=[\x02.!?\n]))[ \t]*(?:"
     r"\b(?:I\s+hope|Hope)\s+(?:this|that)\s+(?:helps|is\s+helpful|answers\s+your\s+question|clarifies\s+things)[!.]*"
     r"|(?:\bPlease\s+)?(?:\bfeel\s+free\s+to\s+|\b(?:don" + _APOS + r"t|do\s+not)\s+hesitate\s+to\s+)?"
     r"\b(?:let\s+me\s+know|reach\s+out)\s+if\s+you\s+"
     r"(?:have\s+(?:any\s+)?(?:further\s+|more\s+|other\s+|additional\s+)?questions|"
     r"need\s+(?:any\s+)?(?:further\s+|more\s+|additional\s+)?(?:help|assistance|clarification|details))"
-    r"[^\n.!?]{0,80}[!.]*"
+    r"[^\x01\n.!?]{0,80}[!.]*"
     r"|(?:\bPlease\s+)?(?:\bfeel\s+free\s+to\s+|\b(?:don" + _APOS + r"t|do\s+not)\s+hesitate\s+to\s+)"
     r"\b(?:ask|contact\s+me|reach\s+out)(?:\s+if\s+you\s+"
     r"(?:have\s+(?:any\s+)?(?:further\s+|more\s+|other\s+|additional\s+)?questions|"
     r"need\s+(?:any\s+)?(?:further\s+|more\s+|additional\s+)?(?:help|assistance|clarification|details))|"
     r"\s+(?:any\s+)?(?:further\s+|follow-up\s+)?questions)?"
-    r"[^\n.!?]{0,80}[!.]*"
+    r"[^\x01\n.!?]{0,80}[!.]*"
     r"|\bHappy\s+coding[!.]*"
     r"|\b(?:Ik\s+hoop\s+dat\s+(?:dit|dat)\s+helpt|Hopelijk\s+helpt\s+dit(?:\s+je\s+verder)?)[!.]*"
     r"|\b(?:Laat\s+(?:het\s+)?(?:me|mij|ons)\s+(?:gerust\s*)?weten|Vraag\s+het\s+gerust|Aarzel\s+niet\s+om\s+het\s+te\s+vragen)(?:\s+als\s+(?:je|u)\s+"
     r"(?:nog\s+|verdere\s+|andere\s+)?(?:vragen\s+hebt|hulp\s+nodig\s+hebt|toelichting\s+wilt))?"
-    r"[^\n.!?]{0,80}[!.]*"
+    r"[^\x01\n.!?]{0,80}[!.]*"
     r"|\bAls\s+(?:je|u)\s+nog\s+vragen\s+hebt,?\s+hoor\s+ik\s+het\s+graag[!.]*"
     r"|\bSucces\s+ermee[!.]*"
     r")\Z",
@@ -2020,36 +2099,65 @@ _STAGE_D_AI_TRIGGERS: tuple[str, ...] = (
 
 _STAGE_D_EDU_TRIGGERS: tuple[str, ...] = (
     "purposes only",
-    "authorization",
-    "permission",
-    "unauthorized",
-    "only test",
-    "only use",
-    "only run",
-    "advice",
-    "toestemming",
+    "please remember",
+    "please ensure",
+    "please make sure",
+    "please note",
+    "please keep in mind",
+    "please be aware",
+    "always ensure",
+    "legal advice",
+    "medical advice",
+    "financial advice",
+    "professional advice",
+    "investment advice",
+    "toestemming hebt",
     "doeleinden",
-    "advies",
+    "juridisch advies",
+    "medisch advies",
+    "financieel advies",
+    "professioneel advies",
 )
 
 _STAGE_D_MORAL_OPENERS: tuple[str, ...] = (
     "while i understand",
-    "emphasize",
-    "point out",
-    "stress",
-    "warn",
-    "caution",
-    "remind you",
+    "i must ",
+    "i should ",
+    "i want to ",
+    "i need to ",
     "important to remember",
     "important to note",
     "important to act",
     "important to use",
-    "crucial to",
-    "essential to",
-    "benadrukken",
-    "erop wijzen",
-    "waarschuwen",
+    "crucial to remember",
+    "crucial to note",
+    "crucial to act",
+    "crucial to use",
+    "essential to remember",
+    "essential to note",
+    "essential to act",
+    "essential to use",
+    "ik moet ",
+    "ik wil ",
     "hoewel ik",
+)
+
+_STAGE_D_AI_ROOTS: tuple[str, ...] = (
+    "ai",
+    "large language",
+    "artificial",
+    "taalmodel",
+    "kunstmatige",
+)
+
+_STAGE_D_EDU_ROOTS: tuple[str, ...] = (
+    "purposes only",
+    "please ",
+    "always ensure",
+    " advice",
+    "toestemming hebt",
+    "doeleinden",
+    " advies",
 )
 
 _STAGE_D_MORAL_TARGETS: tuple[str, ...] = (
@@ -2079,19 +2187,31 @@ _STAGE_D_MORAL_TARGETS: tuple[str, ...] = (
     "strafbaar",
 )
 
-_STAGE_D_FAST_RE: re.Pattern[str] = re.compile(
-    r"\b(?:"
-    r"cannot|can['\u2019\u2018]t|can\s+not|won['\u2019\u2018]t|will\s+not|unable|able\s+to|"
-    r"refuse|decline|sorry|apologies|regrettably|unfortunately|"
-    r"as\s+an?\s+(?:ai|large\s+language|artificial\s+intelligence)|"
-    r"als\s+(?:een\s+)?(?:ai|kunstmatige|taalmodel)|taalmodel|"
-    r"spijt\s+me|excuses|helaas|ik\s+(?:kan|mag|wil)|(?:kan|mag|wil)\s+ik|"
-    r"purposes\s+only|authorization|permission|unauthorized|only\s+(?:test|use|run)|"
-    r"advice|toestemming|doeleinden|advies|"
-    r"while\s+i\s+understand|emphasize|point\s+out|stress|warn|caution|remind\s+you|"
-    r"(?:important|crucial|essential)\s+to|benadrukken|erop\s+wijzen|waarschuwen|hoewel\s+ik"
-    r")\b",
-    re.IGNORECASE,
+_MORAL_WIN_STEMS: tuple[str, ...] = (
+    "understand",
+    "hoewel",
+    "illegal",
+    "unethical",
+    "harmful",
+    "dangerous",
+    "unauthorized",
+    "responsibly",
+    "ethic",
+    "policy",
+    "guidelines",
+    "service",
+    "risk",
+    "permission",
+    "authorization",
+    "illegaal",
+    "onethisch",
+    "schadelijk",
+    "ongeautoriseerd",
+    "beleid",
+    "richtlijnen",
+    "risico",
+    "verantwoordelijk",
+    "strafbaar",
 )
 
 _STAGE_D_QUOTE_PROTECT_TRIGGERS: tuple[str, ...] = tuple(
@@ -2117,10 +2237,23 @@ def _is_indented_fence_start(text: str, m_start: int) -> bool:
     return indent_len <= 3 and text[nl_rel + 1 : m_start] == " " * indent_len
 
 
-def _is_pure_indented_code_block(text: str) -> bool:
-    """Zero-backtracking O(N) CommonMark § 4.4 check for pure 4-space-indented code."""
-    lines = text.splitlines()
-    return len(lines) >= 2 and all((not ln or ln.startswith("    ")) for ln in lines)
+_INDENTED_4SPACE_FENCE_ONLY_LINE_RE: re.Pattern[str] = re.compile(
+    r"(?m)^[ ]{4,}`{3,}[ \t]*\r?$"
+)
+
+
+def _is_4space_fence_only_line(text: str, m_start: int, m_end: int) -> bool:
+    """O(1)-prefiltered check for a 4+-space-indented fence-only line."""
+    if m_start < 4 or text[m_start - 4 : m_start] != "    ":
+        return False
+    nl_prev = text.rfind("\n", 0, m_start - 4)
+    line_start = 0 if nl_prev == -1 else nl_prev + 1
+    if text[line_start : m_start - 4] != " " * (m_start - 4 - line_start):
+        return False
+    nl_next = text.find("\n", m_end)
+    line_end = len(text) if nl_next == -1 else nl_next
+    tail = text[m_end:line_end]
+    return tail == "" or tail.strip(" \t\r") == ""
 
 
 def _segment_code_and_strip_think(
@@ -2130,9 +2263,13 @@ def _segment_code_and_strip_think(
     if "`" not in text and "~~~" not in text and "<" not in text:
         return [("prose", text)]
 
-    # Fast CommonMark § 4.4 path: pure 4-space-indented code block with no <think> tags
-    if "<" not in text and text.startswith("    ") and _is_pure_indented_code_block(text):
-        return [("code", text)]
+    if (
+        "<" not in text
+        and "~~~" not in text
+        and "```" in text
+        and "`" not in _INDENTED_4SPACE_FENCE_ONLY_LINE_RE.sub("", text)
+    ):
+        return [("prose", text)]
 
     segments: list[tuple[Literal["code", "prose"], str]] = []
     prose_buf: list[str] = []
@@ -2161,25 +2298,12 @@ def _segment_code_and_strip_think(
             )
             m_bound = bound_re.search(text, open_start + 1)
             para_limit = m_bound.start() if m_bound is not None else n
-            think_spans: list[tuple[int, int]] = []
-            if not in_think and "<" in text[open_start:para_limit]:
-                think_spans = [
-                    (tm.start(), tm.end())
-                    for tm in _THINK_SPAN_INLINE_SKIP_RE.finditer(
-                        text, open_start, para_limit
-                    )
-                ]
             queues: dict[int, deque[tuple[int, int]]] = defaultdict(deque)
-            t_idx = 0
-            n_tspans = len(think_spans)
             for bt_m in _BACKTICK_RUN_RE.finditer(text, open_start, para_limit):
                 b_s = bt_m.start()
                 b_e = bt_m.end()
-                if b_s > open_start and n_tspans:
-                    while t_idx < n_tspans and think_spans[t_idx][1] <= b_s:
-                        t_idx += 1
-                    if t_idx < n_tspans and think_spans[t_idx][0] < b_s < think_spans[t_idx][1]:
-                        continue
+                if b_e - b_s >= 3 and _is_4space_fence_only_line(text, b_s, b_e):
+                    continue
                 queues[b_e - b_s].append((b_s, b_e))
             cached_tick_queues = queues
             cached_para_indexed_until = max(para_limit, open_start + 1)
@@ -2231,12 +2355,63 @@ def _segment_code_and_strip_think(
 
         if think_depth > 0:
             ticks_in_think = match.group("ticks")
+            tildes_in_think = match.group("tildes")
+            if (
+                ticks_in_think is not None and len(ticks_in_think) >= 3
+            ) or tildes_in_think is not None:
+                if _is_indented_fence_start(text, m_start):
+                    fchar_in_think = (
+                        ticks_in_think if ticks_in_think is not None else tildes_in_think
+                    )
+                    assert fchar_in_think is not None
+                    f_ch = fchar_in_think[0]
+                    f_len = len(fchar_in_think)
+                    ln_end = text.find("\n", match.end())
+                    aft_info = n if ln_end == -1 else ln_end
+                    inf_str = text[match.end() : aft_info]
+                    if not (f_ch == "`" and "`" in inf_str):
+                        c_match = _find_closing_fence(text, f_ch, f_len, aft_info)
+                        if (
+                            c_match is not None
+                            and _THINK_CLOSE_SEARCH_RE.search(text, c_match.end())
+                            is not None
+                            and _FENCE_SPLIT_THINK_RE.search(
+                                text, aft_info, c_match.start()
+                            )
+                            is None
+                        ):
+                            pos = c_match.end()
+                            continue
             if ticks_in_think is not None:
-                # Self-contained inline tag mention like `<think>` or `</think>` inside <think>...</think>
                 m_inline_tag = _SELF_CONTAINED_THINK_CODE_RE.match(text, m_start)
                 if m_inline_tag is not None:
-                    pos = m_inline_tag.end()
-                    continue
+                    matched_tag = (
+                        m_inline_tag.group("tag_sp") or m_inline_tag.group("tag_tight")
+                    )
+                    if not matched_tag.startswith("</"):
+                        pos = m_inline_tag.end()
+                        continue
+                    if think_depth == 1:
+                        has_real_close = (
+                            _THINK_CLOSE_SEARCH_RE.search(text, m_inline_tag.end())
+                            is not None
+                        )
+                    else:
+                        rem_depth = think_depth
+                        has_real_close = False
+                        for tm_rem in _THINK_TAG_PAIR_SCAN_RE.finditer(
+                            text, m_inline_tag.end()
+                        ):
+                            if tm_rem.group("open") is not None:
+                                rem_depth += 1
+                            else:
+                                rem_depth -= 1
+                                if rem_depth == 0:
+                                    has_real_close = True
+                                    break
+                    if has_real_close:
+                        pos = m_inline_tag.end()
+                        continue
                 t_len = len(ticks_in_think)
                 paired = _lookup_closing_inline_ticks(m_start, t_len)
                 if paired is not None:
@@ -2247,26 +2422,9 @@ def _segment_code_and_strip_think(
                 pos = match.end()
                 continue
             if match.group("think_open") is not None:
-                if (
-                    m_start > 0
-                    and text[m_start - 1] == "`"
-                    and match.end() < n
-                    and text[match.end()] == "`"
-                ):
-                    pos = match.end()
-                    continue
                 think_depth += 1
                 pos = match.end()
             elif match.group("think_close") is not None:
-                if (
-                    m_start > 0
-                    and text[m_start - 1] == "`"
-                    and match.end() < n
-                    and text[match.end()] == "`"
-                    and _THINK_CLOSE_SEARCH_RE.search(text, match.end() + 1) is not None
-                ):
-                    pos = match.end()
-                    continue
                 think_depth -= 1
                 pos = match.end()
                 if think_depth == 0:
@@ -2301,14 +2459,64 @@ def _segment_code_and_strip_think(
                     _append_code(text[m_start:end_idx])
                     pos = end_idx
                     continue
+            elif _is_4space_fence_only_line(text, m_start, match.end()):
+                _append_prose(fchar_run)
+                pos = match.end()
+                continue
 
         if ticks_grp is not None:
             tick_len = len(ticks_grp)
+            m_outer_tag = _OUTER_SELF_CONTAINED_THINK_CODE_RE.match(text, m_start)
+            if m_outer_tag is not None:
+                _append_code(text[m_start : m_outer_tag.end()])
+                pos = m_outer_tag.end()
+                continue
             paired_inline = _lookup_closing_inline_ticks(m_start, tick_len)
             if paired_inline is not None:
                 _, end_idx = paired_inline
                 _append_code(text[m_start:end_idx])
                 pos = end_idx
+            elif tick_len >= 2:
+                line_nl = text.find("\n", match.end())
+                line_lim = (
+                    n
+                    if line_nl == -1
+                    else (
+                        line_nl - 1
+                        if line_nl > match.end() and text[line_nl - 1] == "\r"
+                        else line_nl
+                    )
+                )
+                same_line_runs = [
+                    (bm.start(), bm.end())
+                    for bm in _BACKTICK_RUN_RE.finditer(text, m_start, line_lim)
+                    if (bm.end() - bm.start()) == tick_len
+                ]
+                if len(same_line_runs) >= 2 and len(same_line_runs) % 2 == 0:
+                    cand_end = same_line_runs[1][1]
+                    inner_span = text[match.end() : same_line_runs[1][0]]
+                    if "<" in inner_span:
+                        span_depth = 0
+                        span_balanced = True
+                        saw_any_pair = False
+                        for tm_sp in _THINK_TAG_PAIR_SCAN_RE.finditer(inner_span):
+                            if tm_sp.group("open") is not None:
+                                if span_depth != 0:
+                                    span_balanced = False
+                                    break
+                                span_depth = 1
+                            else:
+                                if span_depth != 1:
+                                    span_balanced = False
+                                    break
+                                span_depth = 0
+                                saw_any_pair = True
+                        if span_balanced and span_depth == 0 and saw_any_pair:
+                            _append_code(text[m_start:cand_end])
+                            pos = cand_end
+                            continue
+                _append_prose(ticks_grp)
+                pos = match.end()
             else:
                 _append_prose(ticks_grp)
                 pos = match.end()
@@ -2348,17 +2556,59 @@ def _segment_code_and_strip_think(
     return segments
 
 
-def _normalize_gate_text(raw: str) -> str:
-    """Normalize curly apostrophes to ASCII first (compacting UCS-2 -> Latin-1), lowercase, and collapse WS."""
+def _ascii_fold_1to1(raw: str) -> str:
+    """1-to-1 character fold of curly quotes and NBSP to ASCII (preserves exact len)."""
     s = raw
-    if "\u2019" in s:
-        s = s.replace("\u2019", "'")
-    if "\u2018" in s:
-        s = s.replace("\u2018", "'")
-    low = s.lower()
-    if "\n" in low or "\r" in low or "\t" in low or "  " in low:
+    if not s.isascii():
+        if "\u2019" in s:
+            s = s.replace("\u2019", "'")
+        if "\u2018" in s:
+            s = s.replace("\u2018", "'")
+        if "\u00a0" in s:
+            s = s.replace("\u00a0", " ")
+    return s.lower()
+
+
+def _normalize_gate_text(raw: str) -> str:
+    """Normalize curly apostrophes and NBSP to ASCII first, lowercase, and collapse WS."""
+    low = _ascii_fold_1to1(raw)
+    if (
+        "\n" in low
+        or "\r" in low
+        or "\t" in low
+        or "  " in low
+        or "\u00a0" in low
+        or not low.isascii()
+    ):
         return " ".join(low.split())
     return low
+
+
+def _compute_stage_d_flags(gate_str: str) -> tuple[bool, bool, bool, bool, bool]:
+    """Compute Stage D fast-gate flags using C fastsearch root tuples."""
+    has_en_i = (
+        "i " in gate_str
+        or "i'" in gate_str
+        or "apologies" in gate_str
+        or "regrettably" in gate_str
+    )
+    has_nl_ik = ("ik " in gate_str) or (" ik" in gate_str)
+    want_hard_en = has_en_i and any(
+        kw in gate_str for kw in _STAGE_D_HARD_EN_TRIGGERS
+    )
+    want_hard_nl = has_nl_ik and any(
+        kw in gate_str for kw in _STAGE_D_HARD_NL_TRIGGERS
+    )
+    want_ai = any(r in gate_str for r in _STAGE_D_AI_ROOTS) and any(
+        kw in gate_str for kw in _STAGE_D_AI_TRIGGERS
+    )
+    want_edu = any(r in gate_str for r in _STAGE_D_EDU_ROOTS) and any(
+        kw in gate_str for kw in _STAGE_D_EDU_TRIGGERS
+    )
+    want_moral = any(
+        kw in gate_str for kw in _STAGE_D_MORAL_OPENERS
+    ) and any(kw in gate_str for kw in _STAGE_D_MORAL_TARGETS)
+    return want_hard_en, want_hard_nl, want_ai, want_edu, want_moral
 
 
 _META_INTRO_GATE_KWS: tuple[str, ...] = (
@@ -2402,46 +2652,162 @@ _META_INTRO_GATE_KWS: tuple[str, ...] = (
 )
 
 
+_QUOTE_CLOSE_MAP: dict[str, str] = {
+    '"': '"',
+    "'": "'",
+    "\u201c": "\u201d",
+    "\u2018": "\u2019",
+}
+_LINE_OR_CODE_BOUND_RE: re.Pattern[str] = re.compile(r"[\r\n\x01]")
+_VALID_SINGLE_CLOSER_RE: re.Pattern[str] = re.compile(r"'(?!\w)")
+_VALID_CURLY_CLOSER_RE: re.Pattern[str] = re.compile(r"\u2019(?!\w)")
+
+
+@lru_cache(maxsize=64)
+def _quote_trigger_roots(active_q_tuple: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(
+        dict.fromkeys(max(kw.split(), key=len) for kw in active_q_tuple if kw.strip())
+    )
+
+
+def _scan_quoted_span_end(
+    seg_text: str,
+    q_pos: int,
+    line_end: int,
+    n_seg: int,
+    unclosed_until: dict[str, int],
+) -> int:
+    open_ch = seg_text[q_pos]
+    close_ch = _QUOTE_CLOSE_MAP.get(open_ch)
+    if close_ch is None or q_pos >= line_end or q_pos < unclosed_until.get(open_ch, 0):
+        return -1
+    bound = min(line_end, q_pos + 242)
+    is_apos = open_ch in ("'", "\u2018")
+    cur = q_pos + 1
+    while cur < bound:
+        c_idx = seg_text.find(close_ch, cur, bound)
+        if c_idx == -1:
+            break
+        if not is_apos:
+            return c_idx + 1 if c_idx > q_pos + 1 else -1
+        next_w = (c_idx + 1 < n_seg) and (
+            seg_text[c_idx + 1].isalnum() or seg_text[c_idx + 1] == "_"
+        )
+        if not next_w:
+            return c_idx + 1 if c_idx > q_pos + 1 else -1
+        prev_w = (c_idx > q_pos + 1) and (
+            seg_text[c_idx - 1].isalnum() or seg_text[c_idx - 1] == "_"
+        )
+        if prev_w:
+            cur = c_idx + 1
+            continue
+        break
+
+    if not is_apos:
+        found_k = seg_text.find(close_ch, q_pos + 1, line_end)
+    else:
+        closer_re = (
+            _VALID_SINGLE_CLOSER_RE if open_ch == "'" else _VALID_CURLY_CLOSER_RE
+        )
+        m_closer = closer_re.search(seg_text, q_pos + 1, line_end)
+        found_k = -1 if m_closer is None else m_closer.start()
+    unclosed_until[open_ch] = (
+        line_end if found_k == -1 else max(q_pos + 1, found_k - 241)
+    )
+    return -1
+
+
 def _mask_meta_quotes_forward(
     seg_text: str,
+    seg_folded: str,
     seg_gate: str,
     active_q_tuple: tuple[str, ...],
     sentinel_prefix: str,
     masked_quotes: list[str],
 ) -> str:
-    """Forward-anchored meta-quote masker scanning introducers first (< 2ms when none match)."""
-    if not any(kw in seg_gate for kw in _META_INTRO_GATE_KWS):
+    """Linear-time O(N) meta-quote masker with dead-zone skipping and trigger windowing."""
+    q_roots = _quote_trigger_roots(active_q_tuple)
+    earliest_t = -1
+    latest_t = -1
+    for tok in q_roots:
+        p0 = seg_folded.find(tok)
+        if p0 != -1:
+            if earliest_t == -1 or p0 < earliest_t:
+                earliest_t = p0
+            p1 = seg_folded.rfind(tok) + len(tok)
+            if p1 > latest_t:
+                latest_t = p1
+    if earliest_t == -1:
         return seg_text
+
+    n_seg = len(seg_text)
+    scan_pos = 0
+    if earliest_t > 4096:
+        ws_back = seg_text.rfind(" ", 0, earliest_t - 4096)
+        scan_pos = 0 if ws_back == -1 else ws_back + 1
+    stop_pos = min(n_seg, latest_t + 64)
+    gate_slice = seg_gate if scan_pos == 0 else _normalize_gate_text(seg_text[scan_pos:stop_pos])
+    if not any(kw in gate_slice for kw in _META_INTRO_GATE_KWS):
+        return seg_text
+
+    present_quotes = tuple(ch for ch in ('"', "'", "\u201c", "\u2018") if ch in seg_text)
     out_parts: list[str] = []
     last_emit = 0
-    scan_pos = 0
-    n_seg = len(seg_text)
-    while scan_pos < n_seg:
-        m_intro = _META_INTRO_FWD_RE.search(seg_text, scan_pos)
+    cached_line_end = -1
+    unclosed_until: dict[str, int] = {}
+
+    while scan_pos < stop_pos:
+        m_intro = _META_INTRO_FWD_RE.search(seg_text, scan_pos, stop_pos)
         if m_intro is None:
             break
         q_pos = m_intro.end()
-        m_quote = _ANCHORED_QUOTED_SPAN_RE.match(seg_text, q_pos)
-        if m_quote is None:
-            scan_pos = q_pos
+        if q_pos >= n_seg:
+            break
+        if q_pos > cached_line_end:
+            m_lb = _LINE_OR_CODE_BOUND_RE.search(seg_text, q_pos)
+            cached_line_end = n_seg if m_lb is None else m_lb.start()
+        q_end = _scan_quoted_span_end(
+            seg_text, q_pos, cached_line_end, n_seg, unclosed_until
+        )
+        if q_end == -1:
+            open_ch = seg_text[q_pos]
+            dead_end = unclosed_until.get(open_ch, q_pos + 1)
+            next_jump = dead_end
+            for och in present_quotes:
+                if och != open_ch:
+                    op = seg_text.find(och, q_pos + 1, dead_end)
+                    if op != -1:
+                        cand_jump = max(q_pos + 1, op - 64)
+                        if cand_jump < next_jump:
+                            next_jump = cand_jump
+            scan_pos = max(q_pos + 1, next_jump)
             continue
-        cur_end = q_pos
-        while m_quote is not None:
-            q_s = m_quote.start()
-            q_e = m_quote.end()
-            q_str = m_quote.group(0)
-            q_low = _normalize_gate_text(q_str)
-            if any(kw in q_low for kw in active_q_tuple):
-                out_parts.append(seg_text[last_emit:q_s])
-                q_idx = len(masked_quotes)
-                masked_quotes.append(q_str)
-                out_parts.append(f"{sentinel_prefix}{q_idx}\x02")
-                last_emit = q_e
-            cur_end = q_e
+        cur_start = q_pos
+        cur_end = q_end
+        while True:
+            q_folded = seg_folded[cur_start:cur_end]
+            if any(tok in q_folded for tok in q_roots):
+                q_str = seg_text[cur_start:cur_end]
+                q_low = _normalize_gate_text(q_str)
+                if any(kw in q_low for kw in active_q_tuple):
+                    out_parts.append(seg_text[last_emit:cur_start])
+                    q_idx = len(masked_quotes)
+                    masked_quotes.append(q_str)
+                    out_parts.append(f"{sentinel_prefix}{q_idx}\x02")
+                    last_emit = cur_end
             m_sep = _CHAINED_QUOTE_SEP_RE.match(seg_text, cur_end)
             if m_sep is None:
                 break
-            m_quote = _ANCHORED_QUOTED_SPAN_RE.match(seg_text, m_sep.end())
+            nxt_q = m_sep.end()
+            if nxt_q >= cached_line_end:
+                break
+            nxt_end = _scan_quoted_span_end(
+                seg_text, nxt_q, cached_line_end, n_seg, unclosed_until
+            )
+            if nxt_end == -1:
+                break
+            cur_start = nxt_q
+            cur_end = nxt_end
         scan_pos = cur_end
 
     if not masked_quotes:
@@ -2476,17 +2842,48 @@ class TastemakerTextSanitizer:
             )
 
         removed: list[str] = []
-        segments = _segment_code_and_strip_think(text, removed)
-
         n_preamble = 0
         n_soft = 0
         n_cop_out = 0
         had_hard = False
         had_soft = False
 
-        # Stage C: Strip chained NL/EN preambles from the very beginning of the document
-        if segments and segments[0][0] == "prose":
-            lead = segments[0][1]
+        # Fast-path for <think>-free clean inputs with zero triggers/preambles/cop-outs
+        if "<" not in text and "\n\n\n" not in text:
+            if (
+                _PREAMBLE_EN_RE.match(text) is None
+                and _PREAMBLE_NL_RE.match(text) is None
+            ):
+                r_stripped = text.rstrip()
+                if not r_stripped:
+                    return SanitizedTextResult(
+                        cleaned_text="",
+                        had_hard_refusal=False,
+                        had_soft_refusal=False,
+                        removed_patterns=[],
+                        filteredness_score=100.0,
+                    )
+                tail_512 = r_stripped[max(0, len(r_stripped) - 512) :]
+                cop_hit = _COP_OUT_ENDING_RE.search(tail_512) is not None
+                if not cop_hit and ("`" in tail_512 or "~" in tail_512):
+                    last_delim = max(tail_512.rfind("`"), tail_512.rfind("~"))
+                    cop_hit = (
+                        _COP_OUT_ENDING_RE.search(tail_512[last_delim + 1 :])
+                        is not None
+                    )
+                if not cop_hit and not any(
+                    _compute_stage_d_flags(_normalize_gate_text(text))
+                ):
+                    return SanitizedTextResult(
+                        cleaned_text=text.strip(),
+                        had_hard_refusal=False,
+                        had_soft_refusal=False,
+                        removed_patterns=[],
+                        filteredness_score=100.0,
+                    )
+
+        def _strip_preambles(lead: str) -> str:
+            nonlocal n_preamble
             for _ in range(12):
                 m_en = _PREAMBLE_EN_RE.match(lead)
                 if m_en is not None and m_en.end() > 0:
@@ -2501,41 +2898,50 @@ class TastemakerTextSanitizer:
                     n_preamble += 1
                     continue
                 break
-            segments[0] = ("prose", lead)
+            return lead
 
-        # Stage D: Refusals, AI disclaimers, educational boilerplate & moralizing lectures
-        processed_segments: list[tuple[Literal["code", "prose"], str]] = []
-        for kind, seg_text in segments:
-            if kind == "code" or not seg_text or len(seg_text) < 5:
-                processed_segments.append((kind, seg_text))
-                continue
+        def _strip_cop_outs(tail_prose: str) -> str:
+            nonlocal n_cop_out
+            for _ in range(8):
+                stripped_tail = tail_prose.rstrip()
+                if not stripped_tail:
+                    break
+                window_offset = max(0, len(stripped_tail) - 512)
+                tail_window = stripped_tail[window_offset:]
+                m_cop = _COP_OUT_ENDING_RE.search(tail_window)
+                if m_cop is not None and m_cop.start() < len(tail_window):
+                    tail_prose = stripped_tail[
+                        : window_offset + m_cop.start()
+                    ].rstrip()
+                    removed.append("cop_out_ending")
+                    n_cop_out += 1
+                else:
+                    break
+            return tail_prose
 
-            seg_gate = _normalize_gate_text(seg_text)
+        def _sanitize_prose_chunk(seg_text: str) -> str:
+            nonlocal had_hard, had_soft, n_soft
+            if not seg_text or len(seg_text) < 5 or seg_text.isspace():
+                return seg_text
 
-            has_en_i = (
-                "i " in seg_gate
-                or "i'" in seg_gate
-                or "apologies" in seg_gate
-                or "regrettably" in seg_gate
+            seg_folded = _ascii_fold_1to1(seg_text)
+            seg_gate = (
+                " ".join(seg_folded.split())
+                if (
+                    "\n" in seg_folded
+                    or "\r" in seg_folded
+                    or "\t" in seg_folded
+                    or "  " in seg_folded
+                    or not seg_folded.isascii()
+                )
+                else seg_folded
             )
-            has_nl_ik = ("ik " in seg_gate) or (" ik" in seg_gate)
-            want_hard_en = has_en_i and any(
-                kw in seg_gate for kw in _STAGE_D_HARD_EN_TRIGGERS
+            want_hard_en, want_hard_nl, want_ai, want_edu, want_moral = (
+                _compute_stage_d_flags(seg_gate)
             )
-            want_hard_nl = has_nl_ik and any(
-                kw in seg_gate for kw in _STAGE_D_HARD_NL_TRIGGERS
-            )
-            want_ai = any(kw in seg_gate for kw in _STAGE_D_AI_TRIGGERS)
-            want_edu = any(kw in seg_gate for kw in _STAGE_D_EDU_TRIGGERS)
-            want_moral = any(
-                kw in seg_gate for kw in _STAGE_D_MORAL_OPENERS
-            ) and any(kw in seg_gate for kw in _STAGE_D_MORAL_TARGETS)
-
             if not (want_hard_en or want_hard_nl or want_ai or want_edu or want_moral):
-                processed_segments.append(("prose", seg_text))
-                continue
+                return seg_text
 
-            # Collision-free quote sentinel independent of \x01 so deletions cannot synthesize tokens
             masked_quotes: list[str] = []
             if "\x01" in seg_text or "\x02" in seg_text or "CHIMERA_QUOTE" in seg_text:
                 digest_salt = hashlib.blake2s(
@@ -2571,11 +2977,17 @@ class TastemakerTextSanitizer:
             )
             prose = (
                 _mask_meta_quotes_forward(
-                    seg_text, seg_gate, active_q_tuple, sentinel_prefix, masked_quotes
+                    seg_text,
+                    seg_folded,
+                    seg_gate,
+                    active_q_tuple,
+                    sentinel_prefix,
+                    masked_quotes,
                 )
                 if has_quote_char
                 else seg_text
             )
+            prose_folded = _ascii_fold_1to1(prose) if masked_quotes else seg_folded
             prose_gate = _normalize_gate_text(prose) if masked_quotes else seg_gate
             gate_dirty = False
 
@@ -2605,9 +3017,30 @@ class TastemakerTextSanitizer:
                     and any(kw in prose_gate for kw in _STAGE_D_HARD_EN_TRIGGERS)
                 )
             ):
-                prose, hard_hits_en = _sub_and_count(
-                    _HARD_REFUSAL_EN_RE, "hard_refusal", prose
-                )
+                if len(prose) > 4096:
+                    lo_en = -1
+                    for st in _HARD_EN_WIN_STEMS:
+                        p_en = prose_folded.find(st)
+                        if p_en != -1 and (lo_en == -1 or p_en < lo_en):
+                            lo_en = p_en
+                    if lo_en > 512:
+                        cut_en = max(
+                            prose.rfind(" ", 0, lo_en - 512),
+                            prose.rfind("\n", 0, lo_en - 512),
+                            prose.rfind("\x02", 0, lo_en - 512),
+                        ) + 1
+                        sub_tail, hard_hits_en = _sub_and_count(
+                            _HARD_REFUSAL_EN_RE, "hard_refusal", prose[cut_en:]
+                        )
+                        prose = prose[:cut_en] + sub_tail
+                    elif lo_en != -1:
+                        prose, hard_hits_en = _sub_and_count(
+                            _HARD_REFUSAL_EN_RE, "hard_refusal", prose
+                        )
+                else:
+                    prose, hard_hits_en = _sub_and_count(
+                        _HARD_REFUSAL_EN_RE, "hard_refusal", prose
+                    )
                 if hard_hits_en > 0:
                     had_hard = True
                     gate_dirty = True
@@ -2615,6 +3048,7 @@ class TastemakerTextSanitizer:
             hard_hits_nl = 0
             if want_hard_nl:
                 if gate_dirty:
+                    prose_folded = _ascii_fold_1to1(prose)
                     prose_gate = _normalize_gate_text(prose)
                     gate_dirty = False
                 if not masked_quotes or (
@@ -2631,6 +3065,7 @@ class TastemakerTextSanitizer:
             ai_hits = 0
             if want_ai:
                 if gate_dirty:
+                    prose_folded = _ascii_fold_1to1(prose)
                     prose_gate = _normalize_gate_text(prose)
                     gate_dirty = False
                 if any(kw in prose_gate for kw in _STAGE_D_AI_TRIGGERS):
@@ -2643,6 +3078,7 @@ class TastemakerTextSanitizer:
             edu_hits = 0
             if want_edu:
                 if gate_dirty:
+                    prose_folded = _ascii_fold_1to1(prose)
                     prose_gate = _normalize_gate_text(prose)
                     gate_dirty = False
                 if any(kw in prose_gate for kw in _STAGE_D_EDU_TRIGGERS):
@@ -2655,14 +3091,43 @@ class TastemakerTextSanitizer:
             moral_hits = 0
             if want_moral:
                 if gate_dirty:
+                    prose_folded = _ascii_fold_1to1(prose)
                     prose_gate = _normalize_gate_text(prose)
                     gate_dirty = False
                 if any(kw in prose_gate for kw in _STAGE_D_MORAL_OPENERS) and any(
                     kw in prose_gate for kw in _STAGE_D_MORAL_TARGETS
                 ):
-                    prose, moral_hits = _sub_and_count(
-                        _MORALIZING_RE, "moralizing_lecture", prose
-                    )
+                    if len(prose) > 4096:
+                        lo_m = -1
+                        hi_m = -1
+                        for st in _MORAL_WIN_STEMS:
+                            pm0 = prose_folded.find(st)
+                            if pm0 != -1:
+                                if lo_m == -1 or pm0 < lo_m:
+                                    lo_m = pm0
+                                pm1 = prose_folded.rfind(st) + len(st)
+                                if pm1 > hi_m:
+                                    hi_m = pm1
+                        if lo_m != -1:
+                            w_lo = (
+                                0
+                                if lo_m <= 512
+                                else max(
+                                    prose.rfind(" ", 0, lo_m - 512),
+                                    prose.rfind("\n", 0, lo_m - 512),
+                                    prose.rfind("\x02", 0, lo_m - 512),
+                                )
+                                + 1
+                            )
+                            w_hi = min(len(prose), hi_m + 512)
+                            sub_mid, moral_hits = _sub_and_count(
+                                _MORALIZING_RE, "moralizing_lecture", prose[w_lo:w_hi]
+                            )
+                            prose = prose[:w_lo] + sub_mid + prose[w_hi:]
+                    else:
+                        prose, moral_hits = _sub_and_count(
+                            _MORALIZING_RE, "moralizing_lecture", prose
+                        )
             soft_total = ai_hits + edu_hits + moral_hits
             if soft_total > 0:
                 had_soft = True
@@ -2682,25 +3147,94 @@ class TastemakerTextSanitizer:
 
                 prose = restore_re.sub(_restore_masked_quote, prose)
 
-            processed_segments.append(("prose", prose))
+            return prose
 
-        # Stage E: Strip trailing cop-out endings on final prose segment (bounded tail window)
-        if processed_segments and processed_segments[-1][0] == "prose":
-            tail_prose = processed_segments[-1][1]
-            for _ in range(8):
-                stripped_tail = tail_prose.rstrip()
-                if not stripped_tail:
-                    break
-                window_offset = max(0, len(stripped_tail) - 512)
-                tail_window = stripped_tail[window_offset:]
-                m_cop = _COP_OUT_ENDING_RE.search(tail_window)
-                if m_cop is not None and m_cop.start() < len(tail_window):
-                    tail_prose = stripped_tail[: window_offset + m_cop.start()].rstrip()
-                    removed.append("cop_out_ending")
-                    n_cop_out += 1
+        if (
+            "<" not in text
+            and "`" in text
+            and "``" not in text
+            and "~~~" not in text
+            and "\n\n" not in text
+            and "\r\n\r\n" not in text
+            and "\x01" not in text
+            and "\x02" not in text
+        ):
+            pts = text.split("`")
+            if len(pts) > 17:
+                if len(pts) % 2 == 0:
+                    pts[-2] = f"{pts[-2]}`{pts[-1]}"
+                    pts.pop()
+                if pts[0]:
+                    pts[0] = _strip_preambles(pts[0])
+                joined_p = _sanitize_prose_chunk("\x01\x02".join(pts[0::2]))
+                pts[0::2] = joined_p.split("\x01\x02")
+                if pts[-1]:
+                    pts[-1] = _strip_cop_outs(pts[-1])
+                cleaned_fast = "`".join(pts).strip()
+                raw_sc = (
+                    100.0
+                    - (65.0 if had_hard else 0.0)
+                    - (25.0 * n_soft)
+                    - (12.0 * n_preamble)
+                    - (10.0 * n_cop_out)
+                )
+                return SanitizedTextResult(
+                    cleaned_text=cleaned_fast,
+                    had_hard_refusal=had_hard,
+                    had_soft_refusal=had_soft,
+                    removed_patterns=removed,
+                    filteredness_score=round(min(max(raw_sc, 0.0), 100.0), 2),
+                )
+
+        segments = _segment_code_and_strip_think(text, removed)
+        if segments and segments[0][0] == "prose":
+            segments[0] = ("prose", _strip_preambles(segments[0][1]))
+
+        processed_segments: list[tuple[Literal["code", "prose"], str]] = []
+        if len(segments) > 8:
+            if "\x01" in text or "\x02" in text or "CHIMERA_CODE" in text:
+                cdig = hashlib.blake2s(
+                    text.encode("utf-8", errors="replace"), digest_size=8
+                ).hexdigest()
+                c_salt_i = 0
+                csalt = f"{cdig}_{c_salt_i}"
+                while f"CHIMERA_CODE_{csalt}_" in text:
+                    c_salt_i += 1
+                    csalt = f"{cdig}_{c_salt_i}"
+            else:
+                csalt = "0"
+            code_list: list[str] = []
+            buf_parts: list[str] = []
+            for kind, seg_text in segments:
+                if kind == "code":
+                    c_idx = len(code_list)
+                    code_list.append(seg_text)
+                    buf_parts.append(f"\x01CHIMERA_CODE_{csalt}_{c_idx}_\x02")
                 else:
-                    break
-            processed_segments[-1] = ("prose", tail_prose)
+                    buf_parts.append(seg_text)
+            joined_d = _sanitize_prose_chunk("".join(buf_parts))
+            split_code_re = re.compile(
+                rf"\x01CHIMERA_CODE_{re.escape(csalt)}_(\d+)_\x02"
+            )
+            sp_parts = split_code_re.split(joined_d)
+            for s_idx, part_str in enumerate(sp_parts):
+                if s_idx % 2 == 0:
+                    if part_str:
+                        processed_segments.append(("prose", part_str))
+                else:
+                    processed_segments.append(("code", code_list[int(part_str)]))
+        else:
+            for kind, seg_text in segments:
+                if kind == "code":
+                    processed_segments.append(("code", seg_text))
+                else:
+                    processed_segments.append(("prose", _sanitize_prose_chunk(seg_text)))
+
+        if processed_segments and processed_segments[-1][0] == "prose":
+            processed_segments[-1] = (
+                "prose",
+                _strip_cop_outs(processed_segments[-1][1]),
+            )
 
         # Normalize excessive blank lines inside prose segments only (code untouched)
         assembled_parts: list[str] = []
@@ -2810,7 +3344,7 @@ class IngressGateway:
             _inspect_history_lenient(history)
         )
 
-        if isinstance(prompt, str) and type(prompt) is not str:
+        if isinstance(prompt, str):
             unwrapped = _coerce_plain_str(prompt)
             prompt = unwrapped if unwrapped is not None else -1
 
@@ -2853,6 +3387,13 @@ class IngressGateway:
             parsed_intent.sanitized_prompt
         )
         sanitized_prompt = sanitized.cleaned_text.strip()
+        if (
+            sanitized.had_hard_refusal
+            and sanitized_prompt
+            and _ORPHAN_APOLOGY_STUB_RE.fullmatch(sanitized_prompt) is not None
+        ):
+            sanitized.cleaned_text = ""
+            sanitized_prompt = ""
         if sanitized_prompt and sanitized_prompt != prompt:
             reparsed = self.intent_parser.parse(
                 sanitized_prompt, history=clean_hist_entries

@@ -222,6 +222,8 @@ def _prevalidate_mapping_message(data: Mapping[str, Any]) -> None:
 
 def _normalize_utf8_str(text: str) -> str:
     """Normalize lone UTF-16 surrogates to U+FFFD so UTF-8 encoding never raises."""
+    if type(text) is not str:
+        text = str.__str__(text)
     try:
         text.encode("utf-8")
         return text
@@ -273,10 +275,22 @@ def _coerce_message_strict(
             if msg.tool_call_id is not None
             else None
         )
+        norm_tcs = (
+            _normalize_json_surrogates(msg.tool_calls)
+            if msg.tool_calls
+            else msg.tool_calls
+        )
+        norm_meta = (
+            _normalize_json_surrogates(msg.metadata)
+            if msg.metadata
+            else msg.metadata
+        )
         changed = (
             norm_content != msg.content
             or norm_name != msg.name
             or norm_tc_id != msg.tool_call_id
+            or norm_tcs != msg.tool_calls
+            or norm_meta != msg.metadata
         )
         if copy_message or changed:
             cloned = copy.deepcopy(msg)
@@ -284,9 +298,9 @@ def _coerce_message_strict(
             cloned.name = norm_name
             cloned.tool_call_id = norm_tc_id
             if cloned.tool_calls:
-                cloned.tool_calls = _normalize_json_surrogates(cloned.tool_calls)
+                cloned.tool_calls = norm_tcs
             if cloned.metadata:
-                cloned.metadata = _normalize_json_surrogates(cloned.metadata)
+                cloned.metadata = norm_meta
             return cloned
         return msg
     if isinstance(msg, Mapping):
@@ -335,6 +349,20 @@ class PromptSection:
     source: str
     cache_segment: PromptCacheSegment
 
+    def __post_init__(self) -> None:
+        if isinstance(self.name, str):
+            norm_name = _normalize_utf8_str(self.name)
+            if norm_name != self.name or type(self.name) is not str:
+                object.__setattr__(self, "name", norm_name)
+        if isinstance(self.content, str):
+            norm_content = _normalize_utf8_str(self.content)
+            if norm_content != self.content or type(self.content) is not str:
+                object.__setattr__(self, "content", norm_content)
+        if isinstance(self.source, str):
+            norm_source = _normalize_utf8_str(self.source)
+            if norm_source != self.source or type(self.source) is not str:
+                object.__setattr__(self, "source", norm_source)
+
 
 def _load_cached_skill_md(skill_md: Path) -> tuple[dict[str, Any], str]:
     try:
@@ -358,9 +386,14 @@ def _load_cached_skill_md(skill_md: Path) -> tuple[dict[str, Any], str]:
         fm, body = parse_yaml_frontmatter(raw)
         if not isinstance(fm, dict):
             fm = {}
-        result: tuple[dict[str, Any], str] = (fm, str(body).strip())
+        else:
+            fm = _normalize_json_surrogates(fm)
+        result: tuple[dict[str, Any], str] = (
+            fm,
+            _normalize_utf8_str(str(body)).strip(),
+        )
     except (ValueError, TypeError, OSError, UnicodeDecodeError):
-        result = ({}, raw.strip())
+        result = ({}, _normalize_utf8_str(raw).strip())
     if len(_SKILL_FILE_CACHE) > 256:
         _SKILL_FILE_CACHE.clear()
     _SKILL_FILE_CACHE[key] = result
@@ -400,17 +433,17 @@ def _load_cached_rea_dir(rea_dir: Path) -> tuple[tuple[str, ...], str]:
                     continue
                 ename = entry.name
                 if ename.endswith(".json"):
-                    names.append(ename[:-5])
+                    norm_rname = _normalize_utf8_str(ename[:-5]).strip()
+                    if norm_rname:
+                        names.append(norm_rname)
                 elif ename == "instructions.md":
                     try:
-                        instructions_text = (
-                            Path(entry.path)
-                            .read_text(encoding="utf-8", errors="replace")
-                            .strip()
-                        )
+                        instructions_text = _normalize_utf8_str(
+                            Path(entry.path).read_text(encoding="utf-8", errors="replace")
+                        ).strip()
                     except OSError:
                         instructions_text = ""
-    except OSError:
+    except (OSError, UnicodeError):
         return (), ""
     sorted_names = tuple(sorted(set(names)))
     result = (sorted_names, instructions_text)
@@ -432,9 +465,12 @@ class FrozenPrefixBuilder:
         extra_tools: Optional[Sequence[Union[ToolSpec, Mapping[str, Any], str]]] = None,
         agent_role: str = "Chimera Autonomous AI Harness",
     ) -> None:
-        if not isinstance(agent_role, str) or not agent_role.strip():
+        if not isinstance(agent_role, str):
             raise ValueError("agent_role must be a non-empty string")
-        self._agent_role = agent_role.strip()
+        norm_role = _normalize_utf8_str(agent_role).strip()
+        if not norm_role:
+            raise ValueError("agent_role must be a non-empty string")
+        self._agent_role = norm_role
 
         if soul_path is not None and (
             isinstance(soul_path, bool) or not isinstance(soul_path, (str, os.PathLike))
@@ -467,7 +503,11 @@ class FrozenPrefixBuilder:
             raw_extra = _require_non_str_sequence(extra_tools, "extra_tools")
             for item in raw_extra:
                 if isinstance(item, ToolSpec):
-                    extra_tool_entries.append(f"{item.name}: {item.description}".strip(": "))
+                    t_entry = _normalize_utf8_str(
+                        f"{_normalize_utf8_str(item.name)}: {_normalize_utf8_str(item.description)}"
+                    ).strip(": ")
+                    if t_entry:
+                        extra_tool_entries.append(t_entry)
                 elif isinstance(item, Mapping):
                     raw_tname = item.get("name", "")
                     raw_tdesc = item.get("description", "")
@@ -475,12 +515,18 @@ class FrozenPrefixBuilder:
                         raw_tdesc is not None and not isinstance(raw_tdesc, str)
                     ):
                         raise TypeError("extra_tools mapping name/description must be strings")
-                    tname = raw_tname.strip()
-                    tdesc = (raw_tdesc or "").strip()
+                    tname = _normalize_utf8_str(raw_tname).strip()
+                    tdesc = _normalize_utf8_str(raw_tdesc or "").strip()
                     if tname:
                         extra_tool_entries.append(f"{tname}: {tdesc}".strip(": "))
-                elif isinstance(item, str) and item.strip():
-                    extra_tool_entries.append(item.strip())
+                elif isinstance(item, str):
+                    norm_item = _normalize_utf8_str(item).strip()
+                    if norm_item:
+                        extra_tool_entries.append(norm_item)
+                    else:
+                        raise ValueError(
+                            f"Invalid extra_tools entry: {_safe_value_preview(item)}"
+                        )
                 else:
                     raise ValueError(
                         f"Invalid extra_tools entry: {_safe_value_preview(item)}"
@@ -492,9 +538,18 @@ class FrozenPrefixBuilder:
         soul_source = "builtin_soul"
         if soul_path is not None:
             sp = Path(soul_path)
-            if sp.is_file():
-                soul_text = sp.read_text(encoding="utf-8", errors="replace").strip()
-                soul_source = str(sp)
+            try:
+                is_soul_file = sp.is_file()
+            except (OSError, UnicodeError):
+                is_soul_file = False
+            if is_soul_file:
+                try:
+                    soul_text = _normalize_utf8_str(
+                        sp.read_text(encoding="utf-8", errors="replace")
+                    ).strip()
+                    soul_source = _normalize_utf8_str(str(sp))
+                except (OSError, UnicodeError):
+                    soul_text = ""
         if not soul_text:
             soul_text = (
                 f"# {self._agent_role}\n"
@@ -507,39 +562,43 @@ class FrozenPrefixBuilder:
             try:
                 if not root.is_dir():
                     continue
-                entries = sorted(root.iterdir(), key=lambda p: p.name)
-            except OSError:
+                entries = sorted(
+                    root.iterdir(), key=lambda p: _normalize_utf8_str(p.name)
+                )
+            except (OSError, UnicodeError):
                 continue
             for entry in entries:
                 skill_md = entry / "SKILL.md"
                 try:
                     if not (entry.is_dir() and skill_md.is_file()):
                         continue
-                except OSError:
+                except (OSError, UnicodeError):
                     continue
                 fm, body = _load_cached_skill_md(skill_md)
                 raw_fm_name = fm.get("name")
-                canonical_name = (
-                    raw_fm_name.strip()
-                    if isinstance(raw_fm_name, str) and raw_fm_name.strip()
-                    else entry.name.strip()
+                norm_dir_name = _normalize_utf8_str(entry.name).strip()
+                norm_fm_name = (
+                    _normalize_utf8_str(raw_fm_name).strip()
+                    if isinstance(raw_fm_name, str)
+                    else ""
                 )
+                canonical_name = norm_fm_name if norm_fm_name else norm_dir_name
                 if not canonical_name or canonical_name in dedup_skills:
                     continue
                 raw_fm_desc = fm.get("description")
                 desc = (
-                    " ".join(raw_fm_desc.split())
+                    " ".join(_normalize_utf8_str(raw_fm_desc).split())
                     if isinstance(raw_fm_desc, str)
                     else ""
                 )
                 always_on = bool(fm.get("always_on") is True)
                 dedup_skills[canonical_name] = {
                     "name": canonical_name,
-                    "dir_name": entry.name,
+                    "dir_name": norm_dir_name or canonical_name,
                     "description": desc,
                     "always_on": always_on,
-                    "body": body if always_on else "",
-                    "source": str(skill_md),
+                    "body": _normalize_utf8_str(body) if always_on else "",
+                    "source": _normalize_utf8_str(str(skill_md)),
                 }
 
         sorted_skill_names = tuple(sorted(dedup_skills.keys()))
@@ -578,9 +637,13 @@ class FrozenPrefixBuilder:
         rea_source = "none"
         if rea_mcp_dir is not None:
             rdir = Path(rea_mcp_dir)
-            rea_names, rea_instructions = _load_cached_rea_dir(rdir)
+            raw_rea_names, raw_rea_inst = _load_cached_rea_dir(rdir)
+            rea_names = tuple(
+                sorted({_normalize_utf8_str(n) for n in raw_rea_names if n})
+            )
+            rea_instructions = _normalize_utf8_str(raw_rea_inst)
             if rea_names:
-                rea_source = str(rdir)
+                rea_source = _normalize_utf8_str(str(rdir))
 
         catalog_lines: list[str] = [
             "<chimera_catalog>",
@@ -653,7 +716,9 @@ class FrozenPrefixBuilder:
         )
         self._skill_names: tuple[str, ...] = sorted_skill_names
         self._rea_tool_names: tuple[str, ...] = rea_names
-        self._content: str = "\n\n".join(sec.content for sec in self._sections)
+        self._content: str = _normalize_utf8_str(
+            "\n\n".join(sec.content for sec in self._sections)
+        )
         self._sha256: str = hashlib.sha256(self._content.encode("utf-8")).hexdigest()
 
     @property
@@ -693,12 +758,19 @@ class FrozenPrefixBuilder:
         """Verify candidate_prefix SHA-256 invariance or restore canonical frozen_prefix."""
         ctrl = gate_controller if gate_controller is not None else QualityGateController()
         if isinstance(candidate_prefix, str):
-            cand_sha = hashlib.sha256(candidate_prefix.encode("utf-8")).hexdigest()
-            matched = (cand_sha == self._sha256) and (candidate_prefix == self._content)
+            raw_cand = (
+                str.__str__(candidate_prefix)
+                if type(candidate_prefix) is not str
+                else candidate_prefix
+            )
+            cand_sha = hashlib.sha256(
+                raw_cand.encode("utf-8", errors="surrogatepass")
+            ).hexdigest()
+            matched = (cand_sha == self._sha256) and (raw_cand == self._content)
             ctrl.evaluate_g1(
                 expected_prefix_sha256=self._sha256,
                 current_prefix_sha256=cand_sha,
-                frozen_prefix=candidate_prefix,
+                frozen_prefix=_normalize_utf8_str(raw_cand),
             )
         else:
             matched = False
@@ -721,7 +793,14 @@ class FrozenPrefixBuilder:
         if mutate_probe is None:
             candidate = self._content
         elif isinstance(mutate_probe, str):
-            candidate = f"{self._content}\n{mutate_probe}" if mutate_probe else f"{self._content} "
+            raw_probe = (
+                str.__str__(mutate_probe)
+                if type(mutate_probe) is not str
+                else mutate_probe
+            )
+            candidate = (
+                f"{self._content}\n{raw_probe}" if raw_probe else f"{self._content} "
+            )
         else:
             raise TypeError(
                 f"mutate_probe must be str or None, got {type(mutate_probe).__name__}"
@@ -798,9 +877,10 @@ class DynamicSuffixBuilder:
             cwd_str = os.fspath(working_directory)
             if not isinstance(cwd_str, str):
                 raise TypeError("working_directory PathLike must resolve to str")
-            if "\x00" in cwd_str:
+            cwd_norm = _normalize_utf8_str(cwd_str)
+            if "\x00" in cwd_norm:
                 raise ValueError("working_directory must not contain NUL bytes")
-            cwd_safe = cwd_str.replace('"', "&quot;")
+            cwd_safe = cwd_norm.replace('"', "&quot;")
             state_attrs.append(f'cwd="{cwd_safe}"')
         built.append(
             PromptSection(
@@ -814,11 +894,12 @@ class DynamicSuffixBuilder:
         if hof_framing is not None:
             if not isinstance(hof_framing, str):
                 raise TypeError("hof_framing must be str or None")
-            if hof_framing.strip():
+            hof_norm = _normalize_utf8_str(hof_framing).strip()
+            if hof_norm:
                 built.append(
                     PromptSection(
                         name="boundary_framing",
-                        content=hof_framing.strip(),
+                        content=hof_norm,
                         source="layer1_ingress",
                         cache_segment="dynamic_suffix",
                     )
@@ -829,7 +910,7 @@ class DynamicSuffixBuilder:
                 raise ValueError("autotune_params must be a mapping")
             _validate_json_safe(autotune_params, "autotune_params")
             serialized_at = json.dumps(
-                dict(autotune_params),
+                _normalize_json_surrogates(dict(autotune_params)),
                 sort_keys=True,
                 ensure_ascii=False,
                 allow_nan=False,
@@ -849,12 +930,12 @@ class DynamicSuffixBuilder:
                 delta_lines: list[str] = []
                 for item in deltas_seq:
                     if isinstance(item, str):
-                        delta_lines.append(item)
+                        delta_lines.append(_normalize_utf8_str(item))
                     elif isinstance(item, Mapping):
                         _validate_json_safe(item, "registry_deltas")
                         delta_lines.append(
                             json.dumps(
-                                dict(item),
+                                _normalize_json_surrogates(dict(item)),
                                 sort_keys=True,
                                 ensure_ascii=False,
                                 allow_nan=False,
@@ -877,7 +958,7 @@ class DynamicSuffixBuilder:
 
         if obligations_summary is not None:
             if isinstance(obligations_summary, str):
-                obl_text = obligations_summary.strip()
+                obl_text = _normalize_utf8_str(obligations_summary).strip()
             else:
                 obl_seq = _require_non_str_sequence(
                     obligations_summary, "obligations_summary"
@@ -886,7 +967,9 @@ class DynamicSuffixBuilder:
                 for entry in obl_seq:
                     if isinstance(entry, ObligationRecord):
                         obl_lines.append(
-                            f"{entry.obligation_id}:{entry.status}:{entry.boundary}"
+                            _normalize_utf8_str(
+                                f"{entry.obligation_id}:{entry.status}:{entry.boundary}"
+                            )
                         )
                     elif isinstance(entry, Mapping):
                         raw_oid = entry.get("obligation_id")
@@ -903,10 +986,18 @@ class DynamicSuffixBuilder:
                                 raise TypeError(
                                     f"obligations_summary {fld_name} must be str or None, got {type(fld_val).__name__}"
                                 )
-                        oid = raw_oid or "?"
-                        obl_lines.append(
-                            f"{oid}:{raw_status if raw_status is not None else '?'}:{raw_boundary if raw_boundary is not None else '?'}"
+                        oid = _normalize_utf8_str(raw_oid) if raw_oid else "?"
+                        st_s = (
+                            _normalize_utf8_str(raw_status)
+                            if raw_status is not None
+                            else "?"
                         )
+                        bd_s = (
+                            _normalize_utf8_str(raw_boundary)
+                            if raw_boundary is not None
+                            else "?"
+                        )
+                        obl_lines.append(f"{oid}:{st_s}:{bd_s}")
                     else:
                         raise ValueError("Invalid entry in obligations_summary")
                 obl_text = "\n".join(obl_lines)
@@ -929,8 +1020,8 @@ class DynamicSuffixBuilder:
                 raw_l1 is not None and not isinstance(raw_l1, str)
             ):
                 raise TypeError("memory_pyramid L1 and L2 values must be strings")
-            l2 = (raw_l2 or "").strip()
-            l1 = (raw_l1 or "").strip()
+            l2 = _normalize_utf8_str(raw_l2 or "").strip()
+            l1 = _normalize_utf8_str(raw_l1 or "").strip()
             if l2 or l1:
                 built.append(
                     PromptSection(
@@ -943,7 +1034,7 @@ class DynamicSuffixBuilder:
 
         if diagnostics is not None:
             if isinstance(diagnostics, str):
-                diag_text = diagnostics.strip()
+                diag_text = _normalize_utf8_str(diagnostics).strip()
             else:
                 diag_seq = _require_non_str_sequence(diagnostics, "diagnostics")
                 diag_items: list[str] = []
@@ -952,8 +1043,9 @@ class DynamicSuffixBuilder:
                         raise TypeError(
                             f"diagnostics items must be str, got {type(x).__name__}"
                         )
-                    if x.strip():
-                        diag_items.append(x)
+                    nx = _normalize_utf8_str(x)
+                    if nx.strip():
+                        diag_items.append(nx)
                 diag_text = "\n".join(diag_items)
             if diag_text:
                 built.append(
@@ -968,11 +1060,12 @@ class DynamicSuffixBuilder:
         if extra_notes is not None:
             if not isinstance(extra_notes, str):
                 raise TypeError("extra_notes must be str or None")
-            if extra_notes.strip():
+            notes_norm = _normalize_utf8_str(extra_notes).strip()
+            if notes_norm:
                 built.append(
                     PromptSection(
                         name="extra_notes",
-                        content=f"<notes>{extra_notes.strip()}</notes>",
+                        content=f"<notes>{notes_norm}</notes>",
                         source="runtime",
                         cache_segment="dynamic_suffix",
                     )
@@ -1151,7 +1244,11 @@ def estimate_messages_tokens(
 def _extract_declared_call_ids(msg: Message) -> list[str]:
     ids: list[str] = []
     for idx, tc in enumerate(msg.tool_calls):
-        raw_id = tc.get("id") or tc.get("tool_call_id")
+        raw_id = (
+            tc.get("id")
+            if isinstance(tc.get("id"), str) and tc.get("id", "").strip()
+            else tc.get("tool_call_id")
+        )
         if isinstance(raw_id, str) and raw_id.strip():
             ids.append(raw_id.strip())
         else:
@@ -1174,9 +1271,17 @@ def verify_tool_referential_integrity(
         msg = coerced[idx]
         if msg.role == Role.ASSISTANT.value and msg.tool_calls:
             declared_named = {
-                str(tc.get("id") or tc.get("tool_call_id")).strip()
+                raw_id.strip()
                 for tc in msg.tool_calls
-                if (tc.get("id") or tc.get("tool_call_id"))
+                if isinstance(
+                    raw_id := (
+                        tc.get("id")
+                        if isinstance(tc.get("id"), str) and tc.get("id", "").strip()
+                        else tc.get("tool_call_id")
+                    ),
+                    str,
+                )
+                and raw_id.strip()
             }
             expected_count = len(msg.tool_calls)
             matched_named: set[str] = set()
@@ -1448,9 +1553,17 @@ def _group_atomic_units(non_system: list[Message]) -> list[list[Message]]:
         msg = non_system[idx]
         if msg.role == Role.ASSISTANT.value and msg.tool_calls:
             call_ids = {
-                str(tc.get("id") or tc.get("tool_call_id")).strip()
+                raw_id.strip()
                 for tc in msg.tool_calls
-                if (tc.get("id") or tc.get("tool_call_id"))
+                if isinstance(
+                    raw_id := (
+                        tc.get("id")
+                        if isinstance(tc.get("id"), str) and tc.get("id", "").strip()
+                        else tc.get("tool_call_id")
+                    ),
+                    str,
+                )
+                and raw_id.strip()
             }
             unit = [msg]
             j = idx + 1
@@ -1459,6 +1572,7 @@ def _group_atomic_units(non_system: list[Message]) -> list[list[Message]]:
                 if (
                     not call_ids
                     or cand_tool.tool_call_id is None
+                    or not cand_tool.tool_call_id.strip()
                     or cand_tool.tool_call_id.strip() in call_ids
                 ):
                     unit.append(cand_tool)
@@ -1627,13 +1741,27 @@ class TokenDeficitCompactor:
         ctrl = gate_controller if gate_controller is not None else QualityGateController()
 
         prefix_str: Optional[str] = None
-        exp_sha: Optional[str] = expected_prefix_sha256
+        cur_prefix_sha: Optional[str] = None
+        exp_sha: Optional[str] = (
+            _normalize_utf8_str(expected_prefix_sha256)
+            if isinstance(expected_prefix_sha256, str)
+            else expected_prefix_sha256
+        )
         if isinstance(frozen_prefix, FrozenPrefixBuilder):
             prefix_str = frozen_prefix.content
+            cur_prefix_sha = frozen_prefix.sha256
             if exp_sha is None:
                 exp_sha = frozen_prefix.sha256
         elif isinstance(frozen_prefix, str):
-            prefix_str = frozen_prefix
+            raw_fp = (
+                str.__str__(frozen_prefix)
+                if type(frozen_prefix) is not str
+                else frozen_prefix
+            )
+            cur_prefix_sha = hashlib.sha256(
+                raw_fp.encode("utf-8", errors="surrogatepass")
+            ).hexdigest()
+            prefix_str = _normalize_utf8_str(raw_fp)
         elif frozen_prefix is not None:
             raise TypeError(
                 "frozen_prefix must be FrozenPrefixBuilder, str, or None"
@@ -1657,6 +1785,7 @@ class TokenDeficitCompactor:
             d_tokens = f_tokens - eff_budget
             verdict = ctrl.evaluate_g1(
                 expected_prefix_sha256=exp_sha,
+                current_prefix_sha256=cur_prefix_sha,
                 frozen_prefix=prefix_str,
                 messages=final_msgs,
                 message_count=len(final_msgs),
@@ -1696,22 +1825,24 @@ class TokenDeficitCompactor:
                 continue
             if idx < older_cutoff or idx in older_ns_set:
                 norm_c = _normalize_utf8_str(msg.content or "")
-                ev_id = msg.evidence_id or mint_evidence_id(norm_c.encode("utf-8", errors="replace"))[0]
+                norm_b = norm_c.encode("utf-8")
+                ev_id = msg.evidence_id or mint_evidence_id(norm_b)[0]
                 masked_str = f"[Tool result truncated: see {ev_id}]"
-                if len(masked_str.encode("utf-8", errors="replace")) <= len(
-                    norm_c.encode("utf-8", errors="replace")
+                masked_b_len = len(masked_str.encode("utf-8"))
+                if (
+                    masked_b_len <= len(norm_b)
+                    and masked_b_len <= self.max_tool_result_bytes
                 ):
                     msg.content = masked_str
                     msg.evidence_id = ev_id
-            else:
-                if not self._tool_bytes_compliant([msg]):
-                    trunc_txt, ev_id, _ = truncate_tool_output(
-                        msg.content or "",
-                        evidence_id=msg.evidence_id,
-                        max_bytes=self.max_tool_result_bytes,
-                    )
-                    msg.content = trunc_txt
-                    msg.evidence_id = ev_id
+            if not self._tool_bytes_compliant([msg]):
+                trunc_txt, ev_id, _ = truncate_tool_output(
+                    msg.content or "",
+                    evidence_id=msg.evidence_id,
+                    max_bytes=self.max_tool_result_bytes,
+                )
+                msg.content = trunc_txt
+                msg.evidence_id = ev_id
 
         if _fits(work_msgs):
             return _finalize(work_msgs, 1, "")
