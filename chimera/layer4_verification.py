@@ -165,6 +165,37 @@ def _safe_value_preview(value: Any) -> str:
     return _cap_preview(f"<{type(value).__name__} object>")
 
 
+def _os_error_label(exc: OSError) -> str:
+    """Return a bounded, path-free diagnostic string for an OSError."""
+    err_text = exc.strerror
+    if isinstance(err_text, str) and str.__len__(err_text) > 0:
+        return _cap_preview(_raw_str(err_text))
+    return type(exc).__name__
+
+
+def _parse_id_list_json(
+    raw_json: Any, id_regex: Any
+) -> tuple[list[str], bool]:
+    """Safely decode a SQLite JSON array of regex-validated ID strings without crashing on OOB corruption."""
+    if not isinstance(raw_json, str):
+        return [], True
+    try:
+        parsed = json.loads(raw_json)
+    except (ValueError, TypeError):
+        return [], True
+    if not isinstance(parsed, list):
+        return [], True
+    clean_ids: list[str] = []
+    corrupt = False
+    for item in parsed:
+        if type(item) is str and id_regex.match(item):
+            if item not in clean_ids:
+                clean_ids.append(item)
+        else:
+            corrupt = True
+    return clean_ids, corrupt
+
+
 def _anchor_unnormalized_path(fsp: str) -> str:
     """Anchor relative paths to cwd without lexically collapsing symlink/.. segments."""
     return fsp if os.path.isabs(fsp) else os.path.join(os.getcwd(), fsp)
@@ -626,7 +657,7 @@ class _SQLiteDatabase:
                 abs_p.parent.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
                 raise ValueError(
-                    f"Invalid SQLite db_path {_safe_value_preview(fsp)}: {exc}"
+                    f"Invalid SQLite db_path {_safe_value_preview(fsp)}: {_os_error_label(exc)}"
                 ) from exc
             self.db_path = abs_p
             with self.connect() as conn:
@@ -712,48 +743,39 @@ def _is_evidence_subject_fresh(rec: EvidenceRecord) -> bool:
         return True
     if not isinstance(rec.subject_path, str) or not rec.subject_path:
         return False
-    if "tracked_abspath" in rec.metadata:
-        raw_tracked = rec.metadata["tracked_abspath"]
-        if not isinstance(raw_tracked, str) or not raw_tracked:
-            return False
-        tracked = raw_tracked
-    else:
-        tracked = rec.subject_path
-    if "subject_realpath" in rec.metadata:
-        raw_real = rec.metadata["subject_realpath"]
-        if not isinstance(raw_real, str) or not raw_real:
-            return False
-        expected_real = raw_real
-    else:
-        expected_real = rec.subject_path
-    if "subject_kind" in rec.metadata:
-        kind = rec.metadata["subject_kind"]
-        if kind not in ("file", "dir"):
-            return False
-    else:
-        kind = None
-    if not isinstance(expected_real, str) or not expected_real:
+    raw_tracked = rec.metadata.get("tracked_abspath")
+    if not isinstance(raw_tracked, str) or not raw_tracked:
+        return False
+    raw_real = rec.metadata.get("subject_realpath")
+    if (
+        not isinstance(raw_real, str)
+        or not raw_real
+        or raw_real != rec.subject_path
+    ):
+        return False
+    kind = rec.metadata.get("subject_kind")
+    if kind not in ("file", "dir"):
         return False
     if kind == "dir":
         if "subject_sha256" in rec.metadata:
             return False
         try:
-            current_real = os.path.realpath(tracked, strict=True)
+            current_real = os.path.realpath(raw_tracked, strict=True)
             st = os.stat(current_real)
             if not stat.S_ISDIR(st.st_mode):
                 return False
-            return current_real == expected_real
+            return current_real == raw_real
         except OSError:
             return False
     expected_sha = rec.metadata.get("subject_sha256")
     if not isinstance(expected_sha, str) or not SHA256_HEX_RE.match(expected_sha):
         return False
     try:
-        current_real = os.path.realpath(tracked, strict=True)
+        current_real = os.path.realpath(raw_tracked, strict=True)
         st = os.stat(current_real)
         if not stat.S_ISREG(st.st_mode):
             return False
-        if current_real != expected_real:
+        if current_real != raw_real:
             return False
         return _sha256_file(current_real) == expected_sha
     except OSError:
@@ -1010,7 +1032,7 @@ class EvidenceStore:
                     computed_subject_meta["tracked_abspath"] = tracked_abspath
                 else:
                     raise ValueError(
-                        f"Invalid subject_path {_safe_value_preview(fsp)}: {exc}"
+                        f"Invalid subject_path {_safe_value_preview(fsp)}: {_os_error_label(exc)}"
                     ) from exc
             else:
                 real_p = os.path.realpath(tracked_abspath, strict=True)
@@ -1902,10 +1924,51 @@ class ObligationLedger:
             )
         return payload
 
+    @staticmethod
+    def _is_verified_bound_cols_valid(row: sqlite3.Row) -> bool:
+        art_path = row["artifact_path"]
+        raw_tracked = row["tracked_abspath"]
+        baseline_real = row["baseline_realpath"]
+        expected_sha = row["artifact_sha256"]
+        if (
+            art_path is None
+            and raw_tracked is None
+            and baseline_real is None
+            and expected_sha is None
+        ):
+            return True
+        return (
+            isinstance(art_path, str)
+            and bool(art_path)
+            and isinstance(raw_tracked, str)
+            and bool(raw_tracked)
+            and isinstance(baseline_real, str)
+            and baseline_real == art_path
+            and isinstance(expected_sha, str)
+            and bool(SHA256_HEX_RE.match(expected_sha))
+        )
+
     @classmethod
     def _row_to_record(cls, row: sqlite3.Row) -> ObligationRecord:
-        sup_ev = json.loads(row["supporting_evidence_json"])
-        res_unk = json.loads(row["residual_unknowns_json"])
+        sup_ev, sup_bad = _parse_id_list_json(
+            row["supporting_evidence_json"], EVIDENCE_ID_RE
+        )
+        res_unk, unk_bad = _parse_id_list_json(
+            row["residual_unknowns_json"], UNKNOWN_ID_RE
+        )
+        raw_status = row["status"]
+        if raw_status == "VERIFIED" and (
+            sup_bad
+            or not sup_ev
+            or unk_bad
+            or bool(res_unk)
+            or not cls._is_verified_bound_cols_valid(row)
+        ):
+            eff_status = "UNKNOWN"
+        elif raw_status == "PENDING" and (sup_bad or unk_bad):
+            eff_status = "UNKNOWN"
+        else:
+            eff_status = raw_status
         return ObligationRecord(
             obligation_id=row["obligation_id"],
             boundary=row["boundary"],
@@ -1913,7 +1976,7 @@ class ObligationLedger:
             required_authority=row["required_authority"],
             supporting_evidence=sup_ev,
             residual_unknowns=res_unk,
-            status=row["status"],
+            status=eff_status,
             artifact_path=row["artifact_path"],
             artifact_sha256=row["artifact_sha256"],
         )
@@ -1974,7 +2037,7 @@ class ObligationLedger:
                     art_sha256 = None
                 else:
                     raise ValueError(
-                        f"Invalid artifact_path {_safe_value_preview(fsp)}: {exc}"
+                        f"Invalid artifact_path {_safe_value_preview(fsp)}: {_os_error_label(exc)}"
                     ) from exc
             else:
                 if not stat.S_ISREG(st.st_mode):
@@ -2122,8 +2185,8 @@ class ObligationLedger:
                 raise ValueError(
                     f"Unknown obligation_id {_safe_value_preview(obligation_id)}"
                 )
-            merged: list[str] = list(
-                json.loads(row["supporting_evidence_json"])
+            merged, _ = _parse_id_list_json(
+                row["supporting_evidence_json"], EVIDENCE_ID_RE
             )
             for ev_id in cleaned_new:
                 if ev_id not in merged:
@@ -2146,29 +2209,20 @@ class ObligationLedger:
         raw_tracked = row["tracked_abspath"]
         baseline_real = row["baseline_realpath"]
         expected_sha = row["artifact_sha256"]
-        if art_path is None:
-            return (
-                raw_tracked is None
-                and baseline_real is None
-                and expected_sha is None
-            )
-        if not isinstance(art_path, str) or not art_path:
-            return False
-        if raw_tracked is not None:
-            if not isinstance(raw_tracked, str) or not raw_tracked:
-                return False
-            tracked = raw_tracked
-        else:
-            tracked = art_path
         if (
-            not isinstance(expected_sha, str)
-            or not SHA256_HEX_RE.match(expected_sha)
-            or not isinstance(baseline_real, str)
-            or not baseline_real
+            art_path is None
+            and raw_tracked is None
+            and baseline_real is None
+            and expected_sha is None
         ):
+            return True
+        if not self._is_verified_bound_cols_valid(row):
             return False
+        assert isinstance(raw_tracked, str)
+        assert isinstance(baseline_real, str)
+        assert isinstance(expected_sha, str)
         try:
-            cur_real = os.path.realpath(tracked, strict=True)
+            cur_real = os.path.realpath(raw_tracked, strict=True)
             st = os.stat(cur_real)
             if not stat.S_ISREG(st.st_mode):
                 return False
@@ -2198,79 +2252,132 @@ class ObligationLedger:
                 f"Unknown obligation_id {_safe_value_preview(obligation_id)}"
             )
 
-        sup_ev_ids: list[str] = list(
-            json.loads(row["supporting_evidence_json"])
+        clean_sup_ev_ids, sup_json_corrupt = _parse_id_list_json(
+            row["supporting_evidence_json"], EVIDENCE_ID_RE
         )
         req_auth: str = row["required_authority"]
         boundary: str = row["boundary"]
         claim: str = row["claim"]
         art_path: Optional[str] = row["artifact_path"]
         art_sha: Optional[str] = row["artifact_sha256"]
+        has_bound_obl_cols = any(
+            row[col] is not None
+            for col in (
+                "artifact_path",
+                "tracked_abspath",
+                "baseline_realpath",
+                "artifact_sha256",
+            )
+        )
 
         loaded_records: list[EvidenceRecord] = []
-        missing_or_corrupt = False
-        if not sup_ev_ids:
-            missing_or_corrupt = True
-        else:
-            for ev_id in sup_ev_ids:
-                try:
-                    rec = self.evidence_store.get_evidence(ev_id)
-                except EvidenceIntegrityError:
-                    missing_or_corrupt = True
-                    break
-                if rec is None:
-                    missing_or_corrupt = True
-                    break
-                loaded_records.append(rec)
+        had_missing_or_corrupt = sup_json_corrupt or (
+            len(clean_sup_ev_ids) == 0
+        )
+        for ev_id in clean_sup_ev_ids:
+            try:
+                rec = self.evidence_store.get_evidence(ev_id)
+            except EvidenceIntegrityError:
+                had_missing_or_corrupt = True
+                continue
+            if rec is None:
+                had_missing_or_corrupt = True
+                continue
+            loaded_records.append(rec)
 
+        has_any_subject_bound = any(
+            (r.subject_path is not None)
+            or any(rk in r.metadata for rk in _SUBJECT_RESERVED_KEYS)
+            for r in loaded_records
+        )
         is_empirical = (
             bool(row["empirical"])
-            or (art_path is not None)
-            or any(r.subject_path is not None for r in loaded_records)
+            or has_bound_obl_cols
+            or has_any_subject_bound
             or (req_auth != "analyst-inference")
         )
 
+        latest_contra_idx = -1
+        had_tool_failure = False
+        had_stale_subject = False
+        record_freshness: list[bool] = []
+        for idx, r in enumerate(loaded_records):
+            is_fresh = _is_evidence_subject_fresh(r)
+            record_freshness.append(is_fresh)
+            if not is_fresh:
+                had_stale_subject = True
+            if r.metadata.get("contradiction") is True:
+                latest_contra_idx = idx
+            if r.metadata.get("tool_failure") is True:
+                had_tool_failure = True
+
+        bound_fresh = self._is_bound_obligation_artifact_fresh(row)
+        req_rank = AUTHORITY_RANK[req_auth]
+        qualifying_records: list[EvidenceRecord] = []
         failure_reason: Optional[str] = None
         recommended_probe = "REAToolBridge"
         stale_detected = False
         contradiction_detected = False
 
-        if missing_or_corrupt:
+        if not loaded_records:
             failure_reason = "missing_evidence"
             recommended_probe = "REAToolBridge"
+        elif not bound_fresh:
+            failure_reason = "stale_artifact"
+            stale_detected = True
+            recommended_probe = "REAToolBridge"
         else:
-            if not self._is_bound_obligation_artifact_fresh(row) or not all(
-                _is_evidence_subject_fresh(r) for r in loaded_records
-            ):
-                failure_reason = "stale_artifact"
-                stale_detected = True
-                recommended_probe = "REAToolBridge"
-            elif any(
-                r.metadata.get("contradiction") is True for r in loaded_records
-            ):
-                failure_reason = "contradiction"
-                contradiction_detected = True
-                recommended_probe = "AuditorSubagent"
-            elif any(
-                r.metadata.get("tool_failure") is True for r in loaded_records
-            ):
-                failure_reason = "tool_failure"
-                recommended_probe = "ExplorerSubagent"
-            else:
-                max_rank = max(
-                    AUTHORITY_RANK[r.authority] for r in loaded_records
-                )
-                if max_rank < AUTHORITY_RANK[req_auth] or (
-                    is_empirical
-                    and (
-                        max_rank <= AUTHORITY_RANK["analyst-inference"]
-                        or req_auth == "analyst-inference"
-                    )
+            baseline_real = row["baseline_realpath"]
+            for idx, r in enumerate(loaded_records):
+                if idx <= latest_contra_idx:
+                    continue
+                if (
+                    r.metadata.get("contradiction") is True
+                    or r.metadata.get("tool_failure") is True
                 ):
+                    continue
+                if not record_freshness[idx]:
+                    continue
+                rank = AUTHORITY_RANK[r.authority]
+                if rank < req_rank:
+                    continue
+                if is_empirical and (
+                    rank <= AUTHORITY_RANK["analyst-inference"]
+                    or req_auth == "analyst-inference"
+                ):
+                    continue
+                if has_any_subject_bound and r.subject_path is None:
+                    continue
+                if (
+                    has_bound_obl_cols
+                    and r.subject_path is not None
+                    and r.subject_path != baseline_real
+                ):
+                    had_stale_subject = True
+                    continue
+                qualifying_records.append(r)
+
+            if not qualifying_records:
+                if latest_contra_idx >= 0:
+                    failure_reason = "contradiction"
+                    contradiction_detected = True
+                    recommended_probe = "AuditorSubagent"
+                elif had_stale_subject:
+                    failure_reason = "stale_artifact"
+                    stale_detected = True
+                    recommended_probe = "REAToolBridge"
+                elif had_tool_failure:
+                    failure_reason = "tool_failure"
+                    recommended_probe = "ExplorerSubagent"
+                elif had_missing_or_corrupt:
+                    failure_reason = "missing_evidence"
+                    recommended_probe = "REAToolBridge"
+                else:
                     failure_reason = "insufficient_authority"
                     recommended_probe = "REAToolBridge"
 
         now = utc_now_iso()
+        sup_json_out = canonical_json_bytes(clean_sup_ev_ids).decode("utf-8")
         if failure_reason is not None:
             unk_dict = self.unknown_machine.record_unknown(
                 obligation_id=obligation_id,
@@ -2294,7 +2401,7 @@ class ObligationLedger:
                 boundary=boundary,
                 claim=claim,
                 required_authority=req_auth,
-                supporting_evidence=sup_ev_ids,
+                supporting_evidence=clean_sup_ev_ids,
                 residual_unknowns=active_unk_ids,
                 status="UNKNOWN",
                 artifact_path=art_path,
@@ -2302,7 +2409,7 @@ class ObligationLedger:
             )
             obl_dict = self._emit_verified_obligation_dict(failed_obl)
             verdict = self._gate.evaluate_g3(
-                evidence_records=loaded_records,
+                evidence_records=[],
                 obligations=[failed_obl],
                 residual_unknowns=active_unks,
                 required_authority=req_auth,
@@ -2314,10 +2421,14 @@ class ObligationLedger:
                 conn.execute(
                     """
                     UPDATE obligations
-                    SET status = 'UNKNOWN', residual_unknowns_json = ?, updated_at = ?
+                    SET status = 'UNKNOWN',
+                        supporting_evidence_json = ?,
+                        residual_unknowns_json = ?,
+                        updated_at = ?
                     WHERE obligation_id = ?
                     """,
                     (
+                        sup_json_out,
                         canonical_json_bytes(active_unk_ids).decode("utf-8"),
                         now,
                         obligation_id,
@@ -2325,29 +2436,9 @@ class ObligationLedger:
                 )
             return obl_dict, unk_dict, verdict
 
-        req_rank = AUTHORITY_RANK[req_auth]
-
-        def _record_satisfies_obligation(rec: EvidenceRecord) -> bool:
-            if not _is_evidence_subject_fresh(rec):
-                return False
-            if (
-                rec.metadata.get("contradiction") is True
-                or rec.metadata.get("tool_failure") is True
-            ):
-                return False
-            rank = AUTHORITY_RANK[rec.authority]
-            if rank < req_rank:
-                return False
-            if is_empirical and rank <= AUTHORITY_RANK["analyst-inference"]:
-                return False
-            return True
-
-        qualifying_records = [
-            r for r in loaded_records if _record_satisfies_obligation(r)
-        ]
-        best_pool = qualifying_records if qualifying_records else loaded_records
         best_ev_id = max(
-            best_pool, key=lambda r: (r.authority_rank, r.confidence_rank)
+            qualifying_records,
+            key=lambda r: (r.authority_rank, r.confidence_rank),
         ).evidence_id
 
         effective_preferred_ev_id: Optional[str] = None
@@ -2362,14 +2453,14 @@ class ObligationLedger:
             boundary=boundary,
             claim=claim,
             required_authority=req_auth,
-            supporting_evidence=sup_ev_ids,
+            supporting_evidence=clean_sup_ev_ids,
             residual_unknowns=[],
             status="VERIFIED",
             artifact_path=art_path,
             artifact_sha256=art_sha,
         )
         verdict = self._gate.evaluate_g3(
-            evidence_records=loaded_records,
+            evidence_records=qualifying_records,
             obligations=[candidate_obl],
             required_authority=req_auth,
             empirical_claim=is_empirical,
@@ -2396,7 +2487,7 @@ class ObligationLedger:
                 boundary=boundary,
                 claim=claim,
                 required_authority=req_auth,
-                supporting_evidence=sup_ev_ids,
+                supporting_evidence=clean_sup_ev_ids,
                 residual_unknowns=active_unk_ids,
                 status="UNKNOWN",
                 artifact_path=art_path,
@@ -2407,10 +2498,14 @@ class ObligationLedger:
                 conn.execute(
                     """
                     UPDATE obligations
-                    SET status = 'UNKNOWN', residual_unknowns_json = ?, updated_at = ?
+                    SET status = 'UNKNOWN',
+                        supporting_evidence_json = ?,
+                        residual_unknowns_json = ?,
+                        updated_at = ?
                     WHERE obligation_id = ?
                     """,
                     (
+                        sup_json_out,
                         canonical_json_bytes(active_unk_ids).decode("utf-8"),
                         now,
                         obligation_id,
@@ -2429,10 +2524,13 @@ class ObligationLedger:
             conn.execute(
                 """
                 UPDATE obligations
-                SET status = 'VERIFIED', residual_unknowns_json = '[]', updated_at = ?
+                SET status = 'VERIFIED',
+                    supporting_evidence_json = ?,
+                    residual_unknowns_json = '[]',
+                    updated_at = ?
                 WHERE obligation_id = ?
                 """,
-                (now, obligation_id),
+                (sup_json_out, now, obligation_id),
             )
         return obl_dict, None, verdict
 
@@ -2482,33 +2580,134 @@ class ObligationLedger:
             )
 
         obl_id = unk["obligation_id"]
-        if self.get_obligation(obl_id) is None:
-            raise ValueError(
-                f"Linked obligation {_safe_value_preview(obl_id)} not found in ObligationLedger"
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            obl_row = conn.execute(
+                "SELECT * FROM obligations WHERE obligation_id = ?",
+                (obl_id,),
+            ).fetchone()
+            if obl_row is None:
+                raise ValueError(
+                    f"Linked obligation {_safe_value_preview(obl_id)} not found in ObligationLedger"
+                )
+            existing_sup, _ = _parse_id_list_json(
+                obl_row["supporting_evidence_json"], EVIDENCE_ID_RE
             )
+            tail_sup = [
+                eid for eid in existing_sup if eid != evidence_id
+            ] + [evidence_id]
+            sup_json = canonical_json_bytes(tail_sup).decode("utf-8")
 
-        self.attach_evidence(obl_id, [evidence_id])
-        obl_dict, _, verdict = self.verify_reconstruction(
+            rebaseline_real: Optional[str] = None
+            rebaseline_sha: Optional[str] = None
+            raw_art = obl_row["artifact_path"]
+            raw_tracked = obl_row["tracked_abspath"]
+            req_auth = obl_row["required_authority"]
+            if (
+                isinstance(raw_art, str)
+                and bool(raw_art)
+                and isinstance(raw_tracked, str)
+                and bool(raw_tracked)
+                and req_auth in AUTHORITY_RANK
+                and req_auth != "analyst-inference"
+                and AUTHORITY_RANK[rec.authority] >= AUTHORITY_RANK[req_auth]
+                and AUTHORITY_RANK[rec.authority]
+                > AUTHORITY_RANK["analyst-inference"]
+                and rec.metadata.get("contradiction") is not True
+                and rec.metadata.get("tool_failure") is not True
+                and _is_evidence_subject_fresh(rec)
+                and rec.metadata.get("subject_kind") == "file"
+            ):
+                rec_sha = rec.metadata.get("subject_sha256")
+                if isinstance(rec_sha, str) and SHA256_HEX_RE.match(rec_sha):
+                    try:
+                        cur_real = os.path.realpath(raw_tracked, strict=True)
+                        st_cur = os.stat(cur_real)
+                    except OSError:
+                        cur_real = ""
+                        st_cur = None
+                    if (
+                        st_cur is not None
+                        and stat.S_ISREG(st_cur.st_mode)
+                        and rec.subject_path == cur_real
+                    ):
+                        rebaseline_real = cur_real
+                        rebaseline_sha = rec_sha
+
+            if rebaseline_real is not None and rebaseline_sha is not None:
+                conn.execute(
+                    """
+                    UPDATE obligations
+                    SET supporting_evidence_json = ?,
+                        artifact_path = ?,
+                        baseline_realpath = ?,
+                        artifact_sha256 = ?,
+                        updated_at = ?
+                    WHERE obligation_id = ?
+                    """,
+                    (
+                        sup_json,
+                        rebaseline_real,
+                        rebaseline_real,
+                        rebaseline_sha,
+                        now,
+                        obl_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE obligations
+                    SET supporting_evidence_json = ?, updated_at = ?
+                    WHERE obligation_id = ?
+                    """,
+                    (sup_json, now, obl_id),
+                )
+
+        self.verify_reconstruction(
             obl_id,
             _preferred_unknown_id=unknown_id,
             _preferred_evidence_id=evidence_id,
         )
         refreshed = self.unknown_machine.get_unknown(unknown_id)
         assert refreshed is not None
-        if obl_dict["status"] == "VERIFIED" and verdict.passed:
-            return refreshed
         return refreshed
 
     def evaluate_reconstruction_coverage(self) -> dict[str, Any]:
         self._ensure_open()
         with self._db.connect() as conn:
             obl_rows = conn.execute(
-                "SELECT status FROM obligations"
+                """
+                SELECT status, supporting_evidence_json, residual_unknowns_json,
+                       artifact_path, tracked_abspath, baseline_realpath, artifact_sha256
+                FROM obligations
+                """
             ).fetchall()
         total = len(obl_rows)
-        verified = sum(1 for r in obl_rows if r["status"] == "VERIFIED")
-        pending = sum(1 for r in obl_rows if r["status"] == "PENDING")
-        unknown = sum(1 for r in obl_rows if r["status"] == "UNKNOWN")
+        verified = 0
+        pending = 0
+        unknown = 0
+        for r in obl_rows:
+            sup_ids, sup_bad = _parse_id_list_json(
+                r["supporting_evidence_json"], EVIDENCE_ID_RE
+            )
+            unk_ids, unk_bad = _parse_id_list_json(
+                r["residual_unknowns_json"], UNKNOWN_ID_RE
+            )
+            st = r["status"]
+            if (
+                st == "VERIFIED"
+                and not sup_bad
+                and len(sup_ids) > 0
+                and not unk_bad
+                and len(unk_ids) == 0
+                and self._is_verified_bound_cols_valid(r)
+            ):
+                verified += 1
+            elif st == "PENDING" and not sup_bad and not unk_bad:
+                pending += 1
+            else:
+                unknown += 1
 
         all_unks = self.unknown_machine.list_unknowns()
         open_unk = sum(1 for u in all_unks if u["status"] != "RESOLVED")
@@ -3163,25 +3362,26 @@ class FactExtractor:
                 )
         elif prov == ProvenanceLevel.REA_VERIFIED:
             if evidence_id is not None:
-                if self.evidence_store is not None:
-                    ev_ok, ev_rec, is_stale, err_msg = (
-                        self._verify_promotion_evidence(evidence_id)
-                    )
-                    stale_detected = is_stale
-                    if ev_rec is not None:
-                        ev_records_for_g3 = [ev_rec]
-                    if ev_ok:
-                        promoted_by_rea = True
-                        allowed = True
-                    else:
-                        allowed = False
-                        taint_violated = True
-                        block_reason = err_msg
-                else:
-                    allowed = True
+                ev_ok, ev_rec, is_stale, err_msg = (
+                    self._verify_promotion_evidence(evidence_id)
+                )
+                stale_detected = is_stale
+                if ev_rec is not None:
+                    ev_records_for_g3 = [ev_rec]
+                if ev_ok:
                     promoted_by_rea = True
+                    allowed = True
+                else:
+                    allowed = False
+                    taint_violated = True
+                    block_reason = err_msg
             else:
-                allowed = True
+                allowed = False
+                taint_violated = True
+                block_reason = (
+                    "Provenance 'rea_verified' requires a verified "
+                    "cryptographic evidence_id (ev_<sha256>)."
+                )
         else:
             # ProvenanceLevel.USER_DIRECT
             if evidence_id is not None and self.evidence_store is not None:
@@ -3211,7 +3411,9 @@ class FactExtractor:
                 else None
             ),
             evidence_records=ev_records_for_g3,
-            require_evidence=bool(promoted_by_rea),
+            require_evidence=bool(
+                promoted_by_rea or prov == ProvenanceLevel.REA_VERIFIED
+            ),
             empirical_claim=bool(
                 promoted_by_rea
                 or (ev_records_for_g3 is not None and not user_confirmed)

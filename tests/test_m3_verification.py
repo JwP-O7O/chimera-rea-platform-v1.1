@@ -11,6 +11,8 @@ import gc
 import hashlib
 import json
 import os
+import random
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -3282,6 +3284,807 @@ class TestM3Layer4Verification(unittest.TestCase):
                         evidence_id=ev.evidence_id,
                     )
                     self.assertFalse(fx_res["stored"])
+
+    # ------------------------------------------------------------------
+    # Group 8: Iteration 5 Remediations (C1 State-Machine Recovery,
+    # C2 REA_VERIFIED Quarantine Enforcement, C3 OOB Key Deletion & Coverage)
+    # ------------------------------------------------------------------
+
+    def test_iter5_c1a_drifted_bound_symlink_rebaseline_and_negative_guards(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            elf = root / "target.elf"
+            other_elf = root / "other.elf"
+            retarget_elf = root / "retarget_v2.elf"
+            sym = root / "sym.elf"
+            sym_retarget = root / "sym_retarget.elf"
+            sh_real = os.path.realpath("/data/data/com.termux/files/usr/bin/sh")
+            shutil.copyfile(sh_real, elf)
+            other_elf.write_bytes(b"\x7fELF-different-binary")
+            retarget_elf.write_bytes(b"\x7fELF-retargeted-v2-binary")
+            sym.symlink_to(elf)
+            sym_retarget.symlink_to(elf)
+            v1_sha = hashlib.sha256(elf.read_bytes()).hexdigest()
+
+            with (
+                EvidenceStore(root / "c1a.db") as store,
+                ObligationLedger(store) as ledger,
+            ):
+                obl = ledger.build_obligation(
+                    "target.elf",
+                    "ELF notes match current binary image",
+                    required_authority="shipped-artifact",
+                    artifact_path=elf,
+                )
+                oid = obl["obligation_id"]
+                ev1 = store.record_evidence(
+                    {"v": 1}, authority="shipped-artifact", subject_path=sym
+                )
+                ledger.attach_evidence(oid, [ev1.evidence_id])
+                d_v1, u_v1, verd_v1 = ledger.verify_reconstruction(oid)
+                self.assertEqual(d_v1["status"], "VERIFIED")
+                self.assertIsNone(u_v1)
+                self.assertTrue(verd_v1.passed)
+
+                # Drift target.elf on disk -> transitions to UNKNOWN (stale_artifact)
+                with elf.open("ab") as fh:
+                    fh.write(b"\x00")
+                v2_sha = hashlib.sha256(elf.read_bytes()).hexdigest()
+                self.assertNotEqual(v1_sha, v2_sha)
+
+                d_stale, u_stale, verd_stale = ledger.verify_reconstruction(oid)
+                self.assertEqual(d_stale["status"], "UNKNOWN")
+                assert u_stale is not None
+                uid = u_stale["unknown_id"]
+                self.assertEqual(u_stale["reason"], "stale_artifact")
+                self.assertFalse(verd_stale.passed)
+
+                # Negative guards: none of these may re-baseline or resolve oid
+                ev_inf = store.record_evidence(
+                    {"guess": 2},
+                    authority="analyst-inference",
+                    confidence="inferred",
+                    subject_path=sym,
+                )
+                ev_low = store.record_evidence(
+                    {"ext": 2},
+                    authority="external-service",
+                    subject_path=sym,
+                )
+                ev_unbound = store.record_evidence(
+                    {"unbound": 2}, authority="shipped-artifact"
+                )
+                ev_other = store.record_evidence(
+                    {"other": 2},
+                    authority="shipped-artifact",
+                    subject_path=other_elf,
+                )
+                ev_contra = store.record_evidence(
+                    {"contra": 2},
+                    authority="shipped-artifact",
+                    subject_path=sym,
+                    metadata={"contradiction": True},
+                )
+                ev_tf = store.record_evidence(
+                    {"tf": 2},
+                    authority="shipped-artifact",
+                    subject_path=sym,
+                    metadata={"tool_failure": True},
+                )
+
+                for bad_ev in (
+                    ev_inf,
+                    ev_low,
+                    ev_unbound,
+                    ev_other,
+                    ev_contra,
+                    ev_tf,
+                ):
+                    r_neg = ledger.resolve_unknown(uid, bad_ev.evidence_id)
+                    self.assertEqual(r_neg["status"], "OPEN")
+                    cur_obl = ledger.get_obligation(oid)
+                    assert cur_obl is not None
+                    self.assertEqual(cur_obl["status"], "UNKNOWN")
+                    self.assertEqual(cur_obl["artifact_sha256"], v1_sha)
+
+                ledger.mark_probing(uid)
+                r_prob = ledger.resolve_unknown(uid, ev_unbound.evidence_id)
+                self.assertEqual(r_prob["status"], "PROBING")
+
+                # Genuine fresh REA bundle on sym resolves uid and re-baselines oid to v2_sha
+                ev2 = store.record_evidence(
+                    {"v": 2}, authority="shipped-artifact", subject_path=sym
+                )
+                r_ok = ledger.resolve_unknown(uid, ev2.evidence_id)
+                self.assertEqual(r_ok["status"], "RESOLVED")
+                self.assertEqual(r_ok["resolved_by_evidence"], ev2.evidence_id)
+                obl_after = ledger.get_obligation(oid)
+                assert obl_after is not None
+                self.assertEqual(obl_after["status"], "VERIFIED")
+                self.assertEqual(obl_after["artifact_sha256"], v2_sha)
+
+                # Symlink retargeting re-baseline + file-to-dir swap rejection
+                obl_sym = ledger.build_obligation(
+                    "sym.retarget",
+                    "Symlink target matches verified binary",
+                    artifact_path=sym_retarget,
+                )
+                oid_sym = obl_sym["obligation_id"]
+                ledger.attach_evidence(oid_sym, [ev2.evidence_id])
+                self.assertEqual(
+                    ledger.verify_reconstruction(oid_sym)[0]["status"],
+                    "VERIFIED",
+                )
+                sym_retarget.unlink()
+                sym_retarget.symlink_to(retarget_elf)
+                _, u_ret, _ = ledger.verify_reconstruction(oid_sym)
+                assert u_ret is not None
+                ev_ret = store.record_evidence(
+                    {"retarget": True},
+                    authority="shipped-artifact",
+                    subject_path=sym_retarget,
+                )
+                r_ret = ledger.resolve_unknown(
+                    u_ret["unknown_id"], ev_ret.evidence_id
+                )
+                self.assertEqual(r_ret["status"], "RESOLVED")
+                self.assertTrue(
+                    ledger.evaluate_reconstruction_coverage()["complete"]
+                )
+
+                # File-to-directory swap must NEVER re-baseline a file-bound obligation
+                swap_file = root / "swap_target.bin"
+                swap_file.write_bytes(b"regular-file-v1")
+                obl_swap = ledger.build_obligation(
+                    "swap.file", "must remain regular file", artifact_path=swap_file
+                )
+                ev_swap_v1 = store.record_evidence(
+                    "swap_v1", authority="shipped-artifact", subject_path=swap_file
+                )
+                ledger.attach_evidence(
+                    obl_swap["obligation_id"], [ev_swap_v1.evidence_id]
+                )
+                self.assertEqual(
+                    ledger.verify_reconstruction(obl_swap["obligation_id"])[0][
+                        "status"
+                    ],
+                    "VERIFIED",
+                )
+                swap_file.unlink()
+                swap_file.mkdir()
+                _, u_swap, _ = ledger.verify_reconstruction(
+                    obl_swap["obligation_id"]
+                )
+                assert u_swap is not None
+                ev_swap_dir = store.record_evidence(
+                    "swap_dir", authority="shipped-artifact", subject_path=swap_file
+                )
+                r_swap = ledger.resolve_unknown(
+                    u_swap["unknown_id"], ev_swap_dir.evidence_id
+                )
+                self.assertEqual(r_swap["status"], "OPEN")
+                self.assertFalse(
+                    ledger.evaluate_reconstruction_coverage()["complete"]
+                )
+
+    def test_iter5_c1b_non_poisoning_recovery_across_tool_failure_missing_stale_and_contradiction(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "c1b.db"
+            unbound_art = root / "unbound_sub.bin"
+            unbound_art.write_bytes(b"sub-v1")
+
+            with EvidenceStore(db_path) as s_seed:
+                ev_to_corrupt = s_seed.record_evidence(
+                    "corrupt_me", authority="shipped-artifact"
+                )
+            with contextlib.closing(sqlite3.connect(str(db_path))) as conn, conn:
+                conn.execute(
+                    "UPDATE evidence_bundles SET payload_blob = ? WHERE evidence_id = ?",
+                    (sqlite3.Binary(b"tampered!"), ev_to_corrupt.evidence_id),
+                )
+
+            with (
+                EvidenceStore(db_path) as store,
+                ObligationLedger(store) as ledger,
+            ):
+                # 1. tool_failure -> PROBING -> RESOLVED
+                o_tf = ledger.build_obligation("pie.check", "PIE enabled")
+                ev_tf = store.record_evidence(
+                    "exit 137",
+                    authority="shipped-artifact",
+                    metadata={"tool_failure": True},
+                )
+                ledger.attach_evidence(o_tf["obligation_id"], [ev_tf.evidence_id])
+                _, u_tf, _ = ledger.verify_reconstruction(o_tf["obligation_id"])
+                assert u_tf is not None
+                self.assertEqual(u_tf["reason"], "tool_failure")
+                ledger.mark_probing(u_tf["unknown_id"])
+                ev_pie_ok = store.record_evidence(
+                    {"pie": True}, authority="shipped-artifact"
+                )
+                r_tf = ledger.resolve_unknown(
+                    u_tf["unknown_id"], ev_pie_ok.evidence_id
+                )
+                self.assertEqual(r_tf["status"], "RESOLVED")
+                self.assertEqual(
+                    ledger.get_obligation(o_tf["obligation_id"])["status"],  # type: ignore[index]
+                    "VERIFIED",
+                )
+
+                # 2. Dangling missing_evidence + OOB-corrupted historical bundle -> PROBING -> RESOLVED
+                o_miss = ledger.build_obligation("relro.check", "FULL RELRO")
+                dangling_id = "ev_" + ("f" * 64)
+                ledger.attach_evidence(
+                    o_miss["obligation_id"],
+                    [dangling_id, ev_to_corrupt.evidence_id],
+                )
+                _, u_miss, _ = ledger.verify_reconstruction(
+                    o_miss["obligation_id"]
+                )
+                assert u_miss is not None
+                self.assertEqual(u_miss["reason"], "missing_evidence")
+                ledger.mark_probing(u_miss["unknown_id"])
+                ev_relro_ok = store.record_evidence(
+                    {"relro": "full"}, authority="shipped-artifact"
+                )
+                r_miss = ledger.resolve_unknown(
+                    u_miss["unknown_id"], ev_relro_ok.evidence_id
+                )
+                self.assertEqual(r_miss["status"], "RESOLVED")
+                self.assertEqual(
+                    ledger.get_obligation(o_miss["obligation_id"])["status"],  # type: ignore[index]
+                    "VERIFIED",
+                )
+
+                # 3. Unbound obligation with subject-bound stale_artifact: unbound note rejected, fresh subject resolves
+                o_sub = ledger.build_obligation("sub.hash", "subject fresh")
+                ev_sub1 = store.record_evidence(
+                    "scan_v1",
+                    authority="shipped-artifact",
+                    subject_path=unbound_art,
+                )
+                ledger.attach_evidence(o_sub["obligation_id"], [ev_sub1.evidence_id])
+                self.assertEqual(
+                    ledger.verify_reconstruction(o_sub["obligation_id"])[0][
+                        "status"
+                    ],
+                    "VERIFIED",
+                )
+                unbound_art.write_bytes(b"sub-v2-mutated")
+                _, u_sub, _ = ledger.verify_reconstruction(o_sub["obligation_id"])
+                assert u_sub is not None
+                self.assertEqual(u_sub["reason"], "stale_artifact")
+                ledger.mark_probing(u_sub["unknown_id"])
+                ev_unbound_note = store.record_evidence(
+                    "unbound note cannot mask stale subject",
+                    authority="shipped-artifact",
+                )
+                r_sub_bad = ledger.resolve_unknown(
+                    u_sub["unknown_id"], ev_unbound_note.evidence_id
+                )
+                self.assertEqual(r_sub_bad["status"], "PROBING")
+                ev_sub2 = store.record_evidence(
+                    "scan_v2",
+                    authority="shipped-artifact",
+                    subject_path=unbound_art,
+                )
+                r_sub_ok = ledger.resolve_unknown(
+                    u_sub["unknown_id"], ev_sub2.evidence_id
+                )
+                self.assertEqual(r_sub_ok["status"], "RESOLVED")
+
+                # 4. contradiction demotion -> sticky idempotency -> auditor resolution -> second contradiction
+                o_con = ledger.build_obligation("nx.audit", "NX bit verified")
+                ev_c_good1 = store.record_evidence(
+                    "nx=true initial", authority="shipped-artifact"
+                )
+                ledger.attach_evidence(
+                    o_con["obligation_id"], [ev_c_good1.evidence_id]
+                )
+                self.assertEqual(
+                    ledger.verify_reconstruction(o_con["obligation_id"])[0][
+                        "status"
+                    ],
+                    "VERIFIED",
+                )
+                ev_contra1 = store.record_evidence(
+                    "conflicting nx=false",
+                    authority="shipped-artifact",
+                    metadata={"contradiction": True},
+                )
+                ledger.attach_evidence(
+                    o_con["obligation_id"], [ev_contra1.evidence_id]
+                )
+                d_c1, u_c1, v_c1 = ledger.verify_reconstruction(
+                    o_con["obligation_id"]
+                )
+                self.assertEqual(d_c1["status"], "UNKNOWN")
+                assert u_c1 is not None
+                self.assertEqual(u_c1["reason"], "contradiction")
+                self.assertTrue(v_c1.details["contradiction_detected"])
+
+                # Sticky contradiction flag survives idempotent re-recording with False
+                store.record_evidence(
+                    "conflicting nx=false",
+                    authority="shipped-artifact",
+                    metadata={"contradiction": False},
+                )
+                self.assertEqual(
+                    ledger.verify_reconstruction(o_con["obligation_id"])[0][
+                        "status"
+                    ],
+                    "UNKNOWN",
+                )
+
+                ledger.mark_probing(u_c1["unknown_id"])
+                ev_c_inf = store.record_evidence(
+                    "auditor guess", authority="analyst-inference"
+                )
+                self.assertEqual(
+                    ledger.resolve_unknown(
+                        u_c1["unknown_id"], ev_c_inf.evidence_id
+                    )["status"],
+                    "PROBING",
+                )
+                ev_auditor1 = store.record_evidence(
+                    "auditor ground-truth nx=true", authority="shipped-artifact"
+                )
+                r_c1 = ledger.resolve_unknown(
+                    u_c1["unknown_id"], ev_auditor1.evidence_id
+                )
+                self.assertEqual(r_c1["status"], "RESOLVED")
+                self.assertEqual(
+                    ledger.get_obligation(o_con["obligation_id"])["status"],  # type: ignore[index]
+                    "VERIFIED",
+                )
+
+                # Subsequent new contradiction still demotes back to UNKNOWN, then resolves cleanly
+                ev_contra2 = store.record_evidence(
+                    "second conflict",
+                    authority="shipped-artifact",
+                    metadata={"contradiction": True},
+                )
+                ledger.attach_evidence(
+                    o_con["obligation_id"], [ev_contra2.evidence_id]
+                )
+                _, u_c2, _ = ledger.verify_reconstruction(o_con["obligation_id"])
+                assert u_c2 is not None
+                self.assertEqual(u_c2["reason"], "contradiction")
+                ev_auditor2 = store.record_evidence(
+                    "auditor final ground-truth", authority="shipped-artifact"
+                )
+                self.assertEqual(
+                    ledger.resolve_unknown(
+                        u_c2["unknown_id"], ev_auditor2.evidence_id
+                    )["status"],
+                    "RESOLVED",
+                )
+                self.assertTrue(
+                    ledger.evaluate_reconstruction_coverage()["complete"]
+                )
+
+    def test_iter5_c1c_deterministic_randomized_state_machine_differential_oracle(
+        self,
+    ) -> None:
+        resolved_promotions = 0
+        fail_closed_blocks = 0
+        for seed in (20261117, 1337):
+            rng = random.Random(seed)
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                files = [root / f"art_{i}.bin" for i in range(3)]
+                for idx, fp in enumerate(files):
+                    fp.write_bytes(f"seed-{seed}-init-{idx}".encode("utf-8"))
+
+                with (
+                    EvidenceStore(":memory:") as store,
+                    ObligationLedger(store) as ledger,
+                ):
+                    obls: list[tuple[str, bool, Optional[Path], str]] = []
+                    for i in range(6):
+                        is_bound = i % 2 == 0
+                        req = (
+                            "shipped-artifact"
+                            if i % 3 != 2
+                            else "controlled-replay"
+                        )
+                        target_fp = files[i % 3] if is_bound else None
+                        o = ledger.build_obligation(
+                            f"b.{seed}.{i}",
+                            f"claim {i}",
+                            required_authority=req,
+                            artifact_path=target_fp,
+                        )
+                        obls.append((o["obligation_id"], is_bound, target_fp, req))
+
+                    for step in range(120):
+                        oid, is_bound, target_fp, req = rng.choice(obls)
+                        action = rng.randrange(6)
+                        if action == 0 and target_fp is not None:
+                            target_fp.write_bytes(
+                                f"mut-{seed}-{step}".encode("utf-8")
+                            )
+                            d_m, _, _ = ledger.verify_reconstruction(oid)
+                            self.assertIn(
+                                d_m["status"], ("UNKNOWN", "VERIFIED")
+                            )
+                        elif action == 1:
+                            bad_kind = rng.choice(
+                                ("inf", "tf", "contra", "dangling")
+                            )
+                            if bad_kind == "dangling":
+                                ledger.attach_evidence(
+                                    oid, [f"ev_{step:064x}"]
+                                )
+                            elif bad_kind == "inf":
+                                ev_b = store.record_evidence(
+                                    f"inf-{seed}-{step}",
+                                    authority="analyst-inference",
+                                    subject_path=target_fp,
+                                )
+                                ledger.attach_evidence(oid, [ev_b.evidence_id])
+                            elif bad_kind == "tf":
+                                ev_b = store.record_evidence(
+                                    f"tf-{seed}-{step}",
+                                    authority="shipped-artifact",
+                                    subject_path=target_fp,
+                                    metadata={"tool_failure": True},
+                                )
+                                ledger.attach_evidence(oid, [ev_b.evidence_id])
+                            else:
+                                ev_b = store.record_evidence(
+                                    f"con-{seed}-{step}",
+                                    authority="shipped-artifact",
+                                    subject_path=target_fp,
+                                    metadata={"contradiction": True},
+                                )
+                                ledger.attach_evidence(oid, [ev_b.evidence_id])
+                                d_c, _, _ = ledger.verify_reconstruction(oid)
+                                self.assertEqual(d_c["status"], "UNKNOWN")
+                            fail_closed_blocks += 1
+                        elif action in (2, 3):
+                            open_u = [
+                                u
+                                for u in ledger.list_unknowns(obligation_id=oid)
+                                if u["status"] != "RESOLVED"
+                            ]
+                            if open_u:
+                                u_target = open_u[0]
+                                if u_target["status"] == "OPEN" and step % 2 == 0:
+                                    ledger.mark_probing(u_target["unknown_id"])
+                                ev_good = store.record_evidence(
+                                    {"step": step, "seed": seed},
+                                    authority="shipped-artifact",
+                                    subject_path=(
+                                        target_fp
+                                        if is_bound
+                                        else (files[0] if step % 3 == 0 else None)
+                                    ),
+                                )
+                                # Check if unbound obligation previously had subject-bound evidence
+                                cur_o = ledger.get_obligation(oid)
+                                assert cur_o is not None
+                                had_sub = any(
+                                    (
+                                        store.get_evidence(eid) is not None
+                                        and store.get_evidence(eid).subject_path is not None  # type: ignore[union-attr]
+                                    )
+                                    for eid in cur_o["supporting_evidence"]
+                                )
+                                if not is_bound and had_sub and ev_good.subject_path is None:
+                                    ev_good = store.record_evidence(
+                                        {"step": step, "seed": seed, "sub": True},
+                                        authority="shipped-artifact",
+                                        subject_path=files[0],
+                                    )
+                                r_u = ledger.resolve_unknown(
+                                    u_target["unknown_id"], ev_good.evidence_id
+                                )
+                                self.assertEqual(r_u["status"], "RESOLVED")
+                                after_o = ledger.get_obligation(oid)
+                                assert after_o is not None
+                                self.assertEqual(after_o["status"], "VERIFIED")
+                                resolved_promotions += 1
+                        elif action == 4:
+                            open_u = [
+                                u
+                                for u in ledger.list_unknowns(obligation_id=oid)
+                                if u["status"] != "RESOLVED"
+                            ]
+                            if open_u:
+                                ev_weak = store.record_evidence(
+                                    f"weak-{seed}-{step}",
+                                    authority="analyst-inference",
+                                    subject_path=target_fp,
+                                )
+                                r_w = ledger.resolve_unknown(
+                                    open_u[0]["unknown_id"], ev_weak.evidence_id
+                                )
+                                # Weak inference alone cannot resolve unless prior qualifying evidence is already fresh
+                                cur_o = ledger.get_obligation(oid)
+                                assert cur_o is not None
+                                if cur_o["status"] == "UNKNOWN":
+                                    self.assertIn(
+                                        r_w["status"], ("OPEN", "PROBING")
+                                    )
+                                fail_closed_blocks += 1
+                        else:
+                            ledger.verify_reconstruction(oid)
+
+                    # Final sweep: every obligation in the ledger must be cleanly recoverable to complete=True
+                    for oid, is_bound, target_fp, _ in obls:
+                        d_now, u_now, _ = ledger.verify_reconstruction(oid)
+                        if d_now["status"] != "VERIFIED":
+                            assert u_now is not None
+                            ev_final = store.record_evidence(
+                                {"final_resolve": oid, "seed": seed},
+                                authority="shipped-artifact",
+                                subject_path=target_fp if is_bound else files[0],
+                            )
+                            res_f = ledger.resolve_unknown(
+                                u_now["unknown_id"], ev_final.evidence_id
+                            )
+                            self.assertEqual(res_f["status"], "RESOLVED")
+                    cov = ledger.evaluate_reconstruction_coverage()
+                    self.assertTrue(cov["complete"])
+                    self.assertEqual(cov["coverage_ratio"], 1.0)
+
+        self.assertGreater(resolved_promotions, 10)
+        self.assertGreater(fail_closed_blocks, 10)
+
+    def test_iter5_c2_fact_extractor_blocks_unauthenticated_rea_verified_without_evidence_id_or_store(
+        self,
+    ) -> None:
+        with (
+            EvidenceStore(":memory:") as store,
+            AuditChainLogger(":memory:") as audit,
+            FactExtractor(":memory:", audit, evidence_store=store) as fx,
+        ):
+            seed_res = fx.ingest_fact(
+                "api_url",
+                "https://trusted.internal",
+                ProvenanceLevel.USER_DIRECT,
+            )
+            self.assertTrue(seed_res["stored"])
+
+            forged_none = fx.ingest_fact(
+                "api_url",
+                "https://attacker.invalid",
+                ProvenanceLevel.REA_VERIFIED,
+                user_confirmed=False,
+                evidence_id=None,
+            )
+            self.assertFalse(forged_none["stored"])
+            self.assertFalse(forged_none["accepted"])
+            self.assertTrue(forged_none["quarantined"])
+            self.assertFalse(forged_none["gate_g3"]["passed"])
+
+            forged_uc = fx.ingest_fact(
+                "api_url",
+                "https://attacker-confirmed.invalid",
+                ProvenanceLevel.REA_VERIFIED,
+                user_confirmed=True,
+                evidence_id=None,
+            )
+            self.assertFalse(forged_uc["stored"])
+            self.assertTrue(forged_uc["quarantined"])
+
+            preserved = fx.get_fact("api_url")
+            assert preserved is not None
+            self.assertEqual(preserved["value"], "https://trusted.internal")
+            self.assertEqual(preserved["provenance"], "user_direct")
+
+            ev_authentic = store.record_evidence(
+                {"endpoint": "https://rea.verified.internal"},
+                authority="shipped-artifact",
+            )
+            ok_rea = fx.ingest_fact(
+                "api_url",
+                "https://rea.verified.internal",
+                ProvenanceLevel.REA_VERIFIED,
+                evidence_id=ev_authentic.evidence_id,
+            )
+            self.assertTrue(ok_rea["stored"])
+            self.assertTrue(ok_rea["promoted_by_rea"])
+            self.assertFalse(ok_rea["quarantined"])
+            self.assertEqual(audit.verify_chain(), (True, 4, None))
+
+        with (
+            AuditChainLogger(":memory:") as audit_ns,
+            FactExtractor(":memory:", audit_ns, evidence_store=None) as fx_ns,
+        ):
+            ns_with_id = fx_ns.ingest_fact(
+                "k1",
+                "v1",
+                ProvenanceLevel.REA_VERIFIED,
+                evidence_id="ev_" + ("a" * 64),
+            )
+            ns_without_id = fx_ns.ingest_fact(
+                "k2",
+                "v2",
+                ProvenanceLevel.REA_VERIFIED,
+                evidence_id=None,
+            )
+            self.assertFalse(ns_with_id["stored"])
+            self.assertTrue(ns_with_id["quarantined"])
+            self.assertIn("EvidenceStore", ns_with_id["reason"])
+            self.assertFalse(ns_without_id["stored"])
+            self.assertTrue(ns_without_id["quarantined"])
+            self.assertEqual(fx_ns.count_facts(), 0)
+
+    def test_iter5_c3_oob_sqlite_deleted_reserved_keys_and_forged_obligations_fail_closed(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            a_bin = root / "a.bin"
+            b_bin = root / "b.bin"
+            link = root / "link.bin"
+            d_swap = root / "d_swap"
+            a_bin.write_bytes(b"SAME")
+            b_bin.write_bytes(b"SAME")
+            link.symlink_to(a_bin)
+            d_swap.mkdir()
+            c3_db = root / "c3.db"
+
+            with EvidenceStore(c3_db) as s1, ObligationLedger(s1) as l1:
+                ev_link = s1.record_evidence(
+                    "rep", authority="shipped-artifact", subject_path=link
+                )
+                ev_dir = s1.record_evidence(
+                    "dir_rep", authority="shipped-artifact", subject_path=d_swap
+                )
+                obl_link = l1.build_obligation(
+                    "b.sym", "c.sym", artifact_path=link
+                )
+                oid_link = obl_link["obligation_id"]
+                l1.attach_evidence(oid_link, [ev_link.evidence_id])
+                self.assertEqual(
+                    l1.verify_reconstruction(oid_link)[0]["status"], "VERIFIED"
+                )
+                obl_forged = l1.build_obligation("b.forged", "c.forged")
+                oid_forged = obl_forged["obligation_id"]
+                obl_malformed = l1.build_obligation("b.mal", "c.mal")
+                oid_malformed = obl_malformed["obligation_id"]
+
+            # Retarget symlink link -> b.bin and swap directory d_swap -> regular file
+            link.unlink()
+            link.symlink_to(b_bin)
+            d_swap.rmdir()
+            d_swap.write_bytes(b"NOW_A_REGULAR_FILE")
+            forged_file_sha = hashlib.sha256(b"NOW_A_REGULAR_FILE").hexdigest()
+
+            with contextlib.closing(sqlite3.connect(str(c3_db))) as conn, conn:
+                m_link = json.loads(
+                    conn.execute(
+                        "SELECT metadata_json FROM evidence_bundles WHERE evidence_id = ?",
+                        (ev_link.evidence_id,),
+                    ).fetchone()[0]
+                )
+                m_link.pop("tracked_abspath", None)
+                conn.execute(
+                    "UPDATE evidence_bundles SET metadata_json = ? WHERE evidence_id = ?",
+                    (canonical_json_bytes(m_link).decode("utf-8"), ev_link.evidence_id),
+                )
+                m_dir = json.loads(
+                    conn.execute(
+                        "SELECT metadata_json FROM evidence_bundles WHERE evidence_id = ?",
+                        (ev_dir.evidence_id,),
+                    ).fetchone()[0]
+                )
+                m_dir.pop("subject_kind", None)
+                m_dir["subject_sha256"] = forged_file_sha
+                conn.execute(
+                    "UPDATE evidence_bundles SET metadata_json = ? WHERE evidence_id = ?",
+                    (canonical_json_bytes(m_dir).decode("utf-8"), ev_dir.evidence_id),
+                )
+                conn.execute(
+                    "UPDATE obligations SET tracked_abspath = NULL WHERE obligation_id = ?",
+                    (oid_link,),
+                )
+                conn.execute(
+                    "UPDATE obligations SET status = 'VERIFIED' WHERE obligation_id = ?",
+                    (oid_forged,),
+                )
+                conn.execute(
+                    "UPDATE obligations SET supporting_evidence_json = ? WHERE obligation_id = ?",
+                    ('["NOT_AN_EV_ID"]', oid_malformed),
+                )
+
+            with (
+                EvidenceStore(c3_db) as s2,
+                ObligationLedger(s2) as l2,
+                AuditChainLogger(":memory:") as audit,
+                FactExtractor(":memory:", audit, evidence_store=s2) as fx,
+            ):
+                rec_link = s2.get_evidence(ev_link.evidence_id)
+                rec_dir = s2.get_evidence(ev_dir.evidence_id)
+                assert rec_link is not None and rec_dir is not None
+                self.assertFalse(_is_evidence_subject_fresh(rec_link))
+                self.assertFalse(_is_evidence_subject_fresh(rec_dir))
+
+                cov_oob = l2.evaluate_reconstruction_coverage()
+                self.assertFalse(cov_oob["complete"])
+                self.assertEqual(cov_oob["verified"], 0)
+                forged_fetched = l2.get_obligation(oid_forged)
+                assert forged_fetched is not None
+                self.assertEqual(forged_fetched["status"], "UNKNOWN")
+
+                d_link, u_link, v_link = l2.verify_reconstruction(oid_link)
+                self.assertEqual(d_link["status"], "UNKNOWN")
+                assert u_link is not None
+                self.assertEqual(u_link["reason"], "stale_artifact")
+                self.assertFalse(v_link.passed)
+
+                fx_link = fx.ingest_fact(
+                    "sym_fact",
+                    "v",
+                    ProvenanceLevel.REA_VERIFIED,
+                    evidence_id=ev_link.evidence_id,
+                )
+                self.assertFalse(fx_link["stored"])
+                self.assertTrue(fx_link["quarantined"])
+
+                d_mal, u_mal, v_mal = l2.verify_reconstruction(oid_malformed)
+                self.assertEqual(d_mal["status"], "UNKNOWN")
+                assert u_mal is not None
+                self.assertEqual(u_mal["reason"], "missing_evidence")
+                self.assertEqual(d_mal["supporting_evidence"], [])
+                self.assertFalse(v_mal.passed)
+
+            # Verify OOB missing subject_realpath also fails closed
+            with contextlib.closing(sqlite3.connect(str(c3_db))) as conn, conn:
+                conn.execute(
+                    "UPDATE evidence_bundles SET metadata_json = ? WHERE evidence_id = ?",
+                    (
+                        canonical_json_bytes(
+                            {
+                                "tracked_abspath": str(a_bin),
+                                "subject_kind": "file",
+                                "subject_sha256": hashlib.sha256(b"SAME").hexdigest(),
+                            }
+                        ).decode("utf-8"),
+                        ev_link.evidence_id,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE obligations SET supporting_evidence_json = '{bad_json' WHERE obligation_id = ?",
+                    (oid_malformed,),
+                )
+            with EvidenceStore(c3_db) as s3, ObligationLedger(s3) as l3:
+                rec_no_real = s3.get_evidence(ev_link.evidence_id)
+                assert rec_no_real is not None
+                self.assertFalse(_is_evidence_subject_fresh(rec_no_real))
+                d_bad_json, u_bad_json, _ = l3.verify_reconstruction(
+                    oid_malformed
+                )
+                self.assertEqual(d_bad_json["status"], "UNKNOWN")
+                assert u_bad_json is not None
+                self.assertEqual(u_bad_json["reason"], "missing_evidence")
+
+        # Verify AST zero-repr / zero-conversion invariant on layer4_verification.py
+        l4_tree = ast.parse(
+            LAYER4_FILE.read_text(encoding="utf-8"), filename=str(LAYER4_FILE)
+        )
+        fmt_convs = [
+            n
+            for n in ast.walk(l4_tree)
+            if isinstance(n, ast.FormattedValue) and n.conversion != -1
+        ]
+        bare_repr_calls = [
+            n
+            for n in ast.walk(l4_tree)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id in ("repr", "ascii")
+        ]
+        self.assertEqual(fmt_convs, [])
+        self.assertEqual(bare_repr_calls, [])
 
     def test_suite_self_audit_45_plus_tests_no_bypasses_no_except_handlers(
         self,
