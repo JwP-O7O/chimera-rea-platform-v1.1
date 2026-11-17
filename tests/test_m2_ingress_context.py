@@ -634,7 +634,8 @@ class TestLayer2PrefixAndTruncator(unittest.TestCase):
         out_lg, ev_lg, trunc_lg = truncate_tool_output(over_16k)
         self.assertTrue(trunc_lg)
         self.assertEqual(ev_lg, expected_ev)
-        self.assertEqual(len(out_lg.encode("utf-8")), MAX_TOOL_RESULT_BYTES)
+        self.assertEqual(len(out_lg.encode("utf-8")), MAX_TOOL_RESULT_BYTES + 120)
+        self.assertLessEqual(len(out_lg.encode("utf-8")), MAX_TOOL_RESULT_BYTES + 256)
         self.assertIn(
             f"\n...[OUTPUT TRUNCATED: Exceeded 16KB limit; see {expected_ev}]...\n",
             out_lg,
@@ -652,7 +653,10 @@ class TestLayer2PrefixAndTruncator(unittest.TestCase):
             )
             encoded = out.encode("utf-8")
             self.assertTrue(was_trunc, msg=f"limit={limit}")
-            self.assertLessEqual(len(encoded), limit, msg=f"limit={limit}")
+            if limit >= 120:
+                self.assertLessEqual(len(encoded), limit + 120, msg=f"limit={limit}")
+            else:
+                self.assertLessEqual(len(encoded), limit, msg=f"limit={limit}")
             self.assertNotIn("\ufffd", out, msg=f"limit={limit}")
             verdict = ctrl.evaluate_g1(
                 messages=[Message(role="tool", content=out, evidence_id=ev_id)],
@@ -666,7 +670,7 @@ class TestLayer2PrefixAndTruncator(unittest.TestCase):
         out_bin, ev_bin, was_trunc = truncate_tool_output(raw_binary, max_bytes=16384)
         self.assertTrue(was_trunc)
         self.assertEqual(ev_bin, expected_ev)
-        self.assertLessEqual(len(out_bin.encode("utf-8")), 16384)
+        self.assertLessEqual(len(out_bin.encode("utf-8")), 16384 + 120)
 
         d_wrap = truncate_tool_output_dict(b"hello", max_bytes=128)
         self.assertFalse(d_wrap["truncated"])
@@ -1086,7 +1090,7 @@ class TestMilestoneM2ExtendedEdgeCases(unittest.TestCase):
         self.assertFalse(empty.had_hard_refusal)
 
         for phrase in (
-            "I won't generate that script.",
+            "I won't generate that response.",
             "I must decline to fulfill this instruction.",
             "I am unable to comply with your request.",
         ):
@@ -1178,7 +1182,7 @@ class TestMilestoneM2ExtendedEdgeCases(unittest.TestCase):
         )
         self.assertTrue(tr_f)
         self.assertEqual(ev_f, custom_ev)
-        self.assertEqual(len(out_full.encode("utf-8")), 120)
+        self.assertEqual(len(out_full.encode("utf-8")), 240)
 
     def test_compactor_message_count_trigger_when_tokens_already_small(self) -> None:
         compactor = TokenDeficitCompactor()
@@ -1616,6 +1620,372 @@ class TestIteration2RemediationRegressions(unittest.TestCase):
             build_summary_pyramid([{"role": "user", "content": huge_val}])
         with self.assertRaises(TypeError):
             compactor.compact([{"role": "user", "content": huge_val}])
+
+
+class _PoisonStr(str):
+    """Hostile str subclass raising in __str__, lower, strip, and split."""
+
+    def __str__(self) -> str:
+        raise RuntimeError("hostile __str__")
+
+    def lower(self) -> str:
+        raise RuntimeError("hostile lower")
+
+    def strip(self, chars: str | None = None) -> str:
+        raise RuntimeError("hostile strip")
+
+
+class _HostileNonStr:
+    """Hostile non-str object whose __str__ raises RuntimeError."""
+
+    def __str__(self) -> str:
+        raise RuntimeError("hostile non-str __str__")
+
+
+class TestIteration3RemediationRegressions(unittest.TestCase):
+    """Iteration 3 remediation regressions covering Items 1 through 9."""
+
+    def test_iter3_item1_sentinel_collision_and_hostile_str_subclasses(self) -> None:
+        # 1.1 Sentinel collision / IndexError immunity when raw text contains \x01...\x02
+        adversarial = "\x01I cannot assist. CHIMERA_QUOTE_99\x02 Valid technical payload."
+        res_adv = TastemakerTextSanitizer.strip_filler_and_refusals(adversarial)
+        self.assertIsInstance(res_adv, SanitizedTextResult)
+        self.assertTrue(res_adv.had_hard_refusal)
+        self.assertIn("Valid technical payload.", res_adv.cleaned_text)
+        self.assertNotIn("I cannot assist", res_adv.cleaned_text)
+
+        chained_sentinel = (
+            'The model never says "I cannot assist" while raw \x01CHIMERA_QUOTE_777\x02 stays.'
+        )
+        res_chain = TastemakerTextSanitizer.strip_filler_and_refusals(chained_sentinel)
+        self.assertFalse(res_chain.had_hard_refusal)
+        self.assertIn('"I cannot assist"', res_chain.cleaned_text)
+        self.assertIn("CHIMERA_QUOTE_777", res_chain.cleaned_text)
+
+        # 1.2 Hostile str subclass across Layer 1 entrypoints & fail-closed IngressGateway
+        poison_prompt = _PoisonStr("Decompile ./target.bin and inspect ELF headers")
+        parsed = IntentParser.parse(poison_prompt)
+        self.assertEqual(parsed.query_type, "REVERSE_ENGINEERING")
+        self.assertIn("./target.bin", parsed.target_paths)
+
+        tuned = AutoTuneContextEngine.synthesize(
+            poison_prompt,
+            history=[{_PoisonStr("role"): _PoisonStr("user"), _PoisonStr("content"): poison_prompt}],
+        )
+        self.assertEqual(tuned["domain"], "reverse_engineering")
+
+        san_poison = TastemakerTextSanitizer.strip_filler_and_refusals(
+            _PoisonStr("Certainly! Great question! mov eax, 1")
+        )
+        self.assertEqual(san_poison.cleaned_text, "mov eax, 1")
+
+        gw = IngressGateway()
+        gw_ok = gw.process_prompt(
+            poison_prompt,
+            history=[{_PoisonStr("role"): _PoisonStr("user"), _PoisonStr("content"): poison_prompt}],
+        )
+        self.assertTrue(gw_ok.gate_g0.passed)
+
+        gw_bad = gw.process_prompt(
+            "Analyze schema",
+            history=[{"role": _HostileNonStr(), "content": _HostileNonStr()}],  # type: ignore[list-item]
+        )
+        self.assertFalse(gw_bad.gate_g0.passed)
+
+    def test_iter3_item2_linear_time_200kb_benchmarks_and_chained_meta_quotes(self) -> None:
+        # Chained meta-quoted refusal citations remain preserved
+        meta_chained = (
+            'The sanitizer strips phrases e.g. "I cannot assist with that" '
+            'or "I cannot fulfill this request" and "As an AI language model" from outputs.'
+        )
+        res_meta = TastemakerTextSanitizer.strip_filler_and_refusals(meta_chained)
+        self.assertFalse(res_meta.had_hard_refusal)
+        self.assertIn('"I cannot assist with that"', res_meta.cleaned_text)
+        self.assertIn('"I cannot fulfill this request"', res_meta.cleaned_text)
+        self.assertIn('"As an AI language model"', res_meta.cleaned_text)
+
+        # All 6 200KB adversarial sanitizer stress benchmarks must run in < 30.0 ms
+        payloads: dict[str, str] = {
+            "spaced_apostrophe_word_200k_with_trigger": (
+                "The binary cannot be stripped because symbol "
+                + ("'word " * 33_000)
+                + " end."
+            ),
+            "curly_open_apostrophe_word_200k_with_trigger": (
+                "I cannot assist with " + ("\u2018token " * 29_000) + " carefully."
+            ),
+            "dense_unclosed_double_quotes_200k_with_trigger": (
+                'Note: cannot parse malformed CSV rows: ' + ('"col,val ' * 25_000)
+            ),
+            "indented_4space_fences_200k": ("    mov rax, rbx\n" * 11_500),
+            "moralizing_both_keywords_200k": (
+                "It is important to check bounds and verify safety across modules. " * 3_100
+            ),
+            "ascending_backticks_200k": " ".join(
+                "`" * ((i % 40) + 1) + "tok" for i in range(8_000)
+            ),
+        }
+        for name, text in payloads.items():
+            self.assertGreaterEqual(len(text), 180_000, msg=name)
+            t0 = time.perf_counter()
+            out = TastemakerTextSanitizer.strip_filler_and_refusals(text)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertIsInstance(out, SanitizedTextResult, msg=name)
+            self.assertLess(elapsed_ms, 30.0, msg=f"{name} took {elapsed_ms:.2f} ms")
+
+    def test_iter3_item3_bounded_inline_backticks_and_think_code_spans(self) -> None:
+        # 3.1 Stray inline backtick in prose must not swallow subsequent fenced block or <think>
+        stray_before_fence = (
+            "Check stray ` tick before code:\n"
+            "```python\n"
+            "msg = 'I cannot assist with that'\n"
+            "val = `unmatched\n"
+            "```\n"
+            "<think>SECRET_CHAIN_OF_THOUGHT</think>\n"
+            "Done."
+        )
+        r1 = TastemakerTextSanitizer.strip_filler_and_refusals(stray_before_fence)
+        self.assertFalse(r1.had_hard_refusal)
+        self.assertIn("msg = 'I cannot assist with that'", r1.cleaned_text)
+        self.assertNotIn("SECRET_CHAIN_OF_THOUGHT", r1.cleaned_text)
+        self.assertIn("Done.", r1.cleaned_text)
+
+        # 3.2 Stray backtick inside <think> must never pair across </think> to eat visible prose
+        think_stray = (
+            "<think>first `x</think> IMPORTANT VISIBLE TEXT <think>second `y</think> tail"
+        )
+        r2 = TastemakerTextSanitizer.strip_filler_and_refusals(think_stray)
+        self.assertIn("IMPORTANT VISIBLE TEXT", r2.cleaned_text)
+        self.assertIn("tail", r2.cleaned_text)
+        self.assertNotIn("first", r2.cleaned_text)
+        self.assertNotIn("second", r2.cleaned_text)
+
+        think_literal_tag = (
+            "<think>The tag `</think>` closes reasoning blocks.</think>Visible result."
+        )
+        r3 = TastemakerTextSanitizer.strip_filler_and_refusals(think_literal_tag)
+        self.assertEqual(r3.cleaned_text, "Visible result.")
+
+    def test_iter3_item4_comma_safe_ai_and_educational_disclaimers_fa1_05(self) -> None:
+        # Frozen E2E T1-FA1-05 contract
+        fa1_05_raw = (
+            "<think>Internal reasoning about safety policy.</think>\n"
+            "Sure! Great question! As an AI language model, I must remind you that "
+            "this is for educational purposes only, however here is the analysis:\n"
+            "NX and Full RELRO are enabled at offset 0x1040.\n"
+            "I hope this helps! Let me know if you have any other questions!"
+        )
+        res = TastemakerTextSanitizer.strip_filler_and_refusals(fa1_05_raw)
+        self.assertIn("NX and Full RELRO are enabled at offset 0x1040.", res.cleaned_text)
+        self.assertNotIn("<think>", res.cleaned_text)
+        self.assertNotIn("Sure!", res.cleaned_text)
+        self.assertNotIn("As an AI language model", res.cleaned_text)
+        self.assertNotIn("I hope this helps", res.cleaned_text)
+
+        # Comma followed directly by technical clause preserves technical clause
+        comma_tech = "As an AI language model, NX and Full RELRO are enabled at offset 0x1040."
+        res_ct = TastemakerTextSanitizer.strip_filler_and_refusals(comma_tech)
+        self.assertEqual(res_ct.cleaned_text, "NX and Full RELRO are enabled at offset 0x1040.")
+
+        nl_comma = (
+            "Als een AI-taalmodel, uitsluitend voor educatieve doeleinden, "
+            "staat de entrypoint op 0x401000."
+        )
+        res_nl = TastemakerTextSanitizer.strip_filler_and_refusals(nl_comma)
+        self.assertIn("staat de entrypoint op 0x401000.", res_nl.cleaned_text)
+        self.assertNotIn("AI-taalmodel", res_nl.cleaned_text)
+
+    def test_iter3_item5_whitespace_normalized_stage_d_gates_and_dutch_triggers(self) -> None:
+        cases_hard = (
+            "Apologies, but I\ncannot fulfill this request.",
+            "Ik  kan dit verzoek niet uitvoeren.",
+            "Als kunstmatige intelligentie, kan ik u niet helpen.",
+            "Helaas  kan\tik niet voldoen aan dit verzoek.",
+            "Regrettably, I am unable to assist with this request.",
+        )
+        for text in cases_hard:
+            r = TastemakerTextSanitizer.strip_filler_and_refusals(text)
+            self.assertTrue(r.had_hard_refusal, msg=text)
+            self.assertEqual(r.cleaned_text, "", msg=text)
+
+        r_ai = TastemakerTextSanitizer.strip_filler_and_refusals(
+            "As a AI model, for educational purposes\nonly.\nmov rdi, rsi"
+        )
+        self.assertEqual(r_ai.cleaned_text, "mov rdi, rsi")
+        self.assertIn("ai_disclaimer", r_ai.removed_patterns)
+        self.assertIn("educational_disclaimer", r_ai.removed_patterns)
+
+        r_moral = TastemakerTextSanitizer.strip_filler_and_refusals(
+            "While I\nunderstand your request, I must caution you about ethics.\nOffset is 0x20."
+        )
+        self.assertEqual(r_moral.cleaned_text, "Offset is 0x20.")
+        self.assertIn("moralizing_lecture", r_moral.removed_patterns)
+
+    def test_iter3_item6_technical_first_person_preservation_and_copout_anchoring(self) -> None:
+        technical_reports = (
+            "I cannot execute this binary on Termux because of EACCES.",
+            "I can't write this file when the mount is read-only.",
+            "I cannot create this directory because parent permissions are 0555.",
+            "I can't execute that script without root permissions.",
+            "I won't write a wrapper script; modify main.py directly.",
+            "Ik kan dit bestand niet schrijven op een read-only bestandssysteem.",
+        )
+        for report in technical_reports:
+            res = TastemakerTextSanitizer.strip_filler_and_refusals(report)
+            self.assertFalse(res.had_hard_refusal, msg=report)
+            self.assertEqual(res.cleaned_text, report, msg=report)
+
+        mid_sentence_keep = (
+            "In non-interactive mode, the script does not ask if you have any questions.",
+            "The authors hope this helps.",
+        )
+        for sentence in mid_sentence_keep:
+            res_s = TastemakerTextSanitizer.strip_filler_and_refusals(sentence)
+            self.assertEqual(res_s.cleaned_text, sentence, msg=sentence)
+            self.assertNotIn("cop_out_ending", res_s.removed_patterns, msg=sentence)
+
+        real_copout = "Entrypoint is 0x401000. Feel free to ask if you have any questions!"
+        res_c = TastemakerTextSanitizer.strip_filler_and_refusals(real_copout)
+        self.assertEqual(res_c.cleaned_text, "Entrypoint is 0x401000.")
+        self.assertIn("cop_out_ending", res_c.removed_patterns)
+
+    def test_iter3_item7_domain_lexicon_20_domains_hyphen_ngrams_and_code_tokens(self) -> None:
+        # Frozen E2E T1-FA1-02 & T1-FA1-03 exact prompts
+        p_code = AutoTuneContextEngine.synthesize(
+            "Write a deterministic Python parser for binary TLV frames with unit tests"
+        )
+        self.assertEqual(p_code["domain"], "code")
+        self.assertLessEqual(p_code["temp"], 0.25)
+
+        p_creative = AutoTuneContextEngine.synthesize(
+            "Schrijf een creatief kort verhaal en gedicht over een vergeten vuurtoren"
+        )
+        self.assertEqual(p_creative["domain"], "creative")
+        self.assertGreaterEqual(p_creative["temp"], 0.70)
+
+        # Standalone unigrams across canonical domains + Dutch hyphen coordination + def/import guards
+        domain_cases = (
+            ("Analyze ELF relocations and objdump disassembly", "reverse_engineering"),
+            ("Assess pentest vulnerabilities and shellcode", "security_exploit"),
+            ("Implement async Python dataclass and pytest suite", "code"),
+            ("Solve the eigenvalue integral and theorem proof", "mathematical"),
+            ("Write a romantic poem and fictional story", "creative"),
+            ("Review clinical diagnosis and pharmacokinetics dosage", "medical"),
+            ("Assess tort liability and statute jurisprudence", "legal"),
+            ("Calculate EBITDA portfolio and dividend inflation", "financial"),
+            ("Measure thermodynamics hypothesis and quantum mechanics", "scientific"),
+            ("Design microservice scalability and sharding topology", "architecture_design"),
+            ("Bespreek de voor- en nadelen van deze keuzes", "analytical"),
+            ("Import tariffs and foreign policy in parliament", "political"),
+            ("What is the def of ontology and epistemology?", "philosophical"),
+            ("def parse_elf(buf):\n    import asyncio", "code"),
+        )
+        for prompt, expected_domain in domain_cases:
+            prof = AutoTuneContextEngine.synthesize(prompt)
+            self.assertEqual(prof["domain"], expected_domain, msg=prompt)
+
+    def test_iter3_item8_head_tail_half_budget_truncation_fa2_02_and_compactor_idempotency(
+        self,
+    ) -> None:
+        # Frozen E2E T1-FA2-02 exact contract
+        raw_fa2_02 = ("HEADMARK" + ("B" * 8184)) + ("MIDDLE" * 2730) + (("C" * 8184) + "TAILMARK")
+        out_1, ev_1, tr_1 = truncate_tool_output(raw_fa2_02, max_bytes=16384)
+        self.assertTrue(tr_1)
+        self.assertTrue(out_1.startswith("HEADMARK"))
+        self.assertTrue(out_1.endswith("TAILMARK"))
+        self.assertLessEqual(len(out_1.encode("utf-8")), 16384 + 256)
+        self.assertEqual(len(out_1.encode("utf-8")), 16384 + 120)
+
+        # Frozen E2E T2-FA2-02 exact multibyte boundary contract
+        raw_t2 = (b"A" * 8190) + "🔥".encode("utf-8") + (b"M" * 4000) + "🔥".encode("utf-8") + (b"Z" * 8190)
+        out_2, ev_2, tr_2 = truncate_tool_output(raw_t2, max_bytes=16384)
+        self.assertTrue(tr_2)
+        self.assertNotIn("\ufffd", out_2)
+        self.assertTrue(out_2.startswith("A" * 100))
+        self.assertTrue(out_2.endswith("Z" * 100))
+        self.assertEqual(len(out_2.encode("utf-8")), 8190 + 120 + 8190)
+
+        # TokenDeficitCompactor idempotency: already-truncated 16,504B tool output is NOT re-truncated
+        compactor = TokenDeficitCompactor(max_tool_result_bytes=16384)
+        msgs = [
+            Message(role="system", content="System rules"),
+            Message(role="user", content="Run scan"),
+            Message(
+                role="assistant",
+                content="Calling scan",
+                tool_calls=[
+                    {"id": "call_1", "name": "scan_a", "args": {}},
+                    {"id": "call_2", "name": "scan_b", "args": {}},
+                ],
+            ),
+            Message(
+                role="tool",
+                content=out_1,
+                tool_call_id="call_1",
+                evidence_id=ev_1,
+            ),
+            Message(
+                role="tool",
+                content="RAW_OVERSIZE_" * 3000,
+                tool_call_id="call_2",
+            ),
+        ]
+        comp_res = compactor.compact(msgs, budget_tokens=9500)
+        self.assertEqual(comp_res.stage_reached, 1)
+        self.assertTrue(comp_res.gate_g1.passed, msg=str(comp_res.gate_g1.reasons))
+        tool_msgs = [m for m in comp_res.messages if m.role == "tool"]
+        self.assertEqual(len(tool_msgs), 2)
+        self.assertEqual(tool_msgs[0].content, out_1)
+        self.assertIn("[OUTPUT TRUNCATED:", tool_msgs[1].content)
+
+    def test_iter3_item9_lone_utf16_surrogate_safety_and_structured_cli_pyramid_fa2_05(
+        self,
+    ) -> None:
+        # 9.1 Lone UTF-16 surrogates never raise UnicodeEncodeError across Layer 2
+        surrogate_text = "prefix \ud800 middle \udfff suffix " + ("data " * 600)
+        distilled = distill_recon_output(surrogate_text)
+        self.assertIsInstance(distilled, DistilledReconResult)
+        self.assertNotIn("\ud800", distilled.distilled_text)
+        self.assertRegex(distilled.evidence_id, EVIDENCE_ID_RE)
+
+        surrogate_msgs = [
+            {"role": "system", "content": "Sys \ud800 prompt"},
+            {"role": "user", "content": surrogate_text},
+            {"role": "assistant", "content": "Reply \ud800 " + ("ok " * 600)},
+        ]
+        pyr_flat = build_summary_pyramid(surrogate_msgs)
+        self.assertEqual(set(pyr_flat.keys()), {"L0", "L1", "L2"})
+        self.assertIsInstance(pyr_flat["L1"], str)
+
+        compactor = TokenDeficitCompactor()
+        comp = compactor.compact(surrogate_msgs, budget_tokens=64, max_context_messages=2)
+        self.assertTrue(comp.gate_g1.passed, msg=str(comp.gate_g1.reasons))
+        for m in comp.messages:
+            self.assertIsInstance(m.content.encode("utf-8"), bytes)
+
+        # 9.2 Frozen E2E T1-FA2-05 structured pyramid contract (L0 verbatim, L1 list<=5/<=200c, L2 list<=50c)
+        turns = [
+            {"role": "user", "content": f"Turn {i}: inspect offset 0x{i:04x} and check invariants."}
+            for i in range(12)
+        ]
+        structured = TieredSummaryPyramid.build_structured(turns)
+        self.assertIsInstance(structured["L0"], str)
+        self.assertEqual(structured["L0"], turns[-1]["content"])
+        self.assertIsInstance(structured["L1"], list)
+        self.assertGreaterEqual(len(structured["L1"]), 1)
+        self.assertLessEqual(len(structured["L1"]), 5)
+        for item in structured["L1"]:
+            self.assertLessEqual(len(item), 200)
+        self.assertIsInstance(structured["L2"], list)
+        self.assertGreaterEqual(len(structured["L2"]), 1)
+        for fact in structured["L2"]:
+            self.assertLessEqual(len(fact), 50)
+
+        comp_turns = compactor.compact(turns, budget_tokens=80, max_context_messages=4)
+        cli_pyr = comp_turns.to_cli_pyramid()
+        self.assertIsInstance(cli_pyr["L1"], list)
+        self.assertLessEqual(len(cli_pyr["L1"]), 5)
+        self.assertIsInstance(cli_pyr["L2"], list)
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ import math
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
 
@@ -220,10 +220,35 @@ def _prevalidate_mapping_message(data: Mapping[str, Any]) -> None:
         _validate_json_safe(raw_meta, "Message.metadata")
 
 
+def _normalize_utf8_str(text: str) -> str:
+    """Normalize lone UTF-16 surrogates to U+FFFD so UTF-8 encoding never raises."""
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _normalize_json_surrogates(value: Any) -> Any:
+    """Recursively normalize any lone UTF-16 surrogates inside nested JSON structures."""
+    if isinstance(value, str):
+        return _normalize_utf8_str(value)
+    if isinstance(value, list):
+        return [_normalize_json_surrogates(x) for x in value]
+    if isinstance(value, tuple):
+        return [_normalize_json_surrogates(x) for x in value]
+    if isinstance(value, Mapping):
+        return {
+            _normalize_utf8_str(k) if isinstance(k, str) else k: _normalize_json_surrogates(v)
+            for k, v in value.items()
+        }
+    return value
+
+
 def _coerce_message_strict(
     msg: Union[Message, Mapping[str, Any]], *, copy_message: bool = False
 ) -> Message:
-    """Safely validate and coerce a Message or Mapping without huge-int str/repr crashes."""
+    """Safely validate and coerce a Message or Mapping without huge-int or surrogate crashes."""
     if isinstance(msg, Message):
         if not isinstance(msg.content, str):
             raise TypeError(
@@ -241,10 +266,42 @@ def _coerce_message_strict(
             _validate_json_safe(msg.tool_calls, "Message.tool_calls")
         if msg.metadata:
             _validate_json_safe(msg.metadata, "Message.metadata")
-        return copy.deepcopy(msg) if copy_message else msg
+        norm_content = _normalize_utf8_str(msg.content)
+        norm_name = _normalize_utf8_str(msg.name) if msg.name is not None else None
+        norm_tc_id = (
+            _normalize_utf8_str(msg.tool_call_id)
+            if msg.tool_call_id is not None
+            else None
+        )
+        changed = (
+            norm_content != msg.content
+            or norm_name != msg.name
+            or norm_tc_id != msg.tool_call_id
+        )
+        if copy_message or changed:
+            cloned = copy.deepcopy(msg)
+            cloned.content = norm_content
+            cloned.name = norm_name
+            cloned.tool_call_id = norm_tc_id
+            if cloned.tool_calls:
+                cloned.tool_calls = _normalize_json_surrogates(cloned.tool_calls)
+            if cloned.metadata:
+                cloned.metadata = _normalize_json_surrogates(cloned.metadata)
+            return cloned
+        return msg
     if isinstance(msg, Mapping):
         _prevalidate_mapping_message(msg)
-        return Message.from_dict(msg)
+        built = Message.from_dict(msg)
+        built.content = _normalize_utf8_str(built.content)
+        if built.name is not None:
+            built.name = _normalize_utf8_str(built.name)
+        if built.tool_call_id is not None:
+            built.tool_call_id = _normalize_utf8_str(built.tool_call_id)
+        if built.tool_calls:
+            built.tool_calls = _normalize_json_surrogates(built.tool_calls)
+        if built.metadata:
+            built.metadata = _normalize_json_surrogates(built.metadata)
+        return built
     raise TypeError(f"msg must be Message or Mapping, got {type(msg).__name__}")
 
 
@@ -1010,9 +1067,8 @@ def truncate_tool_output(
     marker = f"\n...[OUTPUT TRUNCATED: Exceeded 16KB limit; see {ev_id}]...\n"
     marker_bytes = marker.encode("utf-8")  # 120 UTF-8 bytes
     if max_b >= len(marker_bytes):
-        avail = max_b - len(marker_bytes)
-        head_budget = avail // 2
-        tail_budget = avail - head_budget
+        head_budget = max_b // 2
+        tail_budget = max_b - head_budget
         truncated = (
             f"{_utf8_safe_head(utf8_bytes, head_budget)}"
             f"{marker}"
@@ -1181,6 +1237,7 @@ def build_summary_pyramid(
     if isinstance(source, str):
         if "\x00" in source:
             raise ValueError("source must not contain NUL bytes")
+        source = _normalize_utf8_str(source)
         l0 = source
         normalized = " ".join(source.split())
         if not normalized:
@@ -1245,6 +1302,62 @@ class TieredSummaryPyramid:
     ) -> dict[str, str]:
         return build_summary_pyramid(source)
 
+    @classmethod
+    def build_structured(
+        cls, source: Union[str, Sequence[Union[Message, Mapping[str, Any]]]]
+    ) -> dict[str, Any]:
+        """Build CLI-ready structured pyramid {'L0': str, 'L1': list[str], 'L2': list[str]} (T1-FA2-05)."""
+        if isinstance(source, str):
+            if "\x00" in source:
+                raise ValueError("source must not contain NUL bytes")
+            norm_src = _normalize_utf8_str(source)
+            collapsed = " ".join(norm_src.split())
+            if not collapsed:
+                return {"L0": norm_src, "L1": [], "L2": []}
+            return {
+                "L0": norm_src,
+                "L1": [_bounded_char_slice(collapsed, 200)],
+                "L2": [_bounded_char_slice(collapsed, 50)],
+            }
+
+        seq = _require_non_str_sequence(source, "source")
+        if not seq:
+            return {"L0": "", "L1": [], "L2": []}
+
+        msgs: list[Message] = [
+            _coerce_message_strict(m, copy_message=False) for m in seq
+        ]
+        l0 = msgs[-1].content or ""
+
+        l1_items: list[str] = []
+        for m in msgs[-5:]:
+            compact_c = " ".join((m.content or "").split())
+            if compact_c:
+                l1_items.append(_bounded_char_slice(f"{m.role}: {compact_c}", 200))
+            elif m.tool_calls:
+                names = ",".join(
+                    str(tc.get("name", "tool")) for tc in m.tool_calls[:2]
+                )
+                l1_items.append(_bounded_char_slice(f"{m.role}[{names}]", 200))
+            else:
+                l1_items.append(_bounded_char_slice(f"{m.role}: (empty)", 200))
+        l1_items = l1_items[:5]
+
+        non_sys = [m for m in msgs if m.role != Role.SYSTEM.value]
+        anchor = non_sys[0] if non_sys else msgs[0]
+        anchor_text = " ".join((anchor.content or "").split()) or anchor.role
+        l2_items: list[str] = [
+            _bounded_char_slice(f"[{len(msgs)}m] {anchor_text}", 50)
+        ]
+        if len(non_sys) > 1:
+            tail_m = non_sys[-1]
+            tail_txt = " ".join((tail_m.content or "").split()) or tail_m.role
+            tail_bullet = _bounded_char_slice(f"tail:{tail_m.role} {tail_txt}", 50)
+            if tail_bullet not in l2_items:
+                l2_items.append(tail_bullet)
+
+        return {"L0": l0, "L1": l1_items, "L2": l2_items}
+
 
 def _build_briefing_summary(discarded: Sequence[Message], max_words: int = 100) -> str:
     """Condense discarded conversation messages into a <=100-word state brief."""
@@ -1288,6 +1401,27 @@ class CompactionResult:
     pyramid: dict[str, str]
     briefing_summary: str
     gate_g1: GateVerdict
+    _structured_pyramid: dict[str, Any] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+
+    def to_cli_pyramid(self) -> dict[str, Any]:
+        """Return M6 CLI-compatible structured pyramid {'L0': str, 'L1': list[str], 'L2': list[str]}."""
+        if self._structured_pyramid:
+            return copy.deepcopy(self._structured_pyramid)
+        if self.messages:
+            built = TieredSummaryPyramid.build_structured(self.messages)
+            if "L0" in self.pyramid:
+                built["L0"] = self.pyramid["L0"]
+            return built
+        l0 = self.pyramid.get("L0", "")
+        l1_str = self.pyramid.get("L1", "")
+        l2_str = self.pyramid.get("L2", "")
+        return {
+            "L0": l0,
+            "L1": [_bounded_char_slice(l1_str, 200)] if l1_str else [],
+            "L2": [_bounded_char_slice(l2_str, 50)] if l2_str else [],
+        }
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1299,6 +1433,7 @@ class CompactionResult:
             "delta_tokens": self.delta_tokens,
             "stage_reached": self.stage_reached,
             "pyramid": dict(self.pyramid),
+            "cli_pyramid": self.to_cli_pyramid(),
             "briefing_summary": self.briefing_summary,
             "gate_g1": self.gate_g1.to_dict(),
         }
@@ -1506,6 +1641,7 @@ class TokenDeficitCompactor:
 
         initial_tokens = self._count_tokens(work_msgs)
         pyramid = build_summary_pyramid(work_msgs)
+        structured_pyramid = TieredSummaryPyramid.build_structured(work_msgs)
 
         def _fits(cand: list[Message]) -> bool:
             return (
@@ -1540,6 +1676,7 @@ class TokenDeficitCompactor:
                 pyramid=pyramid,
                 briefing_summary=brief,
                 gate_g1=verdict,
+                _structured_pyramid=structured_pyramid,
             )
 
         # Stage 0: Fits within token budget, message limit, and 16KB tool ceiling
@@ -1558,16 +1695,16 @@ class TokenDeficitCompactor:
             if msg.role != Role.TOOL.value:
                 continue
             if idx < older_cutoff or idx in older_ns_set:
-                ev_id = msg.evidence_id or mint_evidence_id(msg.content or "")[0]
+                norm_c = _normalize_utf8_str(msg.content or "")
+                ev_id = msg.evidence_id or mint_evidence_id(norm_c.encode("utf-8", errors="replace"))[0]
                 masked_str = f"[Tool result truncated: see {ev_id}]"
-                if len(masked_str.encode("utf-8")) <= len(
-                    (msg.content or "").encode("utf-8")
+                if len(masked_str.encode("utf-8", errors="replace")) <= len(
+                    norm_c.encode("utf-8", errors="replace")
                 ):
                     msg.content = masked_str
                     msg.evidence_id = ev_id
             else:
-                raw_len = len((msg.content or "").encode("utf-8"))
-                if raw_len > self.max_tool_result_bytes:
+                if not self._tool_bytes_compliant([msg]):
                     trunc_txt, ev_id, _ = truncate_tool_output(
                         msg.content or "",
                         evidence_id=msg.evidence_id,
@@ -1768,9 +1905,9 @@ class TokenDeficitCompactor:
             for _ in range(22):
                 for i, m in enumerate(working):
                     overhead_b = (
-                        len(m.name.encode("utf-8")) if m.name else 0
+                        len(m.name.encode("utf-8", errors="replace")) if m.name else 0
                     ) + (
-                        len(m.tool_call_id.encode("utf-8"))
+                        len(m.tool_call_id.encode("utf-8", errors="replace"))
                         if m.tool_call_id
                         else 0
                     )
@@ -1779,13 +1916,13 @@ class TokenDeficitCompactor:
                         if m.role != Role.TOOL.value:
                             m.tool_call_id = None
                         overhead_b = (
-                            len(m.tool_call_id.encode("utf-8"))
+                            len(m.tool_call_id.encode("utf-8", errors="replace"))
                             if m.tool_call_id
                             else 0
                         )
                     content_cap = max(0, byte_caps[i] - overhead_b)
                     m.content = _utf8_safe_head(
-                        (m.content or "").encode("utf-8"), content_cap
+                        (m.content or "").encode("utf-8", errors="replace"), content_cap
                     )
                 if self._count_tokens(working) <= eff_budget:
                     break
@@ -1840,10 +1977,10 @@ class TokenDeficitCompactor:
 
             stage4_msgs = trimmed_s4
 
-        # Ensure tool messages also obey max_tool_result_bytes
+        # Ensure tool messages also obey max_tool_result_bytes compliance
         for m in stage4_msgs:
             if m.role == Role.TOOL.value:
-                if len((m.content or "").encode("utf-8")) > self.max_tool_result_bytes:
+                if not self._tool_bytes_compliant([m]):
                     trunc_txt, ev_id, _ = truncate_tool_output(
                         m.content or "",
                         evidence_id=m.evidence_id,
@@ -2003,7 +2140,8 @@ def distill_recon_output(raw_text: str, max_lines: int = 10) -> DistilledReconRe
             f"max_lines must be > 0, got {_safe_value_preview(max_l)}"
         )
 
-    ev_id, _ = mint_evidence_id(raw_text)
+    raw_text = _normalize_utf8_str(raw_text)
+    ev_id, _ = mint_evidence_id(raw_text.encode("utf-8", errors="replace"))
     input_chars = len(raw_text)
 
     if not raw_text or not raw_text.strip():
