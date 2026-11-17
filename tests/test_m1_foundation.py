@@ -536,6 +536,115 @@ class TestCoreTypesAndDataclasses(unittest.TestCase):
             mint_unknown_id("obl_12345678", "a", "b:c"),
         )
 
+    def test_deepcopy_isolation_from_dict_none_coercion_and_tool_spec_schema_guards(
+        self,
+    ) -> None:
+        ev_id, sha = mint_evidence_id(b"iter4-types")
+        obl_id = mint_obligation_id("chimera.types", "iter4")
+        unk_id = mint_unknown_id(obl_id, "chimera.types", "missing_evidence")
+
+        # 1. Deep-copy isolation on ToolResult, GateVerdict, ParsedIntent, Message, EvidenceRecord
+        sd: dict[str, Any] = {"nested": ["a"]}
+        tr = ToolResult(tool_name="probe", success=True, structured_data=sd)
+        sd["nested"].append("mutated")
+        self.assertEqual(tr.structured_data["nested"], ["a"])
+        tr_out = tr.to_dict()
+        tr_out["structured_data"]["nested"].append("mutated2")
+        self.assertEqual(tr.structured_data["nested"], ["a"])
+
+        gv_details: dict[str, Any] = {"items": [1]}
+        gv = GateVerdict(gate_id="G0", passed=True, details=gv_details)
+        gv_details["items"].append(2)
+        self.assertEqual(gv.details["items"], [1])
+
+        pi_meta: dict[str, Any] = {"flags": ["x"]}
+        pi = ParsedIntent(raw_prompt="hi", sanitized_prompt="hi", metadata=pi_meta)
+        pi_meta["flags"].append("y")
+        self.assertEqual(pi.metadata["flags"], ["x"])
+
+        # 2. Consistent None handling across from_dict without "None"/"NONE" stringification
+        ev_none = EvidenceRecord.from_dict(
+            {
+                "evidence_id": ev_id,
+                "sha256": sha,
+                "authority": None,
+                "confidence": None,
+                "operation": None,
+                "payload_text": None,
+                "byte_length": None,
+                "created_at": None,
+                "metadata": None,
+            }
+        )
+        self.assertEqual(ev_none.payload_text, "")
+        self.assertEqual(ev_none.byte_length, 0)
+        self.assertEqual(ev_none.operation, "generic")
+        self.assertEqual(ev_none.authority, "shipped-artifact")
+        self.assertEqual(ev_none.confidence, "observed")
+        self.assertNotEqual(ev_none.created_at, "None")
+        self.assertRegex(ev_none.created_at, r"^\d{4}-\d{2}-\d{2}T")
+
+        msg_none = Message.from_dict({"role": None, "content": None, "metadata": None})
+        self.assertEqual(msg_none.role, "user")
+        self.assertEqual(msg_none.content, "")
+
+        pi_none = ParsedIntent.from_dict(
+            {"raw_prompt": "analyze", "sanitized_prompt": None, "query_type": None}
+        )
+        self.assertEqual(pi_none.sanitized_prompt, "analyze")
+        self.assertEqual(pi_none.query_type, "GENERAL")
+
+        obl_none = ObligationRecord.from_dict(
+            {
+                "obligation_id": obl_id,
+                "boundary": "elf",
+                "claim": "pie",
+                "required_authority": None,
+                "status": None,
+            }
+        )
+        self.assertEqual(obl_none.required_authority, "shipped-artifact")
+        self.assertEqual(obl_none.status, "PENDING")
+
+        unk_none = ResidualUnknown.from_dict(
+            {
+                "unknown_id": unk_id,
+                "obligation_id": obl_id,
+                "boundary": "elf",
+                "reason": "missing_evidence",
+                "recommended_probe": None,
+                "status": None,
+            }
+        )
+        self.assertEqual(unk_none.recommended_probe, "ExplorerSubagent")
+        self.assertEqual(unk_none.status, "OPEN")
+
+        # 3. ToolSpec.from_dict rejects non-Mapping parameters/inputSchema and None required fields
+        for bad_schema in (123, ["list"], "str", True):
+            with self.assertRaises(ValueError):
+                ToolSpec.from_dict(
+                    {"name": "bad_p", "description": "d", "parameters": bad_schema}
+                )
+            with self.assertRaises(ValueError):
+                ToolSpec.from_dict(
+                    {"name": "bad_i", "description": "d", "inputSchema": bad_schema}
+                )
+        with self.assertRaises(ValueError):
+            ToolSpec.from_dict({"name": None, "description": "d"})
+        with self.assertRaises(ValueError):
+            ObligationRecord.from_dict(
+                {"obligation_id": obl_id, "boundary": None, "claim": "c"}
+            )
+        with self.assertRaises(ValueError):
+            ResidualUnknown.from_dict(
+                {
+                    "unknown_id": unk_id,
+                    "obligation_id": obl_id,
+                    "boundary": "b",
+                    "reason": None,
+                }
+            )
+
 
 class TestDraft202012JsonSchemaEngine(unittest.TestCase):
     """Exhaustively test all 25+ JSON Schema Draft 2020-12 keywords and Python type traps."""
@@ -1122,6 +1231,139 @@ class TestReal255ReaMcpSchemasOnDisk(unittest.TestCase):
             )[0]
         )
 
+    def test_validation_depth_unwinding_past_not_oneof_anyof_and_memo_err_height_guard(
+        self,
+    ) -> None:
+        # 1. Exact challenger_1_iter3 recursive int_list schema across all 132 depths 67..198
+        rec_defs = {
+            "int_list": {
+                "type": "array",
+                "items": {
+                    "anyOf": [
+                        {"type": "integer"},
+                        {"$ref": "#/$defs/int_list"},
+                    ]
+                },
+            }
+        }
+        not_schema: dict[str, Any] = {
+            "$defs": rec_defs,
+            "not": {"$ref": "#/$defs/int_list"},
+        }
+        one_of_schema: dict[str, Any] = {
+            "$defs": rec_defs,
+            "oneOf": [{"type": "array"}, {"$ref": "#/$defs/int_list"}],
+        }
+        any_of_schema: dict[str, Any] = {
+            "$defs": rec_defs,
+            "anyOf": [{"not": {"$ref": "#/$defs/int_list"}}, {"type": "string"}],
+        }
+        for depth_n in range(67, 199):
+            nested_arr: Any = 1
+            for _ in range(depth_n):
+                nested_arr = [nested_arr]
+            for comb_schema in (not_schema, one_of_schema, any_of_schema):
+                ok, errs = validate_json_schema(nested_arr, comb_schema)
+                self.assertFalse(ok, f"Depth {depth_n} inverted combinator into True!")
+                self.assertTrue(
+                    any("maximum validation depth exceeded" in e for e in errs),
+                    errs,
+                )
+
+        # 2. 99-node recursive linked list with forbidden string leaf inside 'not'
+        ll_schema: dict[str, Any] = {
+            "$defs": {
+                "listnode": {
+                    "type": "object",
+                    "required": ["val"],
+                    "properties": {
+                        "val": {"not": {"type": "string"}},
+                        "next": {
+                            "anyOf": [{"type": "null"}, {"$ref": "#/$defs/listnode"}]
+                        },
+                    },
+                }
+            },
+            "$ref": "#/$defs/listnode",
+        }
+        ll_inst: dict[str, Any] = {"val": "FORBIDDEN_STRING", "next": None}
+        for idx in range(1, 99):
+            ll_inst = {"val": idx, "next": ll_inst}
+        ok_ll, errs_ll = validate_json_schema(ll_inst, ll_schema)
+        self.assertFalse(ok_ll)
+        self.assertTrue(
+            any("maximum validation depth exceeded" in e for e in errs_ll), errs_ll
+        )
+
+        # 3. Shared-DAG memo_err height guard: cached failure at shallow depth must
+        # still raise _ValidationDepthError when re-visited inside 'not' past depth 200
+        shared_bad_chain: Any = "not-an-int"
+        for _ in range(20):
+            shared_bad_chain = {"c": shared_bad_chain}
+
+        deep_wrapper_inst: dict[str, Any] = {"target": shared_bad_chain}
+        for _ in range(95):
+            deep_wrapper_inst = {"w": deep_wrapper_inst}
+
+        dag_inst = {"shallow": shared_bad_chain, "deep": deep_wrapper_inst}
+        dag_schema: dict[str, Any] = {
+            "$defs": {
+                "chain": {
+                    "type": "object",
+                    "properties": {
+                        "c": {"anyOf": [{"type": "integer"}, {"$ref": "#/$defs/chain"}]}
+                    },
+                },
+                "wrap": {
+                    "type": "object",
+                    "properties": {
+                        "w": {"$ref": "#/$defs/wrap"},
+                        "target": {"not": {"$ref": "#/$defs/chain"}},
+                    },
+                },
+            },
+            "type": "object",
+            "properties": {
+                "shallow": {"not": {"$ref": "#/$defs/chain"}},
+                "deep": {"$ref": "#/$defs/wrap"},
+            },
+        }
+        ok_dag, errs_dag = validate_json_schema(dag_inst, dag_schema)
+        self.assertFalse(ok_dag)
+        self.assertTrue(
+            any("maximum validation depth exceeded" in e for e in errs_dag), errs_dag
+        )
+
+    def test_rfc6901_strict_array_index_validation_in_local_ref(self) -> None:
+        valid_ref_schema: dict[str, Any] = {
+            "prefixItems": [{"type": "string"}, {"type": "integer"}],
+            "$ref": "#/prefixItems/0",
+        }
+        self.assertTrue(validate_json_schema("hello", valid_ref_schema)[0])
+        self.assertFalse(validate_json_schema(42, valid_ref_schema)[0])
+
+        for bad_tok in (
+            "-1",
+            "00",
+            "01",
+            "+0",
+            "+1",
+            " 0 ",
+            "-",
+            "9",
+            "\uff10",
+            "\u0661",
+        ):
+            bad_schema: dict[str, Any] = {
+                "prefixItems": [{"type": "string"}, {"type": "integer"}],
+                "not": {"$ref": f"#/prefixItems/{bad_tok}"},
+            }
+            ok, errs = validate_json_schema("anything", bad_schema)
+            self.assertFalse(
+                ok, f"Token {bad_tok!r} should fail RFC 6901 array index check"
+            )
+            self.assertTrue(any("Unresolvable $ref pointer" in e for e in errs), errs)
+
 
 class TestSection6AndReaEnvelopeValidators(unittest.TestCase):
     """Test Section 6.1, 6.2, 6.3, ResidualUnknown, and REA Evidence Envelope contracts."""
@@ -1554,6 +1796,39 @@ class TestReal24SkillsAndYamlParserOnDisk(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_yaml_frontmatter("---\nitems:\n  - [\n    1, 2\n---\n")
 
+    def test_yaml_bare_unquoted_multiline_plain_scalar_sequence_continuations(self) -> None:
+        plain_seq_md = (
+            "---\n"
+            "steps:\n"
+            "  - plain first\n"
+            "    plain second\n"
+            "  - para one\n"
+            "\n"
+            "    para two\n"
+            "  - 42\n"
+            "  - true\n"
+            "---\n"
+            "Body content\n"
+        )
+        fm, body = parse_yaml_frontmatter(plain_seq_md)
+        self.assertEqual(
+            fm["steps"],
+            ["plain first plain second", "para one\npara two", 42, True],
+        )
+        self.assertEqual(body, "Body content\n")
+
+        # Malformed continuations (tabs, indented mapping/sequence under plain scalar, trailing after closed quote)
+        with self.assertRaises(ValueError):
+            parse_yaml_frontmatter("---\nsteps:\n  - plain\n\t  tabbed\n---\n")
+        with self.assertRaises(ValueError):
+            parse_yaml_frontmatter("---\nsteps:\n  - plain\n  \ttabbed\n---\n")
+        with self.assertRaises(ValueError):
+            parse_yaml_frontmatter("---\nsteps:\n  - plain\n    bad_key: 1\n---\n")
+        with self.assertRaises(ValueError):
+            parse_yaml_frontmatter("---\nsteps:\n  - plain\n    - bad_nested\n---\n")
+        with self.assertRaises(ValueError):
+            parse_yaml_frontmatter('---\nsteps:\n  - "closed"\n    extra\n---\n')
+
 
 class TestQualityGateControllerAndTermuxGuards(unittest.TestCase):
     """Test Termux hardware guards, live RSS introspection, and sequential Gates G0-G4."""
@@ -1932,6 +2207,209 @@ class TestQualityGateControllerAndTermuxGuards(unittest.TestCase):
         self.assertFalse(
             ctrl.evaluate_g4(commit_message=f"feat(mod): ok [ev:{ev_high}]\n").passed
         )
+
+    def test_evaluate_g2_path_safety_nul_pathlike_blank_symlink_loops_and_dotdot(
+        self,
+    ) -> None:
+        ctrl = QualityGateController(is_termux=True)
+
+        class _BytesPath:
+            def __fspath__(self) -> bytes:
+                return b"/data/data/com.termux/files/usr/bin/dash"
+
+        class _TypeErrPath:
+            def __fspath__(self) -> str:
+                raise TypeError("broken fspath")
+
+        class _ValErrPath:
+            def __fspath__(self) -> str:
+                raise ValueError("nul-like fspath error")
+
+        class _IntReturnPath:
+            def __fspath__(self) -> Any:
+                return 999
+
+        # 1. NUL bytes (str & Path), PathLike edge cases, non-PathLike types, and blank strings
+        for bad_target in (
+            "/data/bad\x00path",
+            Path("/data/bad\x00path"),
+            _BytesPath(),
+            _TypeErrPath(),
+            _ValErrPath(),
+            _IntReturnPath(),
+            "",
+            "   ",
+            "\t\n",
+            123,
+            ["/bin/sh"],
+            {"path": "/bin/sh"},
+            b"/bin/sh",
+        ):
+            v_bad = ctrl.evaluate_g2(
+                "inspect_elf_notes",
+                rea_target_path=bad_target,  # type: ignore[arg-type]
+            )
+            self.assertFalse(v_bad.passed, f"Expected passed=False for {bad_target!r}")
+            self.assertGreaterEqual(len(v_bad.reasons), 1)
+
+        # 2. Symlink self-loop, 2-cycle loop, and sym_dir/../real_dir/real.elf traversal
+        with tempfile.TemporaryDirectory() as tmp:
+            canon_tmp = Path(os.path.realpath(tmp))
+            real_dir = canon_tmp / "real_dir"
+            real_dir.mkdir()
+            real_elf = real_dir / "real.elf"
+            real_elf.write_bytes(b"\x7fELF")
+
+            sym_dir = canon_tmp / "sym_dir"
+            os.symlink(real_dir, sym_dir)
+
+            self_loop = canon_tmp / "self_loop"
+            os.symlink("self_loop", self_loop)
+
+            loop_a = canon_tmp / "loop_a"
+            loop_b = canon_tmp / "loop_b"
+            os.symlink("loop_b", loop_a)
+            os.symlink("loop_a", loop_b)
+
+            for loop_or_dotdot in (
+                str(self_loop / "missing.elf"),
+                str(loop_a / "missing.elf"),
+                f"{canon_tmp}/sym_dir/../real_dir/real.elf",
+                f"{canon_tmp}/real_dir/../sym_dir/real.elf",
+            ):
+                verdict = ctrl.evaluate_g2(
+                    "inspect_elf_notes", rea_target_path=loop_or_dotdot
+                )
+                self.assertFalse(
+                    verdict.passed, f"Expected symlink rejection on {loop_or_dotdot!r}"
+                )
+
+            # Canonicalized path in $TMPDIR and canonical Termux binary pass cleanly
+            self.assertTrue(
+                ctrl.evaluate_g2(
+                    "inspect_elf_notes", rea_target_path=str(real_elf)
+                ).passed
+            )
+            dash_canon = os.path.realpath("/data/data/com.termux/files/usr/bin/dash")
+            if os.path.exists(dash_canon):
+                self.assertTrue(
+                    ctrl.evaluate_g2(
+                        "inspect_elf_notes", rea_target_path=dash_canon
+                    ).passed
+                )
+
+        # 3. schema_errors str preservation (no char-splitting) & invalid tool_spec/schema_errors
+        v_str_err = ctrl.evaluate_g2(
+            "inspect_elf_notes", schema_errors="missing required field 'path'"  # type: ignore[arg-type]
+        )
+        self.assertFalse(v_str_err.passed)
+        self.assertIn("missing required field 'path'", v_str_err.reasons[0])
+
+        self.assertFalse(
+            ctrl.evaluate_g2("inspect_elf_notes", schema_errors=123).passed  # type: ignore[arg-type]
+        )
+        self.assertFalse(
+            ctrl.evaluate_g2("inspect_elf_notes", tool_spec=123).passed  # type: ignore[arg-type]
+        )
+        self.assertTrue(
+            ctrl.evaluate_g2(
+                arguments={"x": 7},
+                tool_spec={
+                    "name": "map_spec",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["x"],
+                        "properties": {"x": {"type": "integer"}},
+                    },
+                },
+            ).passed
+        )
+
+    def test_fail_closed_malformed_inputs_across_evaluate_g0_through_g4(self) -> None:
+        ctrl = QualityGateController(is_termux=True)
+        ev_id, _ = mint_evidence_id(b"malformed-gate-check")
+
+        # G0: mapping parsed_intent passes; malformed parsed_intent/history/bools/provenance fail closed
+        self.assertTrue(
+            ctrl.evaluate_g0(
+                parsed_intent={"raw_prompt": "Inspect ELF", "sanitized_prompt": "Inspect ELF"}
+            ).passed
+        )
+        for g0_kwargs in (
+            {"parsed_intent": 123},
+            {"parsed_intent": {"raw_prompt": "   ", "sanitized_prompt": "ok"}},
+            {"prompt": 123},
+            {"prompt": "ok", "history": "not-a-sequence"},
+            {"prompt": "ok", "history": [123]},
+            {"prompt": "ok", "history": [{"role": 123}]},
+            {"prompt": "ok", "prefill_applied": "false"},
+            {"prompt": "ok", "zero_filler_active": 1},
+            {"prompt": "ok", "provenance": None},
+        ):
+            v0 = ctrl.evaluate_g0(**g0_kwargs)  # type: ignore[arg-type]
+            self.assertFalse(v0.passed, f"G0 should fail closed on {g0_kwargs!r}")
+
+        # G1: non-str frozen_prefix, NaN/Inf/bool token counts, and message_count=1 masking >100 messages
+        over_msgs = [Message(role="user", content="m") for _ in range(105)]
+        for g1_kwargs in (
+            {"frozen_prefix": b"raw-bytes"},
+            {"expected_prefix_sha256": 123},
+            {"delta_tokens": float("nan")},
+            {"delta_tokens": float("inf")},
+            {"delta_tokens": False},
+            {"token_count": "100", "budget_tokens": 200},
+            {"token_count": 100, "budget_tokens": True},
+            {"messages": "not-a-sequence"},
+            {"messages": [123]},
+            {"messages": over_msgs, "message_count": 1, "max_context_messages": 100},
+        ):
+            v1 = ctrl.evaluate_g1(**g1_kwargs)  # type: ignore[arg-type]
+            self.assertFalse(v1.passed, f"G1 should fail closed on {g1_kwargs!r}")
+
+        # G3: non-sequence supporting_evidence/residual_unknowns/obligations/evidence_records
+        for g3_kwargs in (
+            {
+                "obligations": [
+                    {
+                        "obligation_id": "obl_12345678",
+                        "supporting_evidence": 123,
+                        "status": "VERIFIED",
+                    }
+                ]
+            },
+            {
+                "evidence_id": ev_id,
+                "obligations": [
+                    {
+                        "obligation_id": "obl_12345678",
+                        "supporting_evidence": [ev_id],
+                        "residual_unknowns": 123,
+                        "status": "VERIFIED",
+                    }
+                ],
+            },
+            {"evidence_id": ev_id, "obligations": "not-a-seq"},
+            {"evidence_id": ev_id, "evidence_records": "not-a-seq"},
+            {"evidence_id": ev_id, "residual_unknowns": "not-a-seq"},
+            {"evidence_id": ev_id, "residual_unknowns": [123]},
+            {"evidence_id": ev_id, "require_evidence": "true"},
+        ):
+            v3 = ctrl.evaluate_g3(**g3_kwargs)  # type: ignore[arg-type]
+            self.assertFalse(v3.passed, f"G3 should fail closed on {g3_kwargs!r}")
+
+        # G4: non-sequence/int obligations, non-str handoff_markdown, string truthiness bool flags
+        for g4_kwargs in (
+            {"obligations": "not-a-seq"},
+            {"obligations": [123]},
+            {"obligations": [{"status": "VERIFIED", "residual_unknowns": 123}]},
+            {"handoff_markdown": 123},
+            {"handoff_markdown": b"## Observation"},
+            {"git_clean": "false"},
+            {"zero_filler_passed": "no"},
+            {"handoff_complete": 1},
+        ):
+            v4 = ctrl.evaluate_g4(**g4_kwargs)  # type: ignore[arg-type]
+            self.assertFalse(v4.passed, f"G4 should fail closed on {g4_kwargs!r}")
 
 
 class TestWorkspacePackagingBaselineGitAndWorkboard(unittest.TestCase):

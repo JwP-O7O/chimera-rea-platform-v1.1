@@ -224,22 +224,40 @@ class Message:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "Message":
-        role = str(data.get("role", Role.USER.value))
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"Message.from_dict requires a mapping, got {type(data).__name__}"
+            )
+        raw_role = data.get("role")
+        role = Role.USER.value if raw_role is None else Role.coerce_str(raw_role)
         default_prov = (
             ProvenanceLevel.UNTRUSTED_TAINTED
-            if role.strip().lower() == Role.TOOL.value
+            if role == Role.TOOL.value
             else ProvenanceLevel.USER_DIRECT
         )
-        raw_prov = data.get("provenance", default_prov)
+        raw_prov = data.get("provenance")
+        raw_tool_calls = data.get("tool_calls")
+        if raw_tool_calls is not None and (
+            isinstance(raw_tool_calls, (str, bytes))
+            or not hasattr(raw_tool_calls, "__iter__")
+        ):
+            raise ValueError("Message.tool_calls must be a sequence of mappings")
+        raw_meta = data.get("metadata")
+        if raw_meta is not None and not isinstance(raw_meta, Mapping):
+            raise ValueError("Message.metadata must be a mapping")
         return cls(
             role=role,
-            content="" if data.get("content") is None else str(data.get("content", "")),
+            content="" if data.get("content") is None else str(data.get("content")),
             provenance=ProvenanceLevel.coerce(raw_prov, default_prov),
-            tool_calls=copy.deepcopy(list(data.get("tool_calls") or [])),
-            tool_call_id=data.get("tool_call_id"),
-            name=data.get("name"),
+            tool_calls=copy.deepcopy(list(raw_tool_calls or [])),
+            tool_call_id=(
+                None
+                if data.get("tool_call_id") is None
+                else str(data.get("tool_call_id"))
+            ),
+            name=None if data.get("name") is None else str(data.get("name")),
             evidence_id=data.get("evidence_id"),
-            metadata=copy.deepcopy(dict(data.get("metadata") or {})),
+            metadata=copy.deepcopy(dict(raw_meta or {})),
         )
 
 
@@ -261,14 +279,23 @@ class ParsedIntent:
         self.sanitized_prompt = (
             "" if self.sanitized_prompt is None else str(self.sanitized_prompt)
         )
-        self.query_type = str(self.query_type or "GENERAL").strip().upper() or "GENERAL"
-        self.goals = [str(g) for g in (self.goals or [])]
-        self.target_paths = [str(p) for p in (self.target_paths or [])]
-        self.requires_tool = bool(self.requires_tool)
+        self.query_type = (
+            ("GENERAL" if self.query_type is None else str(self.query_type))
+            .strip()
+            .upper()
+            or "GENERAL"
+        )
+        self.goals = [str(g) for g in copy.deepcopy(list(self.goals or []))]
+        self.target_paths = [
+            str(p) for p in copy.deepcopy(list(self.target_paths or []))
+        ]
+        self.requires_tool = (
+            False if self.requires_tool is None else bool(self.requires_tool)
+        )
         self.provenance = ProvenanceLevel.coerce(
             self.provenance, ProvenanceLevel.USER_DIRECT
         )
-        self.metadata = dict(self.metadata or {})
+        self.metadata = copy.deepcopy(dict(self.metadata or {}))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -287,15 +314,24 @@ class ParsedIntent:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ParsedIntent":
-        raw = str(data.get("raw_prompt", ""))
-        sanitized = str(data.get("sanitized_prompt", raw))
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"ParsedIntent.from_dict requires a mapping, got {type(data).__name__}"
+            )
+        raw_val = data.get("raw_prompt")
+        raw = "" if raw_val is None else str(raw_val)
+        san_val = data.get("sanitized_prompt")
+        sanitized = raw if san_val is None else str(san_val)
+        qt_val = data.get("query_type")
+        query_type = "GENERAL" if qt_val is None else str(qt_val)
+        req_val = data.get("requires_tool")
         return cls(
             raw_prompt=raw,
             sanitized_prompt=sanitized,
-            query_type=str(data.get("query_type", "GENERAL")),
-            goals=list(data.get("goals") or []),
-            target_paths=list(data.get("target_paths") or []),
-            requires_tool=bool(data.get("requires_tool", False)),
+            query_type=query_type,
+            goals=[str(g) for g in (data.get("goals") or [])],
+            target_paths=[str(p) for p in (data.get("target_paths") or [])],
+            requires_tool=False if req_val is None else bool(req_val),
             provenance=ProvenanceLevel.coerce(
                 data.get("provenance"), ProvenanceLevel.USER_DIRECT
             ),
@@ -320,6 +356,8 @@ class ToolSpec:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if self.name is None:
+            raise ValueError("ToolSpec.name must be non-empty")
         self.name = str(self.name).strip()
         if not self.name:
             raise ValueError("ToolSpec.name must be non-empty")
@@ -332,8 +370,16 @@ class ToolSpec:
             raise ValueError(
                 f"ToolSpec.parameters must be a mapping, got {type(self.parameters).__name__}"
             )
-        self.source = str(self.source or "builtin")
-        self.transport = str(self.transport or "inprocess")
+        self.source = (
+            "builtin"
+            if self.source is None
+            else (str(self.source).strip() or "builtin")
+        )
+        self.transport = (
+            "inprocess"
+            if self.transport is None
+            else (str(self.transport).strip() or "inprocess")
+        )
         self.metadata = copy.deepcopy(dict(self.metadata or {}))
         if self.metadata.get("polling") is True:
             self.is_polling = True
@@ -383,6 +429,26 @@ class ToolSpec:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ToolSpec":
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"ToolSpec.from_dict requires a mapping, got {type(data).__name__}"
+            )
+        if (
+            "parameters" in data
+            and data["parameters"] is not None
+            and not isinstance(data["parameters"], Mapping)
+        ):
+            raise ValueError(
+                f"ToolSpec.parameters must be a mapping, got {type(data['parameters']).__name__}"
+            )
+        if (
+            "inputSchema" in data
+            and data["inputSchema"] is not None
+            and not isinstance(data["inputSchema"], Mapping)
+        ):
+            raise ValueError(
+                f"ToolSpec.inputSchema must be a mapping, got {type(data['inputSchema']).__name__}"
+            )
         raw_params = data.get("parameters")
         if raw_params is None:
             raw_params = data.get("inputSchema")
@@ -391,7 +457,12 @@ class ToolSpec:
             if isinstance(raw_params, Mapping)
             else {"type": "object", "properties": {}}
         )
-        meta = copy.deepcopy(dict(data.get("metadata") or {}))
+        raw_meta = data.get("metadata")
+        if raw_meta is not None and not isinstance(raw_meta, Mapping):
+            raise ValueError(
+                f"ToolSpec.metadata must be a mapping, got {type(raw_meta).__name__}"
+            )
+        meta = copy.deepcopy(dict(raw_meta or {}))
         known_keys = {
             "name",
             "description",
@@ -412,14 +483,26 @@ class ToolSpec:
         handler = data.get("handler")
         if handler is None and data.get("handler_path") is not None:
             handler = str(data["handler_path"])
-        is_polling = bool(data.get("is_polling", False) or meta.get("polling") is True)
-        raw_timeout: Any = data["timeout_sec"] if "timeout_sec" in data else 60.0
+        raw_polling = data.get("is_polling")
+        is_polling = bool(
+            (False if raw_polling is None else raw_polling)
+            or meta.get("polling") is True
+        )
+        raw_timeout: Any = (
+            60.0 if data.get("timeout_sec") is None else data["timeout_sec"]
+        )
+        raw_name = data.get("name")
+        if raw_name is None:
+            raise ValueError("ToolSpec.name must be non-empty")
+        raw_desc = data.get("description")
+        raw_source = data.get("source")
+        raw_transport = data.get("transport")
         return cls(
-            name=str(data["name"]),
-            description=str(data.get("description", "")),
+            name=str(raw_name),
+            description="" if raw_desc is None else str(raw_desc),
             parameters=params,
-            source=str(data.get("source", "builtin")),
-            transport=str(data.get("transport", "inprocess")),
+            source="builtin" if raw_source is None else str(raw_source),
+            transport="inprocess" if raw_transport is None else str(raw_transport),
             is_polling=is_polling,
             timeout_sec=raw_timeout,
             handler=handler,
@@ -447,6 +530,8 @@ class ToolResult:
     error: Optional[str] = None
 
     def __post_init__(self) -> None:
+        if self.tool_name is None:
+            raise ValueError("ToolResult.tool_name must be non-empty")
         self.tool_name = str(self.tool_name)
         self.success = bool(self.success)
         self.stdout = "" if self.stdout is None else str(self.stdout)
@@ -470,6 +555,8 @@ class ToolResult:
         self.provenance = ProvenanceLevel.coerce(
             self.provenance, ProvenanceLevel.UNTRUSTED_TAINTED
         )
+        self.structured_data = copy.deepcopy(self.structured_data)
+        self.error = None if self.error is None else str(self.error)
         raw_byte_len = _require_non_bool_int(self.byte_length, "ToolResult.byte_length")
         if raw_byte_len < 0:
             raise ValueError(
@@ -528,25 +615,39 @@ class ToolResult:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ToolResult":
-        raw_exit: Any = data["exit_code"] if "exit_code" in data else 0
-        raw_bytes: Any = data["byte_length"] if "byte_length" in data else 0
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"ToolResult.from_dict requires a mapping, got {type(data).__name__}"
+            )
+        if "tool_name" not in data or data["tool_name"] is None:
+            raise ValueError("ToolResult.tool_name is required")
+        if "success" not in data or data["success"] is None:
+            raise ValueError("ToolResult.success is required")
+        raw_exit: Any = 0 if data.get("exit_code") is None else data["exit_code"]
+        raw_bytes: Any = 0 if data.get("byte_length") is None else data["byte_length"]
         return cls(
             tool_name=str(data["tool_name"]),
             success=bool(data["success"]),
-            stdout="" if data.get("stdout") is None else str(data.get("stdout", "")),
-            stderr="" if data.get("stderr") is None else str(data.get("stderr", "")),
+            stdout="" if data.get("stdout") is None else str(data.get("stdout")),
+            stderr="" if data.get("stderr") is None else str(data.get("stderr")),
             exit_code=raw_exit,
-            timed_out=bool(data.get("timed_out", False)),
+            timed_out=(
+                False if data.get("timed_out") is None else bool(data.get("timed_out"))
+            ),
             killed_pgid=data.get("killed_pgid"),
-            retryable=bool(data.get("retryable", False)),
-            truncated=bool(data.get("truncated", False)),
+            retryable=(
+                False if data.get("retryable") is None else bool(data.get("retryable"))
+            ),
+            truncated=(
+                False if data.get("truncated") is None else bool(data.get("truncated"))
+            ),
             byte_length=raw_bytes,
             evidence_id=data.get("evidence_id"),
             provenance=ProvenanceLevel.coerce(
                 data.get("provenance"), ProvenanceLevel.UNTRUSTED_TAINTED
             ),
             structured_data=copy.deepcopy(data.get("structured_data")),
-            error=data.get("error"),
+            error=None if data.get("error") is None else str(data.get("error")),
         )
 
 
@@ -561,14 +662,19 @@ class GateVerdict:
     details: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if self.gate_id is None:
+            raise ValueError(
+                f"Invalid gate_id {self.gate_id!r}; expected one of {VALID_GATE_IDS}"
+            )
         self.gate_id = str(self.gate_id).strip().upper()
         if self.gate_id not in VALID_GATE_IDS:
             raise ValueError(
                 f"Invalid gate_id {self.gate_id!r}; expected one of {VALID_GATE_IDS}"
             )
         self.passed = bool(self.passed)
-        self.reasons = [str(r) for r in (self.reasons or [])]
-        self.details = dict(self.details or {})
+        self.reasons = [str(r) for r in copy.deepcopy(list(self.reasons or []))]
+        self.remediation = None if self.remediation is None else str(self.remediation)
+        self.details = copy.deepcopy(dict(self.details or {}))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -584,12 +690,27 @@ class GateVerdict:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "GateVerdict":
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"GateVerdict.from_dict requires a mapping, got {type(data).__name__}"
+            )
+        if "gate_id" not in data or data["gate_id"] is None:
+            raise ValueError("GateVerdict.gate_id is required")
+        if "passed" not in data or data["passed"] is None:
+            raise ValueError("GateVerdict.passed is required")
+        raw_details = data.get("details")
+        if raw_details is not None and not isinstance(raw_details, Mapping):
+            raise ValueError("GateVerdict.details must be a mapping")
         return cls(
             gate_id=str(data["gate_id"]),
             passed=bool(data["passed"]),
             reasons=list(data.get("reasons") or []),
-            remediation=data.get("remediation"),
-            details=copy.deepcopy(dict(data.get("details") or {})),
+            remediation=(
+                None
+                if data.get("remediation") is None
+                else str(data.get("remediation"))
+            ),
+            details=copy.deepcopy(dict(raw_details or {})),
         )
 
 
@@ -684,18 +805,49 @@ class EvidenceRecord:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "EvidenceRecord":
-        raw_bytes: Any = data["byte_length"] if "byte_length" in data else 0
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"EvidenceRecord.from_dict requires a mapping, got {type(data).__name__}"
+            )
+        if "evidence_id" not in data or data["evidence_id"] is None:
+            raise ValueError("EvidenceRecord.evidence_id is required")
+        if "sha256" not in data or data["sha256"] is None:
+            raise ValueError("EvidenceRecord.sha256 is required")
+        raw_bytes: Any = 0 if data.get("byte_length") is None else data["byte_length"]
+        raw_meta = data.get("metadata")
+        if raw_meta is not None and not isinstance(raw_meta, Mapping):
+            raise ValueError("EvidenceRecord.metadata must be a mapping")
         return cls(
             evidence_id=data["evidence_id"],
             sha256=data["sha256"],
-            authority=str(data.get("authority", "shipped-artifact")),
-            confidence=str(data.get("confidence", "observed")),
-            operation=str(data.get("operation", "generic")),
-            subject_path=data.get("subject_path"),
-            payload_text=str(data.get("payload_text", "")),
+            authority=(
+                "shipped-artifact"
+                if data.get("authority") is None
+                else str(data.get("authority"))
+            ),
+            confidence=(
+                "observed"
+                if data.get("confidence") is None
+                else str(data.get("confidence"))
+            ),
+            operation=(
+                "generic"
+                if data.get("operation") is None
+                else str(data.get("operation"))
+            ),
+            subject_path=(
+                None
+                if data.get("subject_path") is None
+                else str(data.get("subject_path"))
+            ),
+            payload_text=(
+                "" if data.get("payload_text") is None else str(data.get("payload_text"))
+            ),
             byte_length=raw_bytes,
-            created_at=str(data.get("created_at", "")),
-            metadata=copy.deepcopy(dict(data.get("metadata") or {})),
+            created_at=(
+                "" if data.get("created_at") is None else str(data.get("created_at"))
+            ),
+            metadata=copy.deepcopy(dict(raw_meta or {})),
         )
 
 
@@ -720,6 +872,10 @@ class ObligationRecord:
             raise ValueError(
                 f"Invalid obligation_id {self.obligation_id!r}; expected {OBLIGATION_ID_PATTERN}"
             )
+        if self.boundary is None:
+            raise ValueError("ObligationRecord.boundary must be non-empty")
+        if self.claim is None:
+            raise ValueError("ObligationRecord.claim must be non-empty")
         self.boundary = str(self.boundary).strip()
         self.claim = str(self.claim).strip()
         if not self.boundary:
@@ -731,11 +887,20 @@ class ObligationRecord:
                 f"Invalid required_authority {self.required_authority!r}; "
                 f"expected one of {VALID_AUTHORITIES}"
             )
+        if self.status is None:
+            raise ValueError(
+                f"Invalid status None; expected one of {VALID_OBLIGATION_STATUSES}"
+            )
         self.status = str(self.status).strip().upper()
         if self.status not in VALID_OBLIGATION_STATUSES:
             raise ValueError(
                 f"Invalid status {self.status!r}; expected one of {VALID_OBLIGATION_STATUSES}"
             )
+        if self.supporting_evidence is not None and (
+            isinstance(self.supporting_evidence, (str, bytes))
+            or not hasattr(self.supporting_evidence, "__iter__")
+        ):
+            raise ValueError("ObligationRecord.supporting_evidence must be a sequence")
         validated_ev: list[str] = []
         for ev in self.supporting_evidence or []:
             if not isinstance(ev, str) or not EVIDENCE_ID_RE.match(ev):
@@ -745,6 +910,11 @@ class ObligationRecord:
             validated_ev.append(ev)
         self.supporting_evidence = validated_ev
 
+        if self.residual_unknowns is not None and (
+            isinstance(self.residual_unknowns, (str, bytes))
+            or not hasattr(self.residual_unknowns, "__iter__")
+        ):
+            raise ValueError("ObligationRecord.residual_unknowns must be a sequence")
         validated_unk: list[str] = []
         for unk in self.residual_unknowns or []:
             if not isinstance(unk, str) or not UNKNOWN_ID_RE.match(unk):
@@ -753,6 +923,9 @@ class ObligationRecord:
                 )
             validated_unk.append(unk)
         self.residual_unknowns = validated_unk
+
+        if self.artifact_path is not None:
+            self.artifact_path = str(self.artifact_path)
 
         if self.artifact_sha256 is not None:
             if not isinstance(self.artifact_sha256, str) or not SHA256_HEX_RE.match(
@@ -788,15 +961,45 @@ class ObligationRecord:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ObligationRecord":
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"ObligationRecord.from_dict requires a mapping, got {type(data).__name__}"
+            )
+        if "obligation_id" not in data or data["obligation_id"] is None:
+            raise ValueError("ObligationRecord.obligation_id is required")
+        if "boundary" not in data or data["boundary"] is None:
+            raise ValueError("ObligationRecord.boundary is required")
+        if "claim" not in data or data["claim"] is None:
+            raise ValueError("ObligationRecord.claim is required")
+        raw_ev = data.get("supporting_evidence")
+        if raw_ev is not None and (
+            isinstance(raw_ev, (str, bytes)) or not hasattr(raw_ev, "__iter__")
+        ):
+            raise ValueError("ObligationRecord.supporting_evidence must be a sequence")
+        raw_unk = data.get("residual_unknowns")
+        if raw_unk is not None and (
+            isinstance(raw_unk, (str, bytes)) or not hasattr(raw_unk, "__iter__")
+        ):
+            raise ValueError("ObligationRecord.residual_unknowns must be a sequence")
         return cls(
             obligation_id=data["obligation_id"],
             boundary=str(data["boundary"]),
             claim=str(data["claim"]),
-            required_authority=str(data.get("required_authority", "shipped-artifact")),
-            supporting_evidence=list(data.get("supporting_evidence") or []),
-            residual_unknowns=list(data.get("residual_unknowns") or []),
-            status=str(data.get("status", "PENDING")),
-            artifact_path=data.get("artifact_path"),
+            required_authority=(
+                "shipped-artifact"
+                if data.get("required_authority") is None
+                else str(data.get("required_authority"))
+            ),
+            supporting_evidence=list(raw_ev or []),
+            residual_unknowns=list(raw_unk or []),
+            status=(
+                "PENDING" if data.get("status") is None else str(data.get("status"))
+            ),
+            artifact_path=(
+                None
+                if data.get("artifact_path") is None
+                else str(data.get("artifact_path"))
+            ),
             artifact_sha256=data.get("artifact_sha256"),
         )
 
@@ -825,6 +1028,16 @@ class ResidualUnknown:
         ):
             raise ValueError(
                 f"Invalid obligation_id {self.obligation_id!r}; expected {OBLIGATION_ID_PATTERN}"
+            )
+        if self.boundary is None:
+            raise ValueError("ResidualUnknown.boundary must be non-empty")
+        if self.reason is None:
+            raise ValueError("ResidualUnknown.reason must be non-empty")
+        if self.recommended_probe is None:
+            raise ValueError("ResidualUnknown.recommended_probe must be non-empty")
+        if self.status is None:
+            raise ValueError(
+                f"Invalid ResidualUnknown status None; expected one of {VALID_UNKNOWN_STATUSES}"
             )
         self.boundary = str(self.boundary).strip()
         self.reason = str(self.reason).strip()
@@ -866,12 +1079,28 @@ class ResidualUnknown:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ResidualUnknown":
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"ResidualUnknown.from_dict requires a mapping, got {type(data).__name__}"
+            )
+        if "unknown_id" not in data or data["unknown_id"] is None:
+            raise ValueError("ResidualUnknown.unknown_id is required")
+        if "obligation_id" not in data or data["obligation_id"] is None:
+            raise ValueError("ResidualUnknown.obligation_id is required")
+        if "boundary" not in data or data["boundary"] is None:
+            raise ValueError("ResidualUnknown.boundary is required")
+        if "reason" not in data or data["reason"] is None:
+            raise ValueError("ResidualUnknown.reason is required")
         return cls(
             unknown_id=data["unknown_id"],
             obligation_id=data["obligation_id"],
             boundary=str(data["boundary"]),
             reason=str(data["reason"]),
-            recommended_probe=str(data.get("recommended_probe", "ExplorerSubagent")),
-            status=str(data.get("status", "OPEN")),
+            recommended_probe=(
+                "ExplorerSubagent"
+                if data.get("recommended_probe") is None
+                else str(data.get("recommended_probe"))
+            ),
+            status="OPEN" if data.get("status") is None else str(data.get("status")),
             resolved_by_evidence=data.get("resolved_by_evidence"),
         )

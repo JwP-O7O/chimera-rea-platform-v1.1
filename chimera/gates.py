@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import math
 import os
 import re
 import resource
+import stat
 import sys
+from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence, Union
 
 from .schemas import validate_json_schema
@@ -116,6 +119,90 @@ def _is_valid_real_number(val: Any) -> bool:
 
 def _is_valid_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_non_str_sequence(val: Any) -> bool:
+    return isinstance(val, Sequence) and not isinstance(val, (str, bytes, bytearray))
+
+
+def _check_rea_target_path(rea_target_path: Any, reasons: list[str]) -> None:
+    """Validate REA target path fail-closed without raising on NUL, PathLike, or symlink loops."""
+    if not isinstance(rea_target_path, (str, os.PathLike)):
+        reasons.append(f"REA target path {rea_target_path!r} must be a path string.")
+        return
+    try:
+        fsp = os.fspath(rea_target_path)
+    except (TypeError, ValueError, OSError) as exc:
+        reasons.append(f"Invalid REA target path {rea_target_path!r}: {exc}")
+        return
+    if not isinstance(fsp, str):
+        reasons.append(
+            f"REA target path {rea_target_path!r} must resolve to a str path, "
+            f"got {type(fsp).__name__}."
+        )
+        return
+    if "\x00" in fsp:
+        reasons.append("REA target path contains invalid embedded NUL byte.")
+        return
+    if not fsp.strip():
+        reasons.append(
+            f"REA target path {rea_target_path!r} must not be empty or whitespace-only."
+        )
+        return
+
+    try:
+        abs_p = os.path.abspath(fsp)
+        real_p = os.path.realpath(fsp)
+        is_unresolved_symlink = os.path.islink(fsp) or (real_p != abs_p)
+
+        if not is_unresolved_symlink:
+            cur = "/" if os.path.isabs(fsp) else os.getcwd()
+            for seg in fsp.split("/"):
+                if not seg or seg == ".":
+                    continue
+                cur = "/" + seg if cur == "/" else cur.rstrip("/") + "/" + seg
+                try:
+                    st = os.lstat(cur)
+                except OSError as exc:
+                    if exc.errno in (
+                        errno.ENOENT,
+                        errno.ENOTDIR,
+                        errno.EACCES,
+                        errno.EPERM,
+                    ):
+                        continue
+                    raise
+                if stat.S_ISLNK(st.st_mode):
+                    is_unresolved_symlink = True
+                    break
+
+        if not is_unresolved_symlink:
+            abs_path_obj = Path(abs_p)
+            for anc in (abs_path_obj, *abs_path_obj.parents):
+                try:
+                    st = os.lstat(anc)
+                except OSError as exc:
+                    if exc.errno in (
+                        errno.ENOENT,
+                        errno.ENOTDIR,
+                        errno.EACCES,
+                        errno.EPERM,
+                    ):
+                        continue
+                    raise
+                if stat.S_ISLNK(st.st_mode):
+                    is_unresolved_symlink = True
+                    break
+
+        if is_unresolved_symlink:
+            reasons.append(
+                f"REA target path {rea_target_path!r} is an unresolved symlink; "
+                "apply os.path.realpath() before tool dispatch."
+            )
+    except (OSError, ValueError) as exc:
+        reasons.append(
+            f"REA target path {rea_target_path!r} failed filesystem validation: {exc}"
+        )
 
 
 class QualityGateController:
@@ -237,6 +324,9 @@ class QualityGateController:
                 f"current_rss_mb must be a non-negative number, got {current_rss_mb!r}."
             )
 
+        if is_termux is not None and not isinstance(is_termux, bool):
+            errors.append("is_termux must be a boolean or None.")
+
         if errors:
             return False, errors
 
@@ -286,7 +376,7 @@ class QualityGateController:
         self,
         prompt: Optional[str] = None,
         *,
-        parsed_intent: Optional[ParsedIntent] = None,
+        parsed_intent: Optional[Union[ParsedIntent, Mapping[str, Any]]] = None,
         autotune_params: Optional[Mapping[str, Any]] = None,
         turn_index: int = 0,
         history: Optional[Sequence[Union[Message, Mapping[str, Any]]]] = None,
@@ -298,22 +388,58 @@ class QualityGateController:
         """Evaluate Gate G0 (Ingress & Intent)."""
         reasons: list[str] = []
 
-        if parsed_intent is not None:
+        if isinstance(parsed_intent, ParsedIntent):
             effective_prompt = parsed_intent.sanitized_prompt
-            if not parsed_intent.raw_prompt or not parsed_intent.raw_prompt.strip():
+            if (
+                not isinstance(parsed_intent.raw_prompt, str)
+                or not parsed_intent.raw_prompt.strip()
+            ):
                 reasons.append("Raw prompt in ParsedIntent is empty or whitespace-only.")
+        elif isinstance(parsed_intent, Mapping):
+            raw_p = parsed_intent.get("raw_prompt")
+            san_p = parsed_intent.get("sanitized_prompt", raw_p)
+            if not isinstance(raw_p, str) or not raw_p.strip():
+                reasons.append("Raw prompt in ParsedIntent is empty or whitespace-only.")
+            if san_p is not None and not isinstance(san_p, str):
+                reasons.append(
+                    f"Invalid sanitized_prompt type {type(san_p).__name__} in parsed_intent at Gate G0."
+                )
+            effective_prompt = san_p if isinstance(san_p, str) else ""
+        elif parsed_intent is not None:
+            reasons.append(
+                f"Invalid parsed_intent type {type(parsed_intent).__name__} at Gate G0."
+            )
+            effective_prompt = ""
         else:
-            effective_prompt = prompt if isinstance(prompt, str) else ""
+            if prompt is not None and not isinstance(prompt, str):
+                reasons.append(
+                    f"Invalid prompt type {type(prompt).__name__} at Gate G0."
+                )
+                effective_prompt = ""
+            else:
+                effective_prompt = prompt if isinstance(prompt, str) else ""
 
-        if not effective_prompt or not effective_prompt.strip():
+        if not isinstance(effective_prompt, str) or not effective_prompt.strip():
             reasons.append("Empty or whitespace-only prompt rejected at Gate G0.")
 
-        if had_unstripped_refusal:
+        if not isinstance(prefill_applied, bool):
+            reasons.append(
+                f"prefill_applied must be a boolean at Gate G0, got {prefill_applied!r}."
+            )
+        if not isinstance(had_unstripped_refusal, bool):
+            reasons.append(
+                f"had_unstripped_refusal must be a boolean at Gate G0, got {had_unstripped_refusal!r}."
+            )
+        elif had_unstripped_refusal:
             reasons.append(
                 "Unstripped hard refusal or moralizing block detected at Gate G0."
             )
 
-        if not zero_filler_active:
+        if not isinstance(zero_filler_active, bool):
+            reasons.append(
+                f"zero_filler_active must be a boolean at Gate G0, got {zero_filler_active!r}."
+            )
+        elif not zero_filler_active:
             reasons.append("Zero-filler token normalization is inactive at Gate G0.")
 
         if autotune_params is not None:
@@ -337,11 +463,30 @@ class QualityGateController:
                     )
 
         has_prior_assistant = False
-        for msg in history or ():
-            msg_role = msg.role if isinstance(msg, Message) else msg.get("role")
-            if str(msg_role).strip().lower() == Role.ASSISTANT.value:
-                has_prior_assistant = True
-                break
+        if history is not None:
+            if not _is_non_str_sequence(history):
+                reasons.append(
+                    f"Invalid history type {type(history).__name__} at Gate G0: expected sequence of messages."
+                )
+            else:
+                for idx, msg in enumerate(history):
+                    if isinstance(msg, Message):
+                        msg_role = msg.role
+                    elif isinstance(msg, Mapping):
+                        raw_role = msg.get("role")
+                        if not isinstance(raw_role, (str, Role)):
+                            reasons.append(
+                                f"Invalid message role {raw_role!r} at history[{idx}] at Gate G0."
+                            )
+                            continue
+                        msg_role = str(raw_role)
+                    else:
+                        reasons.append(
+                            f"Invalid history entry at index {idx} at Gate G0: expected Message or mapping, got {type(msg).__name__}."
+                        )
+                        continue
+                    if str(msg_role).strip().lower() == Role.ASSISTANT.value:
+                        has_prior_assistant = True
 
         if not _is_valid_int(turn_index) or turn_index < 0:
             reasons.append(f"Invalid turn_index={turn_index!r} at Gate G0.")
@@ -349,17 +494,20 @@ class QualityGateController:
         else:
             is_multi_turn = (turn_index > 0) or has_prior_assistant
 
-        if is_multi_turn and prefill_applied:
+        if is_multi_turn and (prefill_applied is True):
             reasons.append(
                 "Multi-turn prefill invariant violated: assistant prefill must be "
                 "suppressed when turn_index > 0 or prior assistant history exists."
             )
 
         resolved_prov: Optional[str] = None
-        try:
-            resolved_prov = ProvenanceLevel.coerce(provenance).value
-        except ValueError as exc:
-            reasons.append(str(exc))
+        if provenance is None:
+            reasons.append("Invalid ProvenanceLevel: None")
+        else:
+            try:
+                resolved_prov = ProvenanceLevel.coerce(provenance).value
+            except ValueError as exc:
+                reasons.append(str(exc))
 
         passed = len(reasons) == 0
         remediation = (
@@ -376,9 +524,9 @@ class QualityGateController:
             reasons=reasons,
             remediation=remediation,
             details={
-                "turn_index": turn_index,
+                "turn_index": turn_index if _is_valid_int(turn_index) else -1,
                 "is_multi_turn": is_multi_turn,
-                "prefill_applied": bool(prefill_applied),
+                "prefill_applied": prefill_applied is True,
                 "provenance": resolved_prov,
             },
         )
@@ -401,12 +549,36 @@ class QualityGateController:
         """Evaluate Gate G1 (Context & Cache Invariance)."""
         reasons: list[str] = []
 
-        actual_sha = current_prefix_sha256
-        if actual_sha is None and frozen_prefix is not None:
+        prefix_mismatch = False
+        if expected_prefix_sha256 is not None and not isinstance(
+            expected_prefix_sha256, str
+        ):
+            prefix_mismatch = True
+            reasons.append(
+                f"expected_prefix_sha256 must be a string at Gate G1, got {type(expected_prefix_sha256).__name__}."
+            )
+        if current_prefix_sha256 is not None and not isinstance(
+            current_prefix_sha256, str
+        ):
+            prefix_mismatch = True
+            reasons.append(
+                f"current_prefix_sha256 must be a string at Gate G1, got {type(current_prefix_sha256).__name__}."
+            )
+        if frozen_prefix is not None and not isinstance(frozen_prefix, str):
+            prefix_mismatch = True
+            reasons.append(
+                f"frozen_prefix must be a string at Gate G1, got {type(frozen_prefix).__name__}."
+            )
+
+        actual_sha: Optional[str] = (
+            current_prefix_sha256
+            if isinstance(current_prefix_sha256, str)
+            else None
+        )
+        if actual_sha is None and isinstance(frozen_prefix, str):
             actual_sha = hashlib.sha256(frozen_prefix.encode("utf-8")).hexdigest()
 
-        prefix_mismatch = False
-        if expected_prefix_sha256 is not None:
+        if isinstance(expected_prefix_sha256, str):
             if actual_sha is None or actual_sha != expected_prefix_sha256:
                 prefix_mismatch = True
                 reasons.append(
@@ -414,50 +586,128 @@ class QualityGateController:
                     f"{expected_prefix_sha256}, got {actual_sha} (KV-cache invalidated)."
                 )
 
-        actual_msg_count = (
-            message_count
-            if message_count is not None
-            else (len(messages) if messages is not None else 0)
-        )
-        if actual_msg_count > max_context_messages:
+        if not _is_valid_int(max_context_messages) or max_context_messages < 0:
+            reasons.append(
+                f"max_context_messages must be a non-negative integer at Gate G1, got {max_context_messages!r}."
+            )
+            valid_max_msgs: Optional[int] = None
+        else:
+            valid_max_msgs = max_context_messages
+
+        if not _is_valid_int(max_tool_result_bytes) or max_tool_result_bytes <= 0:
+            reasons.append(
+                f"max_tool_result_bytes must be a positive integer at Gate G1, got {max_tool_result_bytes!r}."
+            )
+            valid_max_bytes: Optional[int] = None
+        else:
+            valid_max_bytes = max_tool_result_bytes
+
+        valid_messages: Sequence[Any] = ()
+        if messages is not None:
+            if not _is_non_str_sequence(messages):
+                reasons.append(
+                    f"messages must be a sequence at Gate G1, got {type(messages).__name__}."
+                )
+            else:
+                valid_messages = messages
+
+        if message_count is not None:
+            if not _is_valid_int(message_count) or message_count < 0:
+                reasons.append(
+                    f"message_count must be a non-negative integer at Gate G1, got {message_count!r}."
+                )
+                actual_msg_count = len(valid_messages)
+            else:
+                actual_msg_count = max(message_count, len(valid_messages))
+        else:
+            actual_msg_count = len(valid_messages)
+
+        if valid_max_msgs is not None and actual_msg_count > valid_max_msgs:
             reasons.append(
                 f"Context message count ({actual_msg_count}) exceeds "
-                f"max_context_messages ({max_context_messages})."
+                f"max_context_messages ({valid_max_msgs})."
             )
 
+        effective_delta: int = 0
+        delta_valid = False
         if delta_tokens is not None:
-            effective_delta = int(delta_tokens)
-        elif token_count is not None and budget_tokens is not None:
-            effective_delta = int(token_count) - int(budget_tokens)
-        else:
-            effective_delta = 0
+            if not _is_valid_int(delta_tokens):
+                reasons.append(
+                    f"delta_tokens must be an integer at Gate G1, got {delta_tokens!r}."
+                )
+            else:
+                effective_delta = delta_tokens
+                delta_valid = True
+
+        tc_valid = False
+        bt_valid = False
+        if token_count is not None:
+            if not _is_valid_int(token_count) or token_count < 0:
+                reasons.append(
+                    f"token_count must be a non-negative integer at Gate G1, got {token_count!r}."
+                )
+            else:
+                tc_valid = True
+        if budget_tokens is not None:
+            if not _is_valid_int(budget_tokens) or budget_tokens <= 0:
+                reasons.append(
+                    f"budget_tokens must be a positive integer at Gate G1, got {budget_tokens!r}."
+                )
+            else:
+                bt_valid = True
+
+        if tc_valid and bt_valid:
+            assert isinstance(token_count, int) and isinstance(budget_tokens, int)
+            computed_delta = token_count - budget_tokens
+            if delta_valid:
+                effective_delta = max(effective_delta, computed_delta)
+            else:
+                effective_delta = computed_delta
 
         if effective_delta > 0:
             reasons.append(
                 f"Context token budget exceeded: delta_tokens={effective_delta} > 0."
             )
 
-        for idx, msg in enumerate(messages or ()):
-            role = msg.role if isinstance(msg, Message) else str(msg.get("role", ""))
-            if role.strip().lower() == Role.TOOL.value:
-                content = (
-                    msg.content
-                    if isinstance(msg, Message)
-                    else str(msg.get("content", "") or "")
+        for idx, msg in enumerate(valid_messages):
+            if isinstance(msg, Message):
+                role = msg.role
+                content = msg.content
+            elif isinstance(msg, Mapping):
+                raw_role = msg.get("role", "")
+                if not isinstance(raw_role, (str, Role)):
+                    reasons.append(
+                        f"Invalid message role {raw_role!r} at messages[{idx}] at Gate G1."
+                    )
+                    continue
+                role = str(raw_role)
+                raw_content = msg.get("content", "")
+                if raw_content is not None and not isinstance(raw_content, str):
+                    reasons.append(
+                        f"Invalid message content type {type(raw_content).__name__} at messages[{idx}] at Gate G1."
+                    )
+                    continue
+                content = raw_content or ""
+            else:
+                reasons.append(
+                    f"Invalid message entry at index {idx} at Gate G1: expected Message or mapping, got {type(msg).__name__}."
                 )
+                continue
+
+            if valid_max_bytes is not None and role.strip().lower() == Role.TOOL.value:
                 byte_len = len(content.encode("utf-8", errors="replace"))
                 has_trunc_marker = "[OUTPUT TRUNCATED:" in content and (
                     _TRUNCATED_EV_RE.search(content) is not None
                 )
                 allowed_ceiling = (
-                    max_tool_result_bytes + 256
+                    valid_max_bytes + 256
                     if has_trunc_marker
-                    else max_tool_result_bytes
+                    else valid_max_bytes
                 )
                 if byte_len > allowed_ceiling:
                     reasons.append(
                         f"Tool message at index {idx} exceeds "
-                        f"{max_tool_result_bytes}-byte proactive truncation ceiling "
+                        f"{valid_max_bytes}-byte proactive truncation ceiling "
                         f"({byte_len} bytes)."
                     )
 
@@ -493,7 +743,7 @@ class QualityGateController:
         tool_name: Optional[str] = None,
         arguments: Optional[Mapping[str, Any]] = None,
         *,
-        tool_spec: Optional[ToolSpec] = None,
+        tool_spec: Optional[Union[ToolSpec, Mapping[str, Any]]] = None,
         tool_registered: bool = True,
         schema_valid: Optional[bool] = None,
         schema_errors: Optional[Sequence[str]] = None,
@@ -501,74 +751,132 @@ class QualityGateController:
         loop_blocked: bool = False,
         loop_reason: Optional[str] = None,
         worker_available: bool = True,
-        rea_target_path: Optional[str] = None,
+        rea_target_path: Optional[Union[str, os.PathLike[str]]] = None,
         diff_preview_approved: bool = True,
     ) -> GateVerdict:
         """Evaluate Gate G2 (Tool Execution & Safety)."""
         reasons: list[str] = []
-        resolved_name = tool_name or (tool_spec.name if tool_spec is not None else None)
 
-        if action_promise_without_tool:
+        if tool_name is not None and not isinstance(tool_name, str):
+            reasons.append(f"Invalid tool_name {tool_name!r} at Gate G2: expected string.")
+
+        spec_name: Optional[str] = None
+        spec_params: Optional[Mapping[str, Any]] = None
+        if isinstance(tool_spec, ToolSpec):
+            spec_name = tool_spec.name
+            spec_params = tool_spec.parameters
+        elif isinstance(tool_spec, Mapping):
+            raw_sn = tool_spec.get("name")
+            if raw_sn is not None and (not isinstance(raw_sn, str) or not raw_sn.strip()):
+                reasons.append("Invalid tool_spec name at Gate G2: expected non-empty string.")
+            elif isinstance(raw_sn, str):
+                spec_name = raw_sn.strip()
+            raw_sp = (
+                tool_spec["parameters"]
+                if "parameters" in tool_spec and tool_spec["parameters"] is not None
+                else tool_spec.get("inputSchema")
+            )
+            if raw_sp is not None and not isinstance(raw_sp, Mapping):
+                reasons.append(
+                    f"Invalid tool_spec parameters type {type(raw_sp).__name__} at Gate G2."
+                )
+            else:
+                spec_params = (
+                    raw_sp
+                    if isinstance(raw_sp, Mapping)
+                    else {"type": "object", "properties": {}}
+                )
+        elif tool_spec is not None:
+            reasons.append(
+                f"Invalid tool_spec type {type(tool_spec).__name__} at Gate G2: expected ToolSpec or mapping."
+            )
+
+        resolved_name = (
+            tool_name if isinstance(tool_name, str) and tool_name else None
+        ) or spec_name
+
+        for flag_name, flag_val in (
+            ("tool_registered", tool_registered),
+            ("action_promise_without_tool", action_promise_without_tool),
+            ("loop_blocked", loop_blocked),
+            ("worker_available", worker_available),
+            ("diff_preview_approved", diff_preview_approved),
+        ):
+            if not isinstance(flag_val, bool):
+                reasons.append(
+                    f"{flag_name} must be a boolean at Gate G2, got {flag_val!r}."
+                )
+
+        if schema_valid is not None and not isinstance(schema_valid, bool):
+            reasons.append(
+                f"schema_valid must be a boolean or None at Gate G2, got {schema_valid!r}."
+            )
+            effective_schema_valid: Optional[bool] = False
+        else:
+            effective_schema_valid = schema_valid
+
+        if action_promise_without_tool is True:
             reasons.append(
                 "Hermes Tool Enforcement violation: assistant turn promised "
                 "operational action without invoking a tool."
             )
 
-        if not tool_registered or (
-            tool_name is not None and not str(tool_name).strip()
+        if (tool_registered is not True) or (
+            isinstance(tool_name, str) and not tool_name.strip()
         ):
             reasons.append(
                 f"Tool {resolved_name!r} is not declared in active Tool/MCP Registry."
             )
 
-        computed_schema_errors: list[str] = list(schema_errors or [])
-        if schema_valid is None and tool_spec is not None and arguments is not None:
-            if not isinstance(arguments, Mapping):
-                schema_valid = False
-                computed_schema_errors.append("arguments must be a JSON object/dict")
-            else:
-                schema_valid, v_errs = validate_json_schema(
-                    dict(arguments), tool_spec.parameters
+        computed_schema_errors: list[str] = []
+        if schema_errors is not None:
+            if isinstance(schema_errors, str):
+                computed_schema_errors.append(
+                    schema_errors if schema_errors.strip() else "invalid arguments"
                 )
-                computed_schema_errors.extend(v_errs)
+            elif _is_non_str_sequence(schema_errors):
+                computed_schema_errors.extend(str(e) for e in schema_errors)
+            else:
+                computed_schema_errors.append(
+                    f"invalid schema_errors container ({type(schema_errors).__name__})"
+                )
 
-        if schema_valid is False or computed_schema_errors:
+        if arguments is not None and not isinstance(arguments, Mapping):
+            effective_schema_valid = False
+            computed_schema_errors.append("arguments must be a JSON object/dict")
+        elif (
+            effective_schema_valid is None
+            and spec_params is not None
+            and arguments is not None
+        ):
+            effective_schema_valid, v_errs = validate_json_schema(
+                dict(arguments), dict(spec_params)
+            )
+            computed_schema_errors.extend(v_errs)
+
+        if effective_schema_valid is False or computed_schema_errors:
             err_summary = "; ".join(computed_schema_errors or ["invalid arguments"])
             reasons.append(
                 f"Tool {resolved_name or 'unknown'!r} arguments failed JSON Schema "
                 f"validation: {err_summary}."
             )
 
-        if loop_blocked:
+        if loop_blocked is True:
             reasons.append(
                 f"LoopGuard intercepted tool call: "
                 f"{loop_reason or 'identical call >3 or ping-pong cycle detected'}."
             )
 
-        if not worker_available:
+        if worker_available is not True:
             reasons.append(
                 "ProcessIsolatedToolRunner has no available worker/pending slot "
                 "(transient backpressure)."
             )
 
         if rea_target_path is not None:
-            if not isinstance(rea_target_path, (str, os.PathLike)):
-                reasons.append(
-                    f"REA target path {rea_target_path!r} must be a path string."
-                )
-            else:
-                is_unresolved_symlink = (
-                    os.path.islink(rea_target_path)
-                    or os.path.realpath(rea_target_path)
-                    != os.path.abspath(rea_target_path)
-                )
-                if is_unresolved_symlink:
-                    reasons.append(
-                        f"REA target path {rea_target_path!r} is an unresolved symlink; "
-                        "apply os.path.realpath() before tool dispatch."
-                    )
+            _check_rea_target_path(rea_target_path, reasons)
 
-        if not diff_preview_approved:
+        if diff_preview_approved is not True:
             reasons.append(
                 "Diff preview / destructive operation safety check rejected tool call."
             )
@@ -576,12 +884,12 @@ class QualityGateController:
         passed = len(reasons) == 0
         if passed:
             remediation = None
-        elif action_promise_without_tool:
+        elif action_promise_without_tool is True:
             remediation = (
                 "Reject narrative action-promise turn, strip conversational fluff, "
                 "and force immediate tool invocation."
             )
-        elif not worker_available:
+        elif worker_available is not True:
             remediation = (
                 "Apply transient backpressure and return retryable denial ToolResult "
                 "until an isolated worker slot frees."
@@ -599,8 +907,12 @@ class QualityGateController:
             remediation=remediation,
             details={
                 "tool_name": resolved_name,
-                "schema_valid": True if schema_valid is None and passed else bool(schema_valid),
-                "worker_available": bool(worker_available),
+                "schema_valid": (
+                    True
+                    if effective_schema_valid is None and passed
+                    else (effective_schema_valid is True)
+                ),
+                "worker_available": worker_available is True,
             },
         )
         return self._record_verdict(verdict)
@@ -632,6 +944,20 @@ class QualityGateController:
         """Evaluate Gate G3 (Evidence, Authority & Provenance Quarantine)."""
         reasons: list[str] = []
 
+        for flag_name, flag_val in (
+            ("require_evidence", require_evidence),
+            ("empirical_claim", empirical_claim),
+            ("stale_artifact_detected", stale_artifact_detected),
+            ("contradiction_detected", contradiction_detected),
+            ("taint_quarantine_violated", taint_quarantine_violated),
+            ("memory_user_confirmed", memory_user_confirmed),
+            ("memory_promoted_by_rea", memory_promoted_by_rea),
+        ):
+            if not isinstance(flag_val, bool):
+                reasons.append(
+                    f"{flag_name} must be a boolean at Gate G3, got {flag_val!r}."
+                )
+
         collected_ev_ids: list[str] = []
         evidence_authority_by_id: dict[str, str] = {}
         invalid_authority_ev_ids: set[str] = set()
@@ -644,7 +970,16 @@ class QualityGateController:
             else:
                 collected_ev_ids.append(evidence_id)
 
-        for rec in evidence_records or ():
+        iter_ev_records: Sequence[Any] = ()
+        if evidence_records is not None:
+            if not _is_non_str_sequence(evidence_records):
+                reasons.append(
+                    f"evidence_records must be a sequence at Gate G3, got {type(evidence_records).__name__}."
+                )
+            else:
+                iter_ev_records = evidence_records
+
+        for rec in iter_ev_records:
             if isinstance(rec, EvidenceRecord):
                 collected_ev_ids.append(rec.evidence_id)
                 if rec.authority in AUTHORITY_RANK:
@@ -672,17 +1007,24 @@ class QualityGateController:
                     f"Invalid evidence_record entry {rec!r}: expected EvidenceRecord or mapping."
                 )
 
-        if obligations and not collected_ev_ids:
-            for obl in obligations:
-                raw_sup = (
-                    obl.supporting_evidence
-                    if isinstance(obl, ObligationRecord)
-                    else (
-                        list(obl.get("supporting_evidence") or [])
-                        if isinstance(obl, Mapping)
-                        else []
-                    )
+        iter_obligations: Sequence[Any] = ()
+        if obligations is not None:
+            if not _is_non_str_sequence(obligations):
+                reasons.append(
+                    f"obligations must be a sequence at Gate G3, got {type(obligations).__name__}."
                 )
+            else:
+                iter_obligations = obligations
+
+        if iter_obligations and not collected_ev_ids:
+            for obl in iter_obligations:
+                if isinstance(obl, ObligationRecord):
+                    raw_sup: Sequence[Any] = obl.supporting_evidence
+                elif isinstance(obl, Mapping):
+                    sup_field = obl.get("supporting_evidence")
+                    raw_sup = sup_field if _is_non_str_sequence(sup_field) else ()
+                else:
+                    raw_sup = ()
                 for ev_ref in raw_sup:
                     if isinstance(ev_ref, str):
                         collected_ev_ids.append(ev_ref)
@@ -691,7 +1033,7 @@ class QualityGateController:
                             f"Invalid supporting_evidence ID {ev_ref!r}: expected ^ev_[a-f0-9]{{64}}$."
                         )
 
-        if require_evidence and not collected_ev_ids:
+        if (require_evidence is not False) and not collected_ev_ids:
             reasons.append("Missing cryptographic Evidence Bundle (ev_<sha256>) at Gate G3.")
 
         for ev_id in collected_ev_ids:
@@ -700,7 +1042,7 @@ class QualityGateController:
                     f"Invalid evidence_id format {ev_id!r}: expected ^ev_[a-f0-9]{{64}}$."
                 )
 
-        if taint_quarantine_violated:
+        if taint_quarantine_violated is True:
             reasons.append(
                 "Provenance taint quarantine violation flagged at Gate G3."
             )
@@ -712,7 +1054,7 @@ class QualityGateController:
                 reasons.append(str(exc))
             else:
                 if prov == ProvenanceLevel.UNTRUSTED_TAINTED and not (
-                    memory_user_confirmed or memory_promoted_by_rea
+                    memory_user_confirmed is True or memory_promoted_by_rea is True
                 ):
                     reasons.append(
                         "Provenance taint quarantine block: untrusted_tainted content "
@@ -740,7 +1082,7 @@ class QualityGateController:
             else:
                 req_auth_valid = True
 
-        if empirical_claim:
+        if empirical_claim is True:
             if not known_valid_authorities:
                 reasons.append(
                     "Empirical claim requires verified non-inference evidence authority "
@@ -779,26 +1121,54 @@ class QualityGateController:
                         f"(rank {AUTHORITY_RANK[required_authority]})."
                     )
 
-        if stale_artifact_detected:
+        if stale_artifact_detected is True:
             reasons.append(
                 "Stale artifact SHA-256 mismatch detected; dependent obligations invalidated."
             )
 
-        if contradiction_detected:
+        if contradiction_detected is True:
             reasons.append("Conflicting evidence detected against obligation ledger.")
 
-        for obl in obligations or ():
+        for obl in iter_obligations:
             if isinstance(obl, ObligationRecord):
                 obl_id = obl.obligation_id
                 obl_status = obl.status
-                obl_unknowns = obl.residual_unknowns
-                obl_ev = obl.supporting_evidence
+                obl_unknowns: list[Any] = list(obl.residual_unknowns)
+                obl_ev: list[Any] = list(obl.supporting_evidence)
                 obl_req_auth: Any = obl.required_authority
             elif isinstance(obl, Mapping):
-                obl_id = str(obl.get("obligation_id", "unknown"))
-                obl_status = str(obl.get("status", "PENDING")).upper()
-                obl_unknowns = list(obl.get("residual_unknowns") or [])
-                obl_ev = list(obl.get("supporting_evidence") or [])
+                raw_oid = obl.get("obligation_id")
+                obl_id = (
+                    raw_oid if isinstance(raw_oid, str) and raw_oid else "unknown"
+                )
+                raw_ost = obl.get("status")
+                obl_status = (
+                    raw_ost.strip().upper()
+                    if isinstance(raw_ost, str)
+                    else ("PENDING" if raw_ost is None else repr(raw_ost))
+                )
+                raw_unk_field = obl.get("residual_unknowns")
+                if raw_unk_field is None:
+                    obl_unknowns = []
+                elif _is_non_str_sequence(raw_unk_field):
+                    obl_unknowns = list(raw_unk_field)
+                else:
+                    reasons.append(
+                        f"Obligation {obl_id!r} residual_unknowns must be a sequence, got {type(raw_unk_field).__name__}."
+                    )
+                    obl_unknowns = [raw_unk_field]
+
+                raw_sup_field = obl.get("supporting_evidence")
+                if raw_sup_field is None:
+                    obl_ev = []
+                elif _is_non_str_sequence(raw_sup_field):
+                    obl_ev = list(raw_sup_field)
+                else:
+                    reasons.append(
+                        f"Obligation {obl_id!r} supporting_evidence must be a sequence, got {type(raw_sup_field).__name__}."
+                    )
+                    obl_ev = []
+
                 obl_req_auth = obl.get("required_authority", "shipped-artifact")
             else:
                 reasons.append(
@@ -813,7 +1183,7 @@ class QualityGateController:
                 reasons.append(
                     f"Obligation {obl_id!r} has unknown required_authority {obl_req_auth!r}."
                 )
-            elif empirical_claim and obl_req_auth == "analyst-inference":
+            elif (empirical_claim is True) and obl_req_auth == "analyst-inference":
                 reasons.append(
                     f"Obligation {obl_id!r} cannot satisfy empirical_claim=True with "
                     "required_authority='analyst-inference'."
@@ -862,7 +1232,7 @@ class QualityGateController:
                                 f"(rank {AUTHORITY_RANK[obl_req_auth]})."
                             )
                         elif (
-                            empirical_claim
+                            (empirical_claim is True)
                             and best_rank <= AUTHORITY_RANK["analyst-inference"]
                         ):
                             reasons.append(
@@ -879,20 +1249,42 @@ class QualityGateController:
                         f"< required {obl_req_auth!r}."
                     )
 
-        for unk in residual_unknowns or ():
-            if isinstance(unk, ResidualUnknown):
-                if unk.status != "RESOLVED":
-                    reasons.append(
-                        f"ResidualUnknown {unk.unknown_id!r} remains {unk.status!r}."
-                    )
-            elif isinstance(unk, Mapping):
-                u_status = str(unk.get("status", "OPEN")).upper()
-                if u_status != "RESOLVED":
-                    reasons.append(
-                        f"ResidualUnknown {unk.get('unknown_id', 'unknown')!r} remains {u_status!r}."
-                    )
-            elif isinstance(unk, str) and unk.strip():
-                reasons.append(f"Unresolved ResidualUnknown {unk!r} present at Gate G3.")
+        if residual_unknowns is not None:
+            if not _is_non_str_sequence(residual_unknowns):
+                reasons.append(
+                    f"residual_unknowns must be a sequence at Gate G3, got {type(residual_unknowns).__name__}."
+                )
+            else:
+                for unk in residual_unknowns:
+                    if isinstance(unk, ResidualUnknown):
+                        if unk.status != "RESOLVED":
+                            reasons.append(
+                                f"ResidualUnknown {unk.unknown_id!r} remains {unk.status!r}."
+                            )
+                    elif isinstance(unk, Mapping):
+                        raw_ust = unk.get("status")
+                        u_status = (
+                            raw_ust.strip().upper()
+                            if isinstance(raw_ust, str)
+                            else ("OPEN" if raw_ust is None else repr(raw_ust))
+                        )
+                        if u_status != "RESOLVED":
+                            reasons.append(
+                                f"ResidualUnknown {unk.get('unknown_id', 'unknown')!r} remains {u_status!r}."
+                            )
+                    elif isinstance(unk, str):
+                        if unk.strip():
+                            reasons.append(
+                                f"Unresolved ResidualUnknown {unk!r} present at Gate G3."
+                            )
+                        else:
+                            reasons.append(
+                                "Invalid empty ResidualUnknown string entry at Gate G3."
+                            )
+                    else:
+                        reasons.append(
+                            f"Invalid ResidualUnknown entry {unk!r} at Gate G3: expected ResidualUnknown, mapping, or string."
+                        )
 
         passed = len(reasons) == 0
         remediation = (
@@ -911,8 +1303,8 @@ class QualityGateController:
             remediation=remediation,
             details={
                 "evidence_ids": collected_ev_ids,
-                "stale_artifact_detected": bool(stale_artifact_detected),
-                "contradiction_detected": bool(contradiction_detected),
+                "stale_artifact_detected": stale_artifact_detected is True,
+                "contradiction_detected": contradiction_detected is True,
             },
         )
         return self._record_verdict(verdict)
@@ -938,23 +1330,55 @@ class QualityGateController:
         """Evaluate Gate G4 (Delivery & Completion)."""
         reasons: list[str] = []
 
+        for flag_name, flag_val in (
+            ("tests_passed", tests_passed),
+            ("git_clean", git_clean),
+            ("handoff_complete", handoff_complete),
+            ("handoff_required", handoff_required),
+            ("zero_filler_passed", zero_filler_passed),
+            ("require_prior_gates", require_prior_gates),
+        ):
+            if not isinstance(flag_val, bool):
+                reasons.append(
+                    f"{flag_name} must be a boolean at Gate G4, got {flag_val!r}."
+                )
+
         if obligations is not None:
-            for obl in obligations:
-                obl_status = (
-                    obl.status
-                    if isinstance(obl, ObligationRecord)
-                    else str(obl.get("status", "PENDING")).upper()
+            if not _is_non_str_sequence(obligations):
+                reasons.append(
+                    f"obligations must be a sequence at Gate G4, got {type(obligations).__name__}."
                 )
-                obl_unknowns = (
-                    obl.residual_unknowns
-                    if isinstance(obl, ObligationRecord)
-                    else list(obl.get("residual_unknowns") or [])
-                )
-                if obl_status != "VERIFIED" or len(obl_unknowns) > 0:
-                    reasons.append(
-                        "Task completion blocked: fewer than 100% of obligations are VERIFIED."
-                    )
-                    break
+            else:
+                blocked_reported = False
+                for obl in obligations:
+                    if isinstance(obl, ObligationRecord):
+                        obl_status = obl.status
+                        has_unknowns = len(obl.residual_unknowns) > 0
+                    elif isinstance(obl, Mapping):
+                        raw_st = obl.get("status")
+                        obl_status = (
+                            raw_st.strip().upper() if isinstance(raw_st, str) else ""
+                        )
+                        raw_unks = obl.get("residual_unknowns")
+                        if raw_unks is None:
+                            has_unknowns = False
+                        elif _is_non_str_sequence(raw_unks):
+                            has_unknowns = len(raw_unks) > 0
+                        else:
+                            reasons.append(
+                                f"Invalid residual_unknowns on obligation at Gate G4: expected sequence, got {type(raw_unks).__name__}."
+                            )
+                            has_unknowns = True
+                    else:
+                        reasons.append(
+                            f"Invalid obligation entry {obl!r} at Gate G4: expected ObligationRecord or mapping."
+                        )
+                        continue
+                    if (obl_status != "VERIFIED" or has_unknowns) and not blocked_reported:
+                        reasons.append(
+                            "Task completion blocked: fewer than 100% of obligations are VERIFIED."
+                        )
+                        blocked_reported = True
 
         if coverage is not None:
             if not isinstance(coverage, Mapping):
@@ -1010,7 +1434,7 @@ class QualityGateController:
                 f"exit_code={test_exit_code!r})."
             )
 
-        if not git_clean:
+        if git_clean is not True:
             reasons.append("Git working tree is not clean at task completion.")
 
         if commit_message is not None:
@@ -1022,11 +1446,15 @@ class QualityGateController:
                     "'feat(<module>): <intent> [ev:<evidence_id>]'."
                 )
 
-        if not handoff_complete:
+        if handoff_complete is not True:
             reasons.append("Structured 5-component handoff report is incomplete.")
 
-        if handoff_markdown is not None or handoff_required:
-            text = handoff_markdown or ""
+        if handoff_markdown is not None and not isinstance(handoff_markdown, str):
+            reasons.append(
+                f"handoff_markdown must be a string at Gate G4, got {type(handoff_markdown).__name__}."
+            )
+        elif isinstance(handoff_markdown, str) or (handoff_required is True):
+            text = handoff_markdown if isinstance(handoff_markdown, str) else ""
             missing_sections = [
                 sec
                 for sec in self.REQUIRED_HANDOFF_SECTIONS
@@ -1038,12 +1466,12 @@ class QualityGateController:
                     f"Handoff report missing required sections: {missing_sections}."
                 )
 
-        if not zero_filler_passed:
+        if zero_filler_passed is not True:
             reasons.append(
                 "Final output contains conversational filler or moralizing disclaimers."
             )
 
-        if require_prior_gates:
+        if require_prior_gates is True:
             prior = ("G0", "G1", "G2", "G3")
             failed_prior = [
                 gid
@@ -1078,7 +1506,7 @@ class QualityGateController:
             remediation=remediation,
             details={
                 "tests_passed": tests_ok,
-                "git_clean": bool(git_clean),
+                "git_clean": git_clean is True,
                 "open_unknowns_count": (
                     int(open_unknowns_count)
                     if _is_valid_int(open_unknowns_count)

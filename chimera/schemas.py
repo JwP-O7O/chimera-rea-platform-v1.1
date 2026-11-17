@@ -203,6 +203,10 @@ class _SchemaError(Exception):
     """Internal exception raised when a JSON Schema definition itself is invalid."""
 
 
+class _ValidationDepthError(Exception):
+    """Internal exception raised when instance/schema traversal exceeds _MAX_VALIDATION_DEPTH."""
+
+
 def _translate_ecma_end_anchors(pattern: str) -> str:
     """Translate unescaped ECMA-262 '$' outside '[...]' character classes into Python '\\Z'."""
     out: list[str] = []
@@ -358,11 +362,23 @@ def _resolve_local_ref(
         if isinstance(target, Mapping) and token in target:
             target = target[token]
         elif isinstance(target, list):
-            try:
-                idx = int(token)
-                target = target[idx]
-            except (ValueError, IndexError):
-                return False, None, f"Unresolvable $ref pointer {ref!r} at token {token!r}"
+            if not (
+                token == "0"
+                or (token.isascii() and token.isdigit() and not token.startswith("0"))
+            ):
+                return (
+                    False,
+                    None,
+                    f"Unresolvable $ref pointer {ref!r} at token {token!r}",
+                )
+            idx = int(token)
+            if idx < 0 or idx >= len(target):
+                return (
+                    False,
+                    None,
+                    f"Unresolvable $ref pointer {ref!r} at token {token!r}",
+                )
+            target = target[idx]
         else:
             return False, None, f"Unresolvable $ref pointer {ref!r} at token {token!r}"
     return True, target, None
@@ -887,13 +903,12 @@ def _check_json_finite(
 class _ValidateMemo:
     """Per-validation memoization context for (id(instance), id(schema)) DAG pairs."""
 
-    __slots__ = ("memo_ok", "memo_err", "sub_max_depth", "depth_limit_hits")
+    __slots__ = ("memo_ok", "memo_err", "sub_max_depth")
 
     def __init__(self) -> None:
         self.memo_ok: dict[tuple[int, int], int] = {}
-        self.memo_err: dict[tuple[int, int], str] = {}
+        self.memo_err: dict[tuple[int, int], tuple[str, int]] = {}
         self.sub_max_depth: int = 0
-        self.depth_limit_hits: int = 0
 
 
 def _validate_node(
@@ -913,24 +928,27 @@ def _validate_node(
         ctx.sub_max_depth = depth
 
     if depth > _MAX_VALIDATION_DEPTH:
-        ctx.depth_limit_hits += 1
-        errors.append(f"{path}: maximum validation depth exceeded")
-        return
+        raise _ValidationDepthError(f"{path}: maximum validation depth exceeded")
 
     memo_key = (id(instance), id(schema))
     if memo_key in ctx.memo_ok:
         cached_rel_h = ctx.memo_ok[memo_key]
-        if depth + cached_rel_h <= _MAX_VALIDATION_DEPTH:
-            if depth + cached_rel_h > ctx.sub_max_depth:
-                ctx.sub_max_depth = depth + cached_rel_h
-            return
-    elif memo_key in ctx.memo_err:
-        errors.append(f"{path}{ctx.memo_err[memo_key]}")
+        if depth + cached_rel_h > _MAX_VALIDATION_DEPTH:
+            raise _ValidationDepthError(f"{path}: maximum validation depth exceeded")
+        if depth + cached_rel_h > ctx.sub_max_depth:
+            ctx.sub_max_depth = depth + cached_rel_h
+        return
+    if memo_key in ctx.memo_err:
+        err_suffix, err_rel_h = ctx.memo_err[memo_key]
+        if depth + err_rel_h > _MAX_VALIDATION_DEPTH:
+            raise _ValidationDepthError(f"{path}: maximum validation depth exceeded")
+        if depth + err_rel_h > ctx.sub_max_depth:
+            ctx.sub_max_depth = depth + err_rel_h
+        errors.append(f"{path}{err_suffix}")
         return
 
     prev_max = ctx.sub_max_depth
     ctx.sub_max_depth = depth
-    prev_hits = ctx.depth_limit_hits
     start_errs = len(errors)
     try:
         _validate_node_body(
@@ -948,18 +966,17 @@ def _validate_node(
         if prev_max > local_max:
             ctx.sub_max_depth = prev_max
 
-    had_depth_hit = ctx.depth_limit_hits > prev_hits
-    if not had_depth_hit:
-        if len(errors) == start_errs:
-            ctx.memo_ok[memo_key] = local_max - depth
-        else:
-            first_err = errors[start_errs]
-            suffix = (
-                first_err[len(path) :]
-                if first_err.startswith(path)
-                else f": {first_err}"
-            )
-            ctx.memo_err[memo_key] = suffix
+    rel_h = local_max - depth
+    if len(errors) == start_errs:
+        ctx.memo_ok[memo_key] = rel_h
+    else:
+        first_err = errors[start_errs]
+        suffix = (
+            first_err[len(path) :]
+            if first_err.startswith(path)
+            else f": {first_err}"
+        )
+        ctx.memo_err[memo_key] = (suffix, rel_h)
 
 
 def _validate_node_body(
@@ -1400,7 +1417,7 @@ def validate_json_schema(
         if errors:
             return False, errors
         _validate_node(instance, schema, schema, "$", errors)
-    except _SchemaError as exc:
+    except (_SchemaError, _ValidationDepthError) as exc:
         return False, [str(exc)]
     except RecursionError:
         errors.append("$: maximum recursion depth exceeded during schema validation")
@@ -2163,8 +2180,79 @@ def _parse_sequence(
                         "Unclosed YAML flow collection in sequence item"
                     )
             else:
-                items.append(_parse_yaml_inline_value(item_rest))
                 idx += 1
+                is_non_plain = item_rest.startswith(('"', "'", "[", "{")) or (
+                    item_rest == "-" or item_rest.startswith("- ")
+                )
+                if not is_non_plain:
+                    cont_parts = [item_rest]
+                    while idx < n:
+                        peek_line = lines[idx]
+                        peek_stripped = peek_line.strip(" \t")
+                        if peek_stripped == "":
+                            look = _next_meaningful_line(lines, idx + 1)
+                            if look < n:
+                                look_line = lines[look]
+                                look_ws = look_line[
+                                    : len(look_line) - len(look_line.lstrip(" \t"))
+                                ]
+                                if "\t" not in look_ws and len(look_ws) > seq_indent:
+                                    look_rest = look_line[len(look_ws) :]
+                                    look_clean = _strip_yaml_inline_comment(look_rest)
+                                    is_struct = (
+                                        look_rest == "-"
+                                        or look_rest.startswith("- ")
+                                        or _is_quoted_mapping_entry(look_rest)
+                                        or (
+                                            not look_rest.startswith(('"', "'"))
+                                            and bool(
+                                                _YAML_UNQUOTED_KEY_RE.match(look_clean)
+                                            )
+                                        )
+                                    )
+                                    if not is_struct:
+                                        cont_parts.append("")
+                                        idx += 1
+                                        continue
+                            break
+                        if peek_stripped.startswith("#"):
+                            leading_comment_ws = peek_line[
+                                : len(peek_line) - len(peek_line.lstrip(" \t"))
+                            ]
+                            if "\t" in leading_comment_ws:
+                                raise ValueError(
+                                    f"Tab indentation is invalid in YAML at line {idx + 1}"
+                                )
+                            idx += 1
+                            continue
+                        leading_ws = peek_line[
+                            : len(peek_line) - len(peek_line.lstrip(" \t"))
+                        ]
+                        if "\t" in leading_ws:
+                            raise ValueError(
+                                f"Tab indentation is invalid in YAML at line {idx + 1}"
+                            )
+                        peek_indent = len(leading_ws)
+                        if peek_indent <= seq_indent:
+                            break
+                        peek_rest = peek_line[peek_indent:]
+                        peek_clean = _strip_yaml_inline_comment(peek_rest)
+                        if (
+                            peek_rest == "-"
+                            or peek_rest.startswith("- ")
+                            or _is_quoted_mapping_entry(peek_rest)
+                            or (
+                                not peek_rest.startswith(('"', "'"))
+                                and bool(_YAML_UNQUOTED_KEY_RE.match(peek_clean))
+                            )
+                        ):
+                            break
+                        cont_parts.append(peek_clean)
+                        idx += 1
+                    if len(cont_parts) > 1:
+                        items.append(_fold_yaml_lines(cont_parts))
+                        continue
+                items.append(_parse_yaml_inline_value(item_rest))
     return items, idx
 
 
