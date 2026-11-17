@@ -194,6 +194,13 @@ _UUID_FORMAT_RE = re.compile(
 )
 _URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*\Z")
 _MAX_VALIDATION_DEPTH: int = 200
+_VALID_JSON_TYPES: frozenset[str] = frozenset(
+    {"null", "boolean", "object", "array", "number", "string", "integer"}
+)
+
+
+class _SchemaError(Exception):
+    """Internal exception raised when a JSON Schema definition itself is invalid."""
 
 
 def _translate_ecma_end_anchors(pattern: str) -> str:
@@ -361,22 +368,532 @@ def _resolve_local_ref(
     return True, target, None
 
 
-def _check_json_finite(
-    instance: Any, path: str, errors: list[str], depth: int = 0
+def _check_schema_finite_and_acyclic(
+    node: Any,
+    path: str,
+    active_ids: set[int],
+    visited_heights: dict[int, int],
+    depth: int = 0,
+) -> int:
+    """Verify schema container graph has no cycles, excessive depth, non-finite floats, or non-JSON nodes."""
+    if depth > _MAX_VALIDATION_DEPTH:
+        raise _SchemaError(f"{path}: maximum schema depth exceeded")
+    if not isinstance(node, (type(None), bool, int, float, str, list, Mapping)):
+        raise _SchemaError(
+            f"{path}: unsupported non-JSON value in schema of type {type(node).__name__}"
+        )
+    if isinstance(node, float) and not math.isfinite(node):
+        raise _SchemaError(f"{path}: non-finite float {node!r} in schema")
+    if isinstance(node, list):
+        obj_id = id(node)
+        if obj_id in active_ids:
+            raise _SchemaError(f"{path}: circular reference detected in schema")
+        if obj_id in visited_heights:
+            h = visited_heights[obj_id]
+            if depth + h > _MAX_VALIDATION_DEPTH:
+                raise _SchemaError(f"{path}: maximum schema depth exceeded")
+            return h
+        active_ids.add(obj_id)
+        max_h = 0
+        try:
+            for idx, item in enumerate(node):
+                child_h = _check_schema_finite_and_acyclic(
+                    item, f"{path}[{idx}]", active_ids, visited_heights, depth + 1
+                )
+                if 1 + child_h > max_h:
+                    max_h = 1 + child_h
+        finally:
+            active_ids.remove(obj_id)
+        visited_heights[obj_id] = max_h
+        return max_h
+    if isinstance(node, Mapping):
+        obj_id = id(node)
+        if obj_id in active_ids:
+            raise _SchemaError(f"{path}: circular reference detected in schema")
+        if obj_id in visited_heights:
+            h = visited_heights[obj_id]
+            if depth + h > _MAX_VALIDATION_DEPTH:
+                raise _SchemaError(f"{path}: maximum schema depth exceeded")
+            return h
+        active_ids.add(obj_id)
+        max_h = 0
+        try:
+            for k, val in node.items():
+                if not isinstance(k, str):
+                    raise _SchemaError(
+                        f"{path}: schema key {k!r} must be a string (got {type(k).__name__})"
+                    )
+                child_h = _check_schema_finite_and_acyclic(
+                    val, f"{path}.{k}", active_ids, visited_heights, depth + 1
+                )
+                if 1 + child_h > max_h:
+                    max_h = 1 + child_h
+        finally:
+            active_ids.remove(obj_id)
+        visited_heights[obj_id] = max_h
+        return max_h
+    return 0
+
+
+def _check_unguarded_ref_cycle(
+    node: Any,
+    s_path: str,
+    root_schema: Any,
+    active_refs: frozenset[str],
+    grey_ids: set[int],
+    black_ids: set[int],
+    depth: int = 0,
 ) -> None:
-    """Recursively reject non-finite floats (NaN/+-Inf) and excessive nesting anywhere in instance."""
+    """Detect unguarded same-location $ref cycles across $ref / allOf / anyOf / oneOf / not."""
+    if depth > _MAX_VALIDATION_DEPTH:
+        raise _SchemaError(f"{s_path}: maximum schema depth exceeded")
+    if not isinstance(node, Mapping):
+        return
+    node_id = id(node)
+    if node_id in black_ids:
+        return
+    if node_id in grey_ids:
+        raise _SchemaError(f"{s_path}: cyclic $ref detected")
+    grey_ids.add(node_id)
+    try:
+        if "$ref" in node:
+            ref_str = node["$ref"]
+            if not isinstance(ref_str, str):
+                raise _SchemaError(f"{s_path}: $ref must be a string")
+            if ref_str in active_refs:
+                raise _SchemaError(f"{s_path}: cyclic $ref detected for {ref_str!r}")
+            ok, resolved, err_msg = _resolve_local_ref(ref_str, root_schema)
+            if not ok:
+                raise _SchemaError(f"{s_path}: {err_msg}")
+            if isinstance(resolved, Mapping) and id(resolved) in grey_ids:
+                raise _SchemaError(f"{s_path}: cyclic $ref detected for {ref_str!r}")
+            _check_unguarded_ref_cycle(
+                resolved,
+                s_path,
+                root_schema,
+                active_refs | {ref_str},
+                grey_ids,
+                black_ids,
+                depth + 1,
+            )
+        for kw in ("allOf", "anyOf", "oneOf"):
+            if kw in node and isinstance(node[kw], list):
+                for idx, branch in enumerate(node[kw]):
+                    _check_unguarded_ref_cycle(
+                        branch,
+                        f"{s_path}.{kw}[{idx}]",
+                        root_schema,
+                        active_refs,
+                        grey_ids,
+                        black_ids,
+                        depth + 1,
+                    )
+        if "not" in node:
+            _check_unguarded_ref_cycle(
+                node["not"],
+                f"{s_path}.not",
+                root_schema,
+                active_refs,
+                grey_ids,
+                black_ids,
+                depth + 1,
+            )
+    finally:
+        grey_ids.remove(node_id)
+    black_ids.add(node_id)
+
+
+def _validate_schema_node_static(
+    subschema: Any,
+    s_path: str,
+    root_schema: Any,
+    seen_subschema_ids: set[int],
+    safe_unguarded_ids: set[int],
+    depth: int = 0,
+) -> None:
+    """Validate Draft 2020-12 subschema structure so broken subschemas never fail open in combinators."""
+    if depth > _MAX_VALIDATION_DEPTH:
+        raise _SchemaError(f"{s_path}: maximum schema depth exceeded")
+    if isinstance(subschema, bool):
+        return
+    if not isinstance(subschema, Mapping):
+        raise _SchemaError(
+            f"{s_path}: schema must be a dict or bool, got {type(subschema).__name__}"
+        )
+
+    sub_id = id(subschema)
+    if sub_id in seen_subschema_ids:
+        return
+    seen_subschema_ids.add(sub_id)
+
+    if "$schema" in subschema and not isinstance(subschema["$schema"], str):
+        raise _SchemaError(f"{s_path}: $schema must be a string")
+
+    for defs_kw in ("$defs", "definitions"):
+        if defs_kw in subschema:
+            defs_map = subschema[defs_kw]
+            if not isinstance(defs_map, Mapping):
+                raise _SchemaError(f"{s_path}: {defs_kw} must be an object/dict")
+            for def_key, def_schema in defs_map.items():
+                _validate_schema_node_static(
+                    def_schema,
+                    f"{s_path}.{defs_kw}.{def_key}",
+                    root_schema,
+                    seen_subschema_ids,
+                    safe_unguarded_ids,
+                    depth + 1,
+                )
+
+    if "$ref" in subschema:
+        ref_str = subschema["$ref"]
+        if not isinstance(ref_str, str):
+            raise _SchemaError(f"{s_path}: $ref must be a string")
+        ok, resolved, err_msg = _resolve_local_ref(ref_str, root_schema)
+        if not ok:
+            raise _SchemaError(f"{s_path}: {err_msg}")
+        _check_unguarded_ref_cycle(
+            subschema,
+            s_path,
+            root_schema,
+            frozenset(),
+            set(),
+            safe_unguarded_ids,
+            depth,
+        )
+        _validate_schema_node_static(
+            resolved,
+            f"{s_path}.$ref",
+            root_schema,
+            seen_subschema_ids,
+            safe_unguarded_ids,
+            depth + 1,
+        )
+
+    if "type" in subschema:
+        expected_type = subschema["type"]
+        if isinstance(expected_type, str):
+            if expected_type not in _VALID_JSON_TYPES:
+                raise _SchemaError(
+                    f"{s_path}: invalid schema 'type' specification {expected_type!r}"
+                )
+        elif isinstance(expected_type, list):
+            if not expected_type or not all(
+                isinstance(t, str) and t in _VALID_JSON_TYPES for t in expected_type
+            ):
+                raise _SchemaError(
+                    f"{s_path}: invalid schema 'type' specification {expected_type!r}"
+                )
+        else:
+            raise _SchemaError(
+                f"{s_path}: invalid schema 'type' specification {expected_type!r}"
+            )
+
+    if "enum" in subschema and not isinstance(subschema["enum"], list):
+        raise _SchemaError(f"{s_path}: schema 'enum' must be a list")
+
+    for num_kw in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"):
+        if num_kw in subschema and not _is_json_number(subschema[num_kw]):
+            raise _SchemaError(
+                f"{s_path}: schema '{num_kw}' must be a finite number, got {subschema[num_kw]!r}"
+            )
+
+    if "multipleOf" in subschema:
+        mult = subschema["multipleOf"]
+        if not _is_json_number(mult) or mult <= 0:
+            raise _SchemaError(
+                f"{s_path}: invalid schema 'multipleOf' {mult!r} (must be > 0)"
+            )
+
+    for len_kw in (
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "minProperties",
+        "maxProperties",
+    ):
+        if len_kw in subschema:
+            bound = subschema[len_kw]
+            if not _is_json_integer(bound) or int(bound) < 0:
+                raise _SchemaError(
+                    f"{s_path}: schema '{len_kw}' must be a non-negative integer, got {bound!r}"
+                )
+
+    if "pattern" in subschema:
+        pat = subschema["pattern"]
+        if not isinstance(pat, str):
+            raise _SchemaError(
+                f"{s_path}: schema 'pattern' must be a string, got {pat!r}"
+            )
+        try:
+            _compile_regex(pat)
+        except re.error as exc:
+            raise _SchemaError(
+                f"{s_path}: invalid regex pattern {pat!r}: {exc}"
+            ) from exc
+
+    if "format" in subschema and not isinstance(subschema["format"], str):
+        raise _SchemaError(
+            f"{s_path}: schema 'format' must be a string, got {subschema['format']!r}"
+        )
+
+    if "uniqueItems" in subschema and not isinstance(subschema["uniqueItems"], bool):
+        raise _SchemaError(
+            f"{s_path}: schema 'uniqueItems' must be a boolean, got {subschema['uniqueItems']!r}"
+        )
+
+    if "prefixItems" in subschema:
+        prefix_schemas = subschema["prefixItems"]
+        if not isinstance(prefix_schemas, list):
+            raise _SchemaError(f"{s_path}: schema 'prefixItems' must be a list")
+        for idx, p_sub in enumerate(prefix_schemas):
+            _validate_schema_node_static(
+                p_sub,
+                f"{s_path}.prefixItems[{idx}]",
+                root_schema,
+                seen_subschema_ids,
+                safe_unguarded_ids,
+                depth + 1,
+            )
+
+    if "items" in subschema:
+        items_schema = subschema["items"]
+        if not isinstance(items_schema, (Mapping, bool)):
+            raise _SchemaError(
+                f"{s_path}: schema 'items' must be a dict or bool, got {type(items_schema).__name__}"
+            )
+        _validate_schema_node_static(
+            items_schema,
+            f"{s_path}.items",
+            root_schema,
+            seen_subschema_ids,
+            safe_unguarded_ids,
+            depth + 1,
+        )
+
+    if "required" in subschema:
+        req = subschema["required"]
+        if not isinstance(req, list) or not all(isinstance(k, str) for k in req):
+            raise _SchemaError(
+                f"{s_path}: schema 'required' must be a list of strings"
+            )
+
+    if "propertyNames" in subschema:
+        pn_schema = subschema["propertyNames"]
+        if not isinstance(pn_schema, (Mapping, bool)):
+            raise _SchemaError(
+                f"{s_path}: schema 'propertyNames' must be a dict or bool, got {type(pn_schema).__name__}"
+            )
+        _validate_schema_node_static(
+            pn_schema,
+            f"{s_path}.propertyNames",
+            root_schema,
+            seen_subschema_ids,
+            safe_unguarded_ids,
+            depth + 1,
+        )
+
+    if "properties" in subschema:
+        props = subschema["properties"]
+        if not isinstance(props, Mapping):
+            raise _SchemaError(f"{s_path}: schema 'properties' must be an object/dict")
+        for prop_key, prop_schema in props.items():
+            _validate_schema_node_static(
+                prop_schema,
+                f"{s_path}.properties.{prop_key}",
+                root_schema,
+                seen_subschema_ids,
+                safe_unguarded_ids,
+                depth + 1,
+            )
+
+    if "patternProperties" in subschema:
+        pat_props = subschema["patternProperties"]
+        if not isinstance(pat_props, Mapping):
+            raise _SchemaError(
+                f"{s_path}: schema 'patternProperties' must be an object/dict"
+            )
+        for pat_str, pat_schema in pat_props.items():
+            if not isinstance(pat_str, str):
+                raise _SchemaError(
+                    f"{s_path}: patternProperties key {pat_str!r} must be a string"
+                )
+            try:
+                _compile_regex(pat_str)
+            except re.error as exc:
+                raise _SchemaError(
+                    f"{s_path}: invalid patternProperties regex {pat_str!r}: {exc}"
+                ) from exc
+            _validate_schema_node_static(
+                pat_schema,
+                f"{s_path}.patternProperties.{pat_str}",
+                root_schema,
+                seen_subschema_ids,
+                safe_unguarded_ids,
+                depth + 1,
+            )
+
+    if "additionalProperties" in subschema:
+        addl = subschema["additionalProperties"]
+        if not isinstance(addl, (Mapping, bool)):
+            raise _SchemaError(
+                f"{s_path}: invalid additionalProperties schema {addl!r}"
+            )
+        _validate_schema_node_static(
+            addl,
+            f"{s_path}.additionalProperties",
+            root_schema,
+            seen_subschema_ids,
+            safe_unguarded_ids,
+            depth + 1,
+        )
+
+    for comb_kw in ("allOf", "anyOf", "oneOf"):
+        if comb_kw in subschema:
+            branches = subschema[comb_kw]
+            if not isinstance(branches, list) or len(branches) == 0:
+                raise _SchemaError(
+                    f"{s_path}: schema '{comb_kw}' must be a non-empty list"
+                )
+            for idx, branch in enumerate(branches):
+                _validate_schema_node_static(
+                    branch,
+                    f"{s_path}.{comb_kw}[{idx}]",
+                    root_schema,
+                    seen_subschema_ids,
+                    safe_unguarded_ids,
+                    depth + 1,
+                )
+
+    if "not" in subschema:
+        _validate_schema_node_static(
+            subschema["not"],
+            f"{s_path}.not",
+            root_schema,
+            seen_subschema_ids,
+            safe_unguarded_ids,
+            depth + 1,
+        )
+
+
+def _check_json_finite(
+    instance: Any,
+    path: str,
+    errors: list[str],
+    active_ids: set[int],
+    visited_heights: Optional[dict[int, int]] = None,
+    visited_bad: Optional[dict[int, str]] = None,
+    depth: int = 0,
+) -> int:
+    """Verify instance adheres strictly to the finite, acyclic JSON data model."""
+    if visited_heights is None:
+        visited_heights = {}
+    if visited_bad is None:
+        visited_bad = {}
     if depth > _MAX_VALIDATION_DEPTH:
         errors.append(f"{path}: maximum validation depth exceeded")
-        return
+        return 0
+    if not isinstance(instance, (type(None), bool, int, float, str, list, dict)):
+        errors.append(
+            f"{path}: unsupported non-JSON value of type {type(instance).__name__}"
+        )
+        return 0
     if isinstance(instance, float) and not math.isfinite(instance):
         errors.append(f"{path}: non-finite float {instance!r} is not valid JSON")
-        return
+        return 0
     if isinstance(instance, list):
-        for idx, item in enumerate(instance):
-            _check_json_finite(item, f"{path}[{idx}]", errors, depth + 1)
-    elif isinstance(instance, dict):
-        for k, val in instance.items():
-            _check_json_finite(val, f"{path}.{k}", errors, depth + 1)
+        obj_id = id(instance)
+        if obj_id in active_ids:
+            errors.append(f"{path}: circular reference detected in instance")
+            return 0
+        if obj_id in visited_bad:
+            errors.append(f"{path}{visited_bad[obj_id]}")
+            return 0
+        if obj_id in visited_heights:
+            h = visited_heights[obj_id]
+            if depth + h > _MAX_VALIDATION_DEPTH:
+                errors.append(f"{path}: maximum validation depth exceeded")
+            return h
+        active_ids.add(obj_id)
+        start_errs = len(errors)
+        max_h = 0
+        try:
+            for idx, item in enumerate(instance):
+                child_h = _check_json_finite(
+                    item,
+                    f"{path}[{idx}]",
+                    errors,
+                    active_ids,
+                    visited_heights,
+                    visited_bad,
+                    depth + 1,
+                )
+                if 1 + child_h > max_h:
+                    max_h = 1 + child_h
+        finally:
+            active_ids.remove(obj_id)
+        if len(errors) == start_errs:
+            visited_heights[obj_id] = max_h
+        else:
+            first_err = errors[start_errs]
+            suffix = first_err[len(path) :] if first_err.startswith(path) else f": {first_err}"
+            visited_bad[obj_id] = suffix
+        return max_h
+    if isinstance(instance, dict):
+        obj_id = id(instance)
+        if obj_id in active_ids:
+            errors.append(f"{path}: circular reference detected in instance")
+            return 0
+        if obj_id in visited_bad:
+            errors.append(f"{path}{visited_bad[obj_id]}")
+            return 0
+        if obj_id in visited_heights:
+            h = visited_heights[obj_id]
+            if depth + h > _MAX_VALIDATION_DEPTH:
+                errors.append(f"{path}: maximum validation depth exceeded")
+            return h
+        active_ids.add(obj_id)
+        start_errs = len(errors)
+        max_h = 0
+        try:
+            for k, val in instance.items():
+                if not isinstance(k, str):
+                    errors.append(
+                        f"{path}: object key {k!r} must be a string (got {type(k).__name__})"
+                    )
+                child_h = _check_json_finite(
+                    val,
+                    f"{path}.{k}",
+                    errors,
+                    active_ids,
+                    visited_heights,
+                    visited_bad,
+                    depth + 1,
+                )
+                if 1 + child_h > max_h:
+                    max_h = 1 + child_h
+        finally:
+            active_ids.remove(obj_id)
+        if len(errors) == start_errs:
+            visited_heights[obj_id] = max_h
+        else:
+            first_err = errors[start_errs]
+            suffix = first_err[len(path) :] if first_err.startswith(path) else f": {first_err}"
+            visited_bad[obj_id] = suffix
+        return max_h
+    return 0
+
+
+class _ValidateMemo:
+    """Per-validation memoization context for (id(instance), id(schema)) DAG pairs."""
+
+    __slots__ = ("memo_ok", "memo_err", "sub_max_depth", "depth_limit_hits")
+
+    def __init__(self) -> None:
+        self.memo_ok: dict[tuple[int, int], int] = {}
+        self.memo_err: dict[tuple[int, int], str] = {}
+        self.sub_max_depth: int = 0
+        self.depth_limit_hits: int = 0
 
 
 def _validate_node(
@@ -387,11 +904,74 @@ def _validate_node(
     errors: list[str],
     active_refs_at_path: frozenset[tuple[str, str]] = frozenset(),
     depth: int = 0,
+    ctx: Optional[_ValidateMemo] = None,
 ) -> None:
+    if ctx is None:
+        ctx = _ValidateMemo()
+
+    if depth > ctx.sub_max_depth:
+        ctx.sub_max_depth = depth
+
     if depth > _MAX_VALIDATION_DEPTH:
+        ctx.depth_limit_hits += 1
         errors.append(f"{path}: maximum validation depth exceeded")
         return
 
+    memo_key = (id(instance), id(schema))
+    if memo_key in ctx.memo_ok:
+        cached_rel_h = ctx.memo_ok[memo_key]
+        if depth + cached_rel_h <= _MAX_VALIDATION_DEPTH:
+            if depth + cached_rel_h > ctx.sub_max_depth:
+                ctx.sub_max_depth = depth + cached_rel_h
+            return
+    elif memo_key in ctx.memo_err:
+        errors.append(f"{path}{ctx.memo_err[memo_key]}")
+        return
+
+    prev_max = ctx.sub_max_depth
+    ctx.sub_max_depth = depth
+    prev_hits = ctx.depth_limit_hits
+    start_errs = len(errors)
+    try:
+        _validate_node_body(
+            instance,
+            schema,
+            root_schema,
+            path,
+            errors,
+            active_refs_at_path,
+            depth,
+            ctx,
+        )
+    finally:
+        local_max = ctx.sub_max_depth
+        if prev_max > local_max:
+            ctx.sub_max_depth = prev_max
+
+    had_depth_hit = ctx.depth_limit_hits > prev_hits
+    if not had_depth_hit:
+        if len(errors) == start_errs:
+            ctx.memo_ok[memo_key] = local_max - depth
+        else:
+            first_err = errors[start_errs]
+            suffix = (
+                first_err[len(path) :]
+                if first_err.startswith(path)
+                else f": {first_err}"
+            )
+            ctx.memo_err[memo_key] = suffix
+
+
+def _validate_node_body(
+    instance: Any,
+    schema: Any,
+    root_schema: Any,
+    path: str,
+    errors: list[str],
+    active_refs_at_path: frozenset[tuple[str, str]],
+    depth: int,
+    ctx: _ValidateMemo,
+) -> None:
     if isinstance(instance, float) and not math.isfinite(instance):
         errors.append(f"{path}: non-finite float {instance!r} is not valid JSON")
         return
@@ -402,22 +982,20 @@ def _validate_node(
         return
 
     if not isinstance(schema, Mapping):
-        errors.append(f"{path}: schema must be a dict or bool, got {type(schema).__name__}")
-        return
+        raise _SchemaError(
+            f"{path}: schema must be a dict or bool, got {type(schema).__name__}"
+        )
 
     # 1. Local $ref resolution (Draft 2020-12 allows sibling keywords alongside $ref)
     if "$ref" in schema:
         ref_str = schema["$ref"]
         if not isinstance(ref_str, str):
-            errors.append(f"{path}: $ref must be a string")
-            return
+            raise _SchemaError(f"{path}: $ref must be a string")
         if (path, ref_str) in active_refs_at_path:
-            errors.append(f"{path}: cyclic $ref detected for {ref_str!r}")
-            return
+            raise _SchemaError(f"{path}: cyclic $ref detected for {ref_str!r}")
         ok, resolved, err_msg = _resolve_local_ref(ref_str, root_schema)
         if not ok:
-            errors.append(f"{path}: {err_msg}")
-            return
+            raise _SchemaError(f"{path}: {err_msg}")
         _validate_node(
             instance,
             resolved,
@@ -426,29 +1004,38 @@ def _validate_node(
             errors,
             active_refs_at_path | {(path, ref_str)},
             depth + 1,
+            ctx,
         )
 
     # 2. Type check (supports single string or union list like ["string", "null"])
     if "type" in schema:
         expected_type = schema["type"]
         if isinstance(expected_type, str):
+            if expected_type not in _VALID_JSON_TYPES:
+                raise _SchemaError(
+                    f"{path}: invalid schema 'type' specification {expected_type!r}"
+                )
             if not _matches_single_type(instance, expected_type):
                 errors.append(
                     f"{path}: expected type '{expected_type}', got {type(instance).__name__} ({instance!r})"
                 )
                 return
         elif isinstance(expected_type, list):
-            if not any(
-                isinstance(t, str) and _matches_single_type(instance, t)
-                for t in expected_type
+            if not expected_type or not all(
+                isinstance(t, str) and t in _VALID_JSON_TYPES for t in expected_type
             ):
+                raise _SchemaError(
+                    f"{path}: invalid schema 'type' specification {expected_type!r}"
+                )
+            if not any(_matches_single_type(instance, t) for t in expected_type):
                 errors.append(
                     f"{path}: expected type in {expected_type!r}, got {type(instance).__name__} ({instance!r})"
                 )
                 return
         else:
-            errors.append(f"{path}: invalid schema 'type' specification {expected_type!r}")
-            return
+            raise _SchemaError(
+                f"{path}: invalid schema 'type' specification {expected_type!r}"
+            )
 
     # 3. const & enum (strictly distinguishing bool vs int/float via _json_canonical_key)
     if "const" in schema:
@@ -459,11 +1046,10 @@ def _validate_node(
     if "enum" in schema:
         enum_opts = schema["enum"]
         if not isinstance(enum_opts, list):
-            errors.append(f"{path}: schema 'enum' must be a list")
-        else:
-            inst_key = _json_canonical_key(instance)
-            if not any(inst_key == _json_canonical_key(opt) for opt in enum_opts):
-                errors.append(f"{path}: {instance!r} is not one of {enum_opts!r}")
+            raise _SchemaError(f"{path}: schema 'enum' must be a list")
+        inst_key = _json_canonical_key(instance)
+        if not any(inst_key == _json_canonical_key(opt) for opt in enum_opts):
+            errors.append(f"{path}: {instance!r} is not one of {enum_opts!r}")
 
     # 4. Numeric bounds (guarded by _is_json_number so untyped subschemas never crash)
     if _is_json_number(instance):
@@ -490,10 +1076,10 @@ def _validate_node(
         if "multipleOf" in schema:
             mult = schema["multipleOf"]
             if not _is_json_number(mult) or mult <= 0:
-                errors.append(
+                raise _SchemaError(
                     f"{path}: invalid schema 'multipleOf' {mult!r} (must be > 0)"
                 )
-            elif _is_json_integer(instance) and _is_json_integer(mult):
+            if _is_json_integer(instance) and _is_json_integer(mult):
                 if int(instance) % int(mult) != 0:
                     errors.append(f"{path}: {instance!r} is not a multiple of {mult!r}")
             else:
@@ -531,16 +1117,20 @@ def _validate_node(
                 )
         if "pattern" in schema:
             pat = schema["pattern"]
-            if isinstance(pat, str):
-                try:
-                    regex = _compile_regex(pat)
-                except re.error as exc:
-                    errors.append(f"{path}: invalid regex pattern {pat!r}: {exc}")
-                else:
-                    if regex.search(instance) is None:
-                        errors.append(
-                            f"{path}: string {instance!r} does not match pattern {pat!r}"
-                        )
+            if not isinstance(pat, str):
+                raise _SchemaError(
+                    f"{path}: schema 'pattern' must be a string, got {pat!r}"
+                )
+            try:
+                regex = _compile_regex(pat)
+            except re.error as exc:
+                raise _SchemaError(
+                    f"{path}: invalid regex pattern {pat!r}: {exc}"
+                ) from exc
+            if regex.search(instance) is None:
+                errors.append(
+                    f"{path}: string {instance!r} does not match pattern {pat!r}"
+                )
         if "format" in schema and isinstance(schema["format"], str):
             fmt_err = _validate_format(instance, schema["format"])
             if fmt_err is not None:
@@ -585,6 +1175,7 @@ def _validate_node(
                         errors,
                         frozenset(),
                         depth + 1,
+                        ctx,
                     )
 
         if "items" in schema:
@@ -598,6 +1189,7 @@ def _validate_node(
                     errors,
                     frozenset(),
                     depth + 1,
+                    ctx,
                 )
 
     # 7. Object constraints (required, min/maxProperties, propertyNames, properties, patternProperties, additionalProperties)
@@ -624,6 +1216,11 @@ def _validate_node(
         if "propertyNames" in schema:
             prop_name_schema = schema["propertyNames"]
             for prop_key in instance.keys():
+                if not isinstance(prop_key, str):
+                    errors.append(
+                        f"{path}: object key {prop_key!r} must be a string (got {type(prop_key).__name__})"
+                    )
+                    continue
                 _validate_node(
                     prop_key,
                     prop_name_schema,
@@ -632,6 +1229,7 @@ def _validate_node(
                     errors,
                     frozenset(),
                     depth + 1,
+                    ctx,
                 )
 
         evaluated_keys: set[str] = set()
@@ -647,18 +1245,26 @@ def _validate_node(
                         errors,
                         frozenset(),
                         depth + 1,
+                        ctx,
                     )
 
         if "patternProperties" in schema and isinstance(
             schema["patternProperties"], Mapping
         ):
             for pat_str, pat_schema in schema["patternProperties"].items():
+                if not isinstance(pat_str, str):
+                    raise _SchemaError(
+                        f"{path}: patternProperties key {pat_str!r} must be a string"
+                    )
                 try:
                     pat_re = _compile_regex(pat_str)
                 except re.error as exc:
-                    errors.append(f"{path}: invalid patternProperties regex {pat_str!r}: {exc}")
-                    continue
+                    raise _SchemaError(
+                        f"{path}: invalid patternProperties regex {pat_str!r}: {exc}"
+                    ) from exc
                 for prop_key, prop_val in instance.items():
+                    if not isinstance(prop_key, str):
+                        continue
                     if pat_re.search(prop_key) is not None:
                         evaluated_keys.add(prop_key)
                         _validate_node(
@@ -669,6 +1275,7 @@ def _validate_node(
                             errors,
                             frozenset(),
                             depth + 1,
+                            ctx,
                         )
 
         if "additionalProperties" in schema:
@@ -690,9 +1297,10 @@ def _validate_node(
                             errors,
                             frozenset(),
                             depth + 1,
+                            ctx,
                         )
                     else:
-                        errors.append(
+                        raise _SchemaError(
                             f"{path}: invalid additionalProperties schema {addl!r}"
                         )
 
@@ -707,6 +1315,7 @@ def _validate_node(
                 errors,
                 active_refs_at_path,
                 depth + 1,
+                ctx,
             )
 
     if "anyOf" in schema and isinstance(schema["anyOf"], list):
@@ -722,6 +1331,7 @@ def _validate_node(
                 sub_errs,
                 active_refs_at_path,
                 depth + 1,
+                ctx,
             )
             if not sub_errs:
                 matched = True
@@ -744,6 +1354,7 @@ def _validate_node(
                 sub_errs,
                 active_refs_at_path,
                 depth + 1,
+                ctx,
             )
             if not sub_errs:
                 match_count += 1
@@ -769,6 +1380,7 @@ def _validate_node(
             sub_errs,
             active_refs_at_path,
             depth + 1,
+            ctx,
         )
         if not sub_errs:
             errors.append(f"{path}: value must NOT match 'not' subschema")
@@ -782,10 +1394,14 @@ def validate_json_schema(
         return False, [f"$: schema must be a dict or bool, got {type(schema).__name__}"]
     errors: list[str] = []
     try:
-        _check_json_finite(instance, "$", errors, 0)
+        _check_schema_finite_and_acyclic(schema, "$", set(), {}, 0)
+        _validate_schema_node_static(schema, "$", schema, set(), set(), 0)
+        _check_json_finite(instance, "$", errors, set(), {}, {}, 0)
         if errors:
             return False, errors
         _validate_node(instance, schema, schema, "$", errors)
+    except _SchemaError as exc:
+        return False, [str(exc)]
     except RecursionError:
         errors.append("$: maximum recursion depth exceeded during schema validation")
     return len(errors) == 0, errors
@@ -852,6 +1468,9 @@ def validate_rea_evidence_envelope(obj: dict[str, Any]) -> tuple[bool, list[str]
 
     if "structuredContent" in obj and "evidence_id" not in obj:
         errors: list[str] = []
+        _check_json_finite(obj, "$", errors, set(), {}, {}, 0)
+        if errors:
+            return False, errors
         allowed_outer = {"structuredContent", "content", "_meta", "isError"}
         for key in obj.keys():
             if key not in allowed_outer:
@@ -1481,8 +2100,71 @@ def _parse_sequence(
             item_map, idx = _parse_mapping(virtual_lines, idx, seq_indent + 1)
             items.append(item_map)
         else:
-            items.append(_parse_yaml_inline_value(item_rest))
-            idx += 1
+            unclosed_kind = _has_unclosed_quote_or_flow(raw_after_dash)
+            if unclosed_kind in ('"', "'"):
+                q_parts = [raw_after_dash.rstrip(" \t")]
+                idx += 1
+                closed_ok = False
+                while idx < n:
+                    cont_line = lines[idx]
+                    if cont_line.strip(" ") == "":
+                        q_parts.append("")
+                        idx += 1
+                        continue
+                    if cont_line.startswith("\t"):
+                        raise ValueError(
+                            f"Tab indentation is invalid in YAML at line {idx + 1}"
+                        )
+                    cont_indent = len(cont_line) - len(cont_line.lstrip(" "))
+                    if cont_indent <= seq_indent:
+                        break
+                    q_parts.append(cont_line.strip(" \t"))
+                    idx += 1
+                    joined_q = _fold_yaml_lines(q_parts)
+                    if _has_unclosed_quote_or_flow(joined_q) is None:
+                        items.append(
+                            _parse_yaml_inline_value(
+                                _strip_yaml_inline_comment(joined_q)
+                            )
+                        )
+                        closed_ok = True
+                        break
+                if not closed_ok:
+                    raise ValueError("Unclosed quoted YAML scalar in sequence item")
+            elif unclosed_kind == "flow":
+                flow_parts = [_strip_yaml_inline_comment(raw_after_dash)]
+                idx += 1
+                closed_ok = False
+                while idx < n:
+                    cont_line = lines[idx]
+                    cont_stripped = cont_line.strip(" \t")
+                    if cont_stripped == "" or cont_stripped.startswith("#"):
+                        idx += 1
+                        continue
+                    if cont_line.startswith("\t"):
+                        raise ValueError(
+                            f"Tab indentation is invalid in YAML at line {idx + 1}"
+                        )
+                    cont_indent = len(cont_line) - len(cont_line.lstrip(" "))
+                    if cont_indent < seq_indent or (
+                        cont_indent == seq_indent
+                        and not cont_stripped.startswith(("]", "}"))
+                    ):
+                        break
+                    flow_parts.append(_strip_yaml_inline_comment(cont_stripped))
+                    idx += 1
+                    joined_flow = " ".join(p for p in flow_parts if p)
+                    if _has_unclosed_quote_or_flow(joined_flow) is None:
+                        items.append(_parse_yaml_inline_value(joined_flow))
+                        closed_ok = True
+                        break
+                if not closed_ok:
+                    raise ValueError(
+                        "Unclosed YAML flow collection in sequence item"
+                    )
+            else:
+                items.append(_parse_yaml_inline_value(item_rest))
+                idx += 1
     return items, idx
 
 

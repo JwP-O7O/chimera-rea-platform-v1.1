@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -809,6 +810,146 @@ class TestDraft202012JsonSchemaEngine(unittest.TestCase):
             self.assertFalse(ok_nf)
             self.assertTrue(any("non-finite" in e for e in errs_nf), errs_nf)
 
+    def test_multi_edge_cyclic_containers_and_schemas_fail_fast_while_shared_dags_pass(
+        self,
+    ) -> None:
+        # 1. Multi-edge parent <-> 2 children cycle terminates in < 50 ms
+        parent: dict[str, Any] = {"name": "root", "children": []}
+        parent["children"] = [{"parent": parent}, {"parent": parent}]
+        t0 = time.perf_counter()
+        ok_parent, errs_parent = validate_json_schema(parent, {"type": "object"})
+        elapsed_parent_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertFalse(ok_parent)
+        self.assertTrue(
+            any("circular reference" in e for e in errs_parent), errs_parent
+        )
+        self.assertLess(elapsed_parent_ms, 50.0)
+
+        # 2. 2-branch self-referential list a = [a, a] terminates in < 50 ms
+        cyc_list: list[Any] = []
+        cyc_list.extend([cyc_list, cyc_list])
+        t1 = time.perf_counter()
+        ok_list, errs_list = validate_json_schema(cyc_list, {"type": "array"})
+        elapsed_list_ms = (time.perf_counter() - t1) * 1000.0
+        self.assertFalse(ok_list)
+        self.assertTrue(any("circular reference" in e for e in errs_list), errs_list)
+        self.assertLess(elapsed_list_ms, 50.0)
+
+        # 3. Multi-edge cyclic Python schema dict s = {}; s["allOf"] = [s, s] terminates in < 50 ms
+        cyc_schema: dict[str, Any] = {}
+        cyc_schema["allOf"] = [cyc_schema, cyc_schema]
+        t2 = time.perf_counter()
+        ok_s, errs_s = validate_json_schema(1, cyc_schema)
+        elapsed_s_ms = (time.perf_counter() - t2) * 1000.0
+        self.assertFalse(ok_s)
+        self.assertTrue(any("circular reference" in e for e in errs_s), errs_s)
+        self.assertLess(elapsed_s_ms, 50.0)
+
+        # 4. Shared non-cyclic DAG references (including 64-level diamond DAGs) pass in < 50 ms
+        shared_arr = [1, 2]
+        dag_instance = {"a": shared_arr, "b": shared_arr}
+        shared_subschema = {"type": "array", "items": {"type": "integer"}}
+        dag_schema = {
+            "type": "object",
+            "required": ["a", "b"],
+            "properties": {"a": shared_subschema, "b": shared_subschema},
+            "additionalProperties": False,
+        }
+        ok_dag, errs_dag = validate_json_schema(dag_instance, dag_schema)
+        self.assertTrue(ok_dag, errs_dag)
+        self.assertEqual(errs_dag, [])
+
+        diamond_inst: Any = [1, 2]
+        diamond_schema: dict[str, Any] = {"type": "integer"}
+        for _ in range(64):
+            diamond_inst = {"l": diamond_inst, "r": diamond_inst}
+            diamond_schema = {"allOf": [diamond_schema, diamond_schema]}
+        t3 = time.perf_counter()
+        ok_di, errs_di = validate_json_schema(diamond_inst, {"type": "object"})
+        ok_ds, errs_ds = validate_json_schema(42, diamond_schema)
+        ok_ds_bad, errs_ds_bad = validate_json_schema("not_int", diamond_schema)
+        elapsed_diam_ms = (time.perf_counter() - t3) * 1000.0
+        self.assertTrue(ok_di and ok_ds, (errs_di, errs_ds))
+        self.assertFalse(ok_ds_bad)
+        self.assertLess(elapsed_diam_ms, 50.0)
+
+    def test_non_string_dict_keys_and_non_json_containers_rejected_without_type_error(
+        self,
+    ) -> None:
+        # Non-string dict keys rejected cleanly in plain object, patternProperties, and propertyNames
+        for schema in (
+            {"type": "object"},
+            {"type": "object", "patternProperties": {"^a": {"type": "string"}}},
+            {"type": "object", "propertyNames": {"type": "string", "minLength": 1}},
+        ):
+            ok_int_k, errs_int_k = validate_json_schema({1: "v"}, schema)
+            self.assertFalse(ok_int_k)
+            self.assertTrue(
+                any("must be a string" in e for e in errs_int_k), errs_int_k
+            )
+
+        ok_nested_k, errs_nested_k = validate_json_schema(
+            {"outer": {None: "bad"}}, {"type": "object"}
+        )
+        self.assertFalse(ok_nested_k)
+        self.assertTrue(
+            any("must be a string" in e for e in errs_nested_k), errs_nested_k
+        )
+
+        # Non-JSON Python container types (tuple, set, bytes) rejected cleanly
+        for non_json_inst in (
+            {"x": (float("nan"),)},
+            {"x": (1, 2)},
+            {"x": {1, 2}},
+            {"x": b"raw"},
+            (1, 2, 3),
+        ):
+            ok_nj, errs_nj = validate_json_schema(non_json_inst, {})
+            self.assertFalse(ok_nj, f"Expected {non_json_inst!r} to fail")
+            self.assertTrue(
+                any("unsupported non-JSON value" in e for e in errs_nj), errs_nj
+            )
+
+    def test_combinators_propagate_fatal_schema_definition_errors_fail_closed(
+        self,
+    ) -> None:
+        broken_combinator_cases: tuple[tuple[Any, dict[str, Any]], ...] = (
+            ("hello", {"not": {"$ref": "#/missing"}}),
+            (
+                "hello",
+                {"$defs": {"L": {"$ref": "#/$defs/L"}}, "not": {"$ref": "#/$defs/L"}},
+            ),
+            ("hello", {"not": {"type": "string", "pattern": "[unclosed"}}),
+            (42, {"not": {"type": "string", "pattern": "[unclosed"}}),
+            ("hello", {"not": 12345}),
+            (10, {"not": {"type": "number", "multipleOf": 0}}),
+            (
+                "hello",
+                {"oneOf": [{"type": "string"}, {"type": "string", "pattern": "[unclosed"}]},
+            ),
+            ("hello", {"anyOf": [{"$ref": "#/broken_typo"}, {"type": "string"}]}),
+            ("hello", {"anyOf": [{"type": "string"}, {"$ref": "#/broken_typo"}]}),
+            ("hello", {"not": {"patternProperties": {"[unclosed": {"type": "string"}}}}),
+            ("hello", {"not": {"type": "bogus_nonexistent_type"}}),
+            ("hello", {"not": {"enum": "not_a_list"}}),
+            ("hello", {"not": {"required": [123]}}),
+            ("hello", {"not": {"additionalProperties": 999}}),
+            ("hello", {"not": {"minLength": -1}}),
+            ("hello", {"not": {"minimum": True}}),
+            ("hello", {"not": {"uniqueItems": "yes"}}),
+        )
+        for inst, bad_schema in broken_combinator_cases:
+            ok_bad, errs_bad = validate_json_schema(inst, bad_schema)
+            self.assertFalse(
+                ok_bad, f"Expected malformed schema {bad_schema!r} to fail closed"
+            )
+            self.assertGreaterEqual(len(errs_bad), 1)
+            self.assertTrue(isinstance(errs_bad[0], str) and len(errs_bad[0]) > 0)
+
+        ok_root_bad, errs_root_bad = validate_json_schema("hello", 12345)  # type: ignore[arg-type]
+        self.assertFalse(ok_root_bad)
+        self.assertGreaterEqual(len(errs_root_bad), 1)
+
 
 class TestReal255ReaMcpSchemasOnDisk(unittest.TestCase):
     """Load and validate all 255 real REA MCP schemas on the Termux filesystem."""
@@ -1377,6 +1518,42 @@ class TestReal24SkillsAndYamlParserOnDisk(unittest.TestCase):
                     total_parsed += 1
         self.assertGreaterEqual(total_parsed, 24)
 
+    def test_yaml_bare_multiline_quoted_and_flow_sequence_items(self) -> None:
+        seq_yaml = (
+            "---\n"
+            "items:\n"
+            '  - "line1\n'
+            '    line2"\n'
+            "  - 'single1\n"
+            "    single''2'\n"
+            "  - [\n"
+            "    1,\n"
+            "    2\n"
+            "  ]\n"
+            "  - {\n"
+            "    alpha: true,\n"
+            "    beta: 42\n"
+            "  }\n"
+            "---\n"
+            "Body\n"
+        )
+        fm, body = parse_yaml_frontmatter(seq_yaml)
+        self.assertEqual(
+            fm["items"],
+            [
+                "line1 line2",
+                "single1 single'2",
+                [1, 2],
+                {"alpha": True, "beta": 42},
+            ],
+        )
+        self.assertEqual(body, "Body\n")
+
+        with self.assertRaises(ValueError):
+            parse_yaml_frontmatter('---\nitems:\n  - "unclosed\n    line2\n---\n')
+        with self.assertRaises(ValueError):
+            parse_yaml_frontmatter("---\nitems:\n  - [\n    1, 2\n---\n")
+
 
 class TestQualityGateControllerAndTermuxGuards(unittest.TestCase):
     """Test Termux hardware guards, live RSS introspection, and sequential Gates G0-G4."""
@@ -1710,6 +1887,18 @@ class TestQualityGateControllerAndTermuxGuards(unittest.TestCase):
                 ctrl.evaluate_g2(
                     "inspect_elf_notes",
                     rea_target_path=os.path.realpath(via_parent_sym),
+                ).passed
+            )
+            missing_under_sym = str(sym_sub / "missing.elf")
+            self.assertFalse(
+                ctrl.evaluate_g2(
+                    "inspect_elf_notes", rea_target_path=missing_under_sym
+                ).passed
+            )
+            self.assertTrue(
+                ctrl.evaluate_g2(
+                    "inspect_elf_notes",
+                    rea_target_path=os.path.realpath(missing_under_sym),
                 ).passed
             )
 

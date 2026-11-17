@@ -552,15 +552,21 @@ class QualityGateController:
             )
 
         if rea_target_path is not None:
-            is_unresolved_symlink = os.path.islink(rea_target_path) or (
-                os.path.exists(rea_target_path)
-                and os.path.realpath(rea_target_path) != os.path.abspath(rea_target_path)
-            )
-            if is_unresolved_symlink:
+            if not isinstance(rea_target_path, (str, os.PathLike)):
                 reasons.append(
-                    f"REA target path {rea_target_path!r} is an unresolved symlink; "
-                    "apply os.path.realpath() before tool dispatch."
+                    f"REA target path {rea_target_path!r} must be a path string."
                 )
+            else:
+                is_unresolved_symlink = (
+                    os.path.islink(rea_target_path)
+                    or os.path.realpath(rea_target_path)
+                    != os.path.abspath(rea_target_path)
+                )
+                if is_unresolved_symlink:
+                    reasons.append(
+                        f"REA target path {rea_target_path!r} is an unresolved symlink; "
+                        "apply os.path.realpath() before tool dispatch."
+                    )
 
         if not diff_preview_approved:
             reasons.append(
