@@ -388,9 +388,40 @@ def _parse_canonical_int(num_str: str) -> int:
     return result
 
 
+def _enforce_json_depth(root: Any, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    """Iteratively enforce canonical JSON nesting depth without Python call-stack recursion."""
+    stack: list[tuple[Any, int]] = [(root, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(
+                f"Maximum JSON nesting depth ({max_depth}) exceeded"
+            )
+        if isinstance(node, dict):
+            next_depth = depth + 1
+            if next_depth > max_depth and node:
+                raise ValueError(
+                    f"Maximum JSON nesting depth ({max_depth}) exceeded"
+                )
+            for child in node.values():
+                if isinstance(child, (dict, list)):
+                    stack.append((child, next_depth))
+        elif isinstance(node, list):
+            next_depth = depth + 1
+            if next_depth > max_depth and node:
+                raise ValueError(
+                    f"Maximum JSON nesting depth ({max_depth}) exceeded"
+                )
+            for child in node:
+                if isinstance(child, (dict, list)):
+                    stack.append((child, next_depth))
+
+
 def _loads_canonical_json(raw_json: str) -> Any:
-    """Deserialize JSON text while supporting >4300-digit canonical integers."""
-    return json.loads(raw_json, parse_int=_parse_canonical_int)
+    """Deserialize JSON text while enforcing bounded nesting depth and >4300-digit canonical integers."""
+    parsed = json.loads(raw_json, parse_int=_parse_canonical_int)
+    _enforce_json_depth(parsed, _MAX_JSON_DEPTH)
+    return parsed
 
 
 def canonical_json_bytes(obj: Any) -> bytes:
@@ -879,6 +910,19 @@ class EvidenceStore:
                 raise EvidenceIntegrityError(
                     f"Corrupted UTF-8 payload_blob for {ev_preview}"
                 ) from exc
+            if kind == "dict":
+                try:
+                    parsed_payload = _loads_canonical_json(expected_text)
+                except TimeoutError:
+                    raise
+                except (ValueError, TypeError, RecursionError) as exc:
+                    raise EvidenceIntegrityError(
+                        f"Invalid dict JSON payload_blob for {ev_preview}: {exc}"
+                    ) from exc
+                if not isinstance(parsed_payload, dict):
+                    raise EvidenceIntegrityError(
+                        f"payload_kind='dict' payload_blob must decode to an object for {ev_preview}"
+                    )
         elif kind == "bytes":
             expected_text = blob.decode("utf-8", errors="replace")
         else:
@@ -886,19 +930,43 @@ class EvidenceStore:
                 f"Unknown payload_kind {_safe_value_preview(kind)} for {ev_preview}"
             )
 
-        if row["payload_text"] != expected_text:
+        if not isinstance(row["payload_text"], str) or row["payload_text"] != expected_text:
             raise EvidenceIntegrityError(
                 f"Tampered payload_text column detected for {ev_preview}"
             )
 
         self_addr = row["self_addressed"]
-        if self_addr not in (0, 1):
+        if (
+            isinstance(self_addr, bool)
+            or not isinstance(self_addr, int)
+            or self_addr not in (0, 1)
+        ):
             raise EvidenceIntegrityError(
                 f"Invalid self_addressed flag {_safe_value_preview(self_addr)} for {ev_preview}"
             )
         if self_addr == 1 and row["evidence_id"] != f"ev_{actual_sha}":
             raise EvidenceIntegrityError(
                 f"Self-addressed evidence_id mismatch: {ev_preview} != 'ev_{actual_sha}'"
+            )
+
+        raw_op = row["operation"]
+        if not isinstance(raw_op, str) or not raw_op.strip() or "\x00" in raw_op:
+            raise EvidenceIntegrityError(
+                f"Corrupted operation column for {ev_preview}"
+            )
+        raw_subj = row["subject_path"]
+        if raw_subj is not None and (
+            not isinstance(raw_subj, str)
+            or not raw_subj.strip()
+            or "\x00" in raw_subj
+        ):
+            raise EvidenceIntegrityError(
+                f"Corrupted subject_path column for {ev_preview}"
+            )
+        raw_ts = row["created_at"]
+        if not isinstance(raw_ts, str) or not raw_ts.strip() or "\x00" in raw_ts:
+            raise EvidenceIntegrityError(
+                f"Corrupted created_at column for {ev_preview}"
             )
 
         raw_meta_json = row["metadata_json"]
@@ -908,9 +976,11 @@ class EvidenceStore:
             )
         try:
             parsed_meta = _loads_canonical_json(raw_meta_json)
-        except Exception as exc:
+        except TimeoutError:
+            raise
+        except (ValueError, TypeError, RecursionError) as exc:
             raise EvidenceIntegrityError(
-                f"Invalid JSON in metadata_json for {ev_preview}"
+                f"Invalid JSON in metadata_json for {ev_preview}: {exc}"
             ) from exc
         if not isinstance(parsed_meta, dict):
             raise EvidenceIntegrityError(
@@ -930,7 +1000,9 @@ class EvidenceStore:
                 created_at=row["created_at"],
                 metadata=parsed_meta,
             )
-        except ValueError as exc:
+        except TimeoutError:
+            raise
+        except (ValueError, TypeError, RecursionError) as exc:
             raise EvidenceIntegrityError(
                 f"Tampered EvidenceRecord fields for {ev_preview}: {exc}"
             ) from exc
@@ -1498,17 +1570,45 @@ class ResidualUnknownMachine:
         return payload
 
     @classmethod
+    def _validate_unknown_row(cls, row: sqlite3.Row) -> dict[str, Any]:
+        unk_preview = _safe_value_preview(row["unknown_id"])
+        for ts_col in ("created_at", "updated_at"):
+            ts_val = row[ts_col]
+            if (
+                not isinstance(ts_val, str)
+                or not ts_val.strip()
+                or "\x00" in ts_val
+            ):
+                raise EvidenceIntegrityError(
+                    f"Corrupted {ts_col} in residual_unknowns for {unk_preview}"
+                )
+            try:
+                _raw_str(ts_val).encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise EvidenceIntegrityError(
+                    f"Invalid UTF-8 in {ts_col} for {unk_preview}"
+                ) from exc
+        try:
+            unk = ResidualUnknown(
+                unknown_id=row["unknown_id"],
+                obligation_id=row["obligation_id"],
+                boundary=row["boundary"],
+                reason=row["reason"],
+                recommended_probe=row["recommended_probe"],
+                status=row["status"],
+                resolved_by_evidence=row["resolved_by_evidence"],
+            )
+            return cls._emit_verified_dict(unk)
+        except TimeoutError:
+            raise
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise EvidenceIntegrityError(
+                f"Tampered ResidualUnknown row for {unk_preview}: {exc}"
+            ) from exc
+
+    @classmethod
     def _row_to_dict(cls, row: sqlite3.Row) -> dict[str, Any]:
-        unk = ResidualUnknown(
-            unknown_id=row["unknown_id"],
-            obligation_id=row["obligation_id"],
-            boundary=row["boundary"],
-            reason=row["reason"],
-            recommended_probe=row["recommended_probe"],
-            status=row["status"],
-            resolved_by_evidence=row["resolved_by_evidence"],
-        )
-        return cls._emit_verified_dict(unk)
+        return cls._validate_unknown_row(row)
 
     def record_unknown(
         self,
@@ -1545,6 +1645,7 @@ class ResidualUnknownMachine:
                 (unk_id,),
             ).fetchone()
             if existing is not None:
+                self._validate_unknown_row(existing)
                 if (
                     existing["obligation_id"] != obligation_id
                     or existing["boundary"] != clean_boundary
@@ -1681,6 +1782,7 @@ class ResidualUnknownMachine:
                 raise ValueError(
                     f"Unknown unknown_id {_safe_value_preview(unknown_id)}"
                 )
+            self._validate_unknown_row(row)
             if row["status"] == "RESOLVED":
                 raise ValueError(
                     f"Cannot mark RESOLVED ResidualUnknown {_safe_value_preview(unknown_id)} as PROBING"
@@ -1719,6 +1821,8 @@ class ResidualUnknownMachine:
                 "SELECT * FROM residual_unknowns WHERE obligation_id = ? AND status != 'RESOLVED'",
                 (obligation_id,),
             ).fetchall()
+            for row in rows:
+                self._validate_unknown_row(row)
             for row in rows:
                 uid = row["unknown_id"]
                 ev_used = (
@@ -1761,6 +1865,7 @@ class ResidualUnknownMachine:
             raise ValueError(
                 f"Unknown unknown_id {_safe_value_preview(unknown_id)}"
             )
+        self._validate_unknown_row(existing)
         if existing["status"] == "RESOLVED":
             raise ValueError(
                 f"ResidualUnknown {_safe_value_preview(unknown_id)} is already RESOLVED"
@@ -1791,6 +1896,7 @@ class ResidualUnknownMachine:
                 raise ValueError(
                     f"Unknown unknown_id {_safe_value_preview(unknown_id)}"
                 )
+            self._validate_unknown_row(row)
             if row["status"] == "RESOLVED":
                 raise ValueError(
                     f"ResidualUnknown {_safe_value_preview(unknown_id)} is already RESOLVED"
@@ -1925,6 +2031,143 @@ class ObligationLedger:
         return payload
 
     @staticmethod
+    def _validate_obligation_row_columns(
+        row: sqlite3.Row,
+    ) -> tuple[str, str, str, str, str, Optional[str], Optional[str], bool]:
+        """Validate core obligations SQLite columns and sanitize bound artifact columns."""
+        obl_id = row["obligation_id"]
+        obl_preview = _safe_value_preview(obl_id)
+        if not isinstance(obl_id, str) or not OBLIGATION_ID_RE.match(obl_id):
+            raise EvidenceIntegrityError(
+                f"Corrupted obligation_id {obl_preview} in obligations table"
+            )
+        boundary = row["boundary"]
+        claim = row["claim"]
+        for col_name, col_val in (("boundary", boundary), ("claim", claim)):
+            if (
+                not isinstance(col_val, str)
+                or not col_val.strip()
+                or "\x00" in col_val
+            ):
+                raise EvidenceIntegrityError(
+                    f"Corrupted {col_name} in obligations for {obl_preview}"
+                )
+            try:
+                _raw_str(col_val).encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise EvidenceIntegrityError(
+                    f"Invalid UTF-8 in {col_name} for {obl_preview}"
+                ) from exc
+
+        req_auth = row["required_authority"]
+        if not isinstance(req_auth, str) or req_auth not in AUTHORITY_RANK:
+            raise EvidenceIntegrityError(
+                f"Corrupted required_authority {_safe_value_preview(req_auth)} for {obl_preview}"
+            )
+        raw_status = row["status"]
+        if (
+            not isinstance(raw_status, str)
+            or raw_status not in VALID_OBLIGATION_STATUSES
+        ):
+            raise EvidenceIntegrityError(
+                f"Corrupted status {_safe_value_preview(raw_status)} for {obl_preview}"
+            )
+        raw_emp = row["empirical"]
+        if (
+            isinstance(raw_emp, bool)
+            or not isinstance(raw_emp, int)
+            or raw_emp not in (0, 1)
+        ):
+            raise EvidenceIntegrityError(
+                f"Corrupted empirical flag {_safe_value_preview(raw_emp)} for {obl_preview}"
+            )
+        for ts_col in ("created_at", "updated_at"):
+            ts_val = row[ts_col]
+            if (
+                not isinstance(ts_val, str)
+                or not ts_val.strip()
+                or "\x00" in ts_val
+            ):
+                raise EvidenceIntegrityError(
+                    f"Corrupted {ts_col} in obligations for {obl_preview}"
+                )
+            try:
+                _raw_str(ts_val).encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise EvidenceIntegrityError(
+                    f"Invalid UTF-8 in {ts_col} for {obl_preview}"
+                ) from exc
+
+        art_path = row["artifact_path"]
+        if art_path is not None:
+            if (
+                not isinstance(art_path, str)
+                or not art_path.strip()
+                or "\x00" in art_path
+            ):
+                raise EvidenceIntegrityError(
+                    f"Corrupted artifact_path in obligations for {obl_preview}"
+                )
+            try:
+                _raw_str(art_path).encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise EvidenceIntegrityError(
+                    f"Invalid UTF-8 in artifact_path for {obl_preview}"
+                ) from exc
+
+        raw_tracked = row["tracked_abspath"]
+        raw_base = row["baseline_realpath"]
+        raw_sha = row["artifact_sha256"]
+
+        sha_valid = raw_sha is None or (
+            isinstance(raw_sha, str) and bool(SHA256_HEX_RE.match(raw_sha))
+        )
+        tracked_valid = raw_tracked is None or (
+            isinstance(raw_tracked, str)
+            and bool(raw_tracked)
+            and "\x00" not in raw_tracked
+        )
+        base_valid = raw_base is None or (
+            isinstance(raw_base, str)
+            and bool(raw_base)
+            and "\x00" not in raw_base
+        )
+
+        bound_cols_tampered = False
+        if not (sha_valid and tracked_valid and base_valid):
+            bound_cols_tampered = True
+        elif art_path is None:
+            if (
+                raw_tracked is not None
+                or raw_base is not None
+                or raw_sha is not None
+            ):
+                bound_cols_tampered = True
+        else:
+            if raw_tracked is None:
+                bound_cols_tampered = True
+            elif raw_base is not None and raw_base != art_path:
+                bound_cols_tampered = True
+            elif raw_sha is not None and raw_base is None:
+                bound_cols_tampered = True
+
+        sanitized_sha: Optional[str] = (
+            _raw_str(raw_sha)
+            if (isinstance(raw_sha, str) and bool(SHA256_HEX_RE.match(raw_sha)))
+            else None
+        )
+        return (
+            _raw_str(obl_id),
+            _raw_str(boundary),
+            _raw_str(claim),
+            _raw_str(req_auth),
+            _raw_str(raw_status),
+            _raw_str(art_path) if isinstance(art_path, str) else None,
+            sanitized_sha,
+            bound_cols_tampered,
+        )
+
+    @staticmethod
     def _is_verified_bound_cols_valid(row: sqlite3.Row) -> bool:
         art_path = row["artifact_path"]
         raw_tracked = row["tracked_abspath"]
@@ -1940,8 +2183,10 @@ class ObligationLedger:
         return (
             isinstance(art_path, str)
             and bool(art_path)
+            and "\x00" not in art_path
             and isinstance(raw_tracked, str)
             and bool(raw_tracked)
+            and "\x00" not in raw_tracked
             and isinstance(baseline_real, str)
             and baseline_real == art_path
             and isinstance(expected_sha, str)
@@ -1950,36 +2195,55 @@ class ObligationLedger:
 
     @classmethod
     def _row_to_record(cls, row: sqlite3.Row) -> ObligationRecord:
+        (
+            obl_id,
+            boundary,
+            claim,
+            req_auth,
+            raw_status,
+            art_path,
+            sanitized_sha,
+            bound_cols_tampered,
+        ) = cls._validate_obligation_row_columns(row)
         sup_ev, sup_bad = _parse_id_list_json(
             row["supporting_evidence_json"], EVIDENCE_ID_RE
         )
         res_unk, unk_bad = _parse_id_list_json(
             row["residual_unknowns_json"], UNKNOWN_ID_RE
         )
-        raw_status = row["status"]
         if raw_status == "VERIFIED" and (
             sup_bad
             or not sup_ev
             or unk_bad
             or bool(res_unk)
+            or bound_cols_tampered
             or not cls._is_verified_bound_cols_valid(row)
         ):
             eff_status = "UNKNOWN"
-        elif raw_status == "PENDING" and (sup_bad or unk_bad):
+        elif raw_status == "PENDING" and (
+            sup_bad or unk_bad or bound_cols_tampered
+        ):
             eff_status = "UNKNOWN"
         else:
             eff_status = raw_status
-        return ObligationRecord(
-            obligation_id=row["obligation_id"],
-            boundary=row["boundary"],
-            claim=row["claim"],
-            required_authority=row["required_authority"],
-            supporting_evidence=sup_ev,
-            residual_unknowns=res_unk,
-            status=eff_status,
-            artifact_path=row["artifact_path"],
-            artifact_sha256=row["artifact_sha256"],
-        )
+        try:
+            return ObligationRecord(
+                obligation_id=obl_id,
+                boundary=boundary,
+                claim=claim,
+                required_authority=req_auth,
+                supporting_evidence=sup_ev,
+                residual_unknowns=res_unk,
+                status=eff_status,
+                artifact_path=art_path,
+                artifact_sha256=sanitized_sha,
+            )
+        except TimeoutError:
+            raise
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise EvidenceIntegrityError(
+                f"Tampered ObligationRecord fields for {_safe_value_preview(obl_id)}: {exc}"
+            ) from exc
 
     def build_obligation(
         self,
@@ -2071,18 +2335,19 @@ class ObligationLedger:
                 (obl_id,),
             ).fetchone()
             if existing is not None:
+                existing_rec = self._row_to_record(existing)
                 if (
                     existing["boundary"] != clean_boundary
                     or existing["claim"] != clean_claim
                     or existing["required_authority"] != required_authority
                     or existing["artifact_path"] != stored_art_path
+                    or existing["tracked_abspath"] != tracked_abspath
+                    or bool(existing["empirical"]) != empirical
                 ):
                     raise ValueError(
                         f"Conflicting ObligationRecord definition for {_safe_value_preview(obl_id)}"
                     )
-                return self._emit_verified_obligation_dict(
-                    self._row_to_record(existing)
-                )
+                return self._emit_verified_obligation_dict(existing_rec)
 
             conn.execute(
                 """
@@ -2125,8 +2390,7 @@ class ObligationLedger:
         self, status: Optional[str] = None
     ) -> list[dict[str, Any]]:
         self._ensure_open()
-        params: tuple[Any, ...] = ()
-        where_sql = ""
+        norm_st: Optional[str] = None
         if status is not None:
             if not isinstance(status, str):
                 raise ValueError(
@@ -2141,17 +2405,16 @@ class ObligationLedger:
                 raise ValueError(
                     f"Invalid status filter {_safe_value_preview(status)}; expected one of {VALID_OBLIGATION_STATUSES}"
                 )
-            where_sql = "WHERE status = ?"
-            params = (norm_st,)
         with self._db.connect() as conn:
             rows = conn.execute(
-                f"SELECT * FROM obligations {where_sql} ORDER BY created_at ASC, obligation_id ASC",
-                params,
+                "SELECT * FROM obligations ORDER BY created_at ASC, obligation_id ASC"
             ).fetchall()
-        return [
-            self._emit_verified_obligation_dict(self._row_to_record(r))
-            for r in rows
-        ]
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            rec = self._row_to_record(r)
+            if norm_st is None or rec.status == norm_st:
+                results.append(self._emit_verified_obligation_dict(rec))
+        return results
 
     def attach_evidence(
         self, obligation_id: str, evidence_ids: Sequence[str]
@@ -2169,11 +2432,17 @@ class ObligationLedger:
                 f"evidence_ids must be a sequence of evidence ID strings, got {type(evidence_ids).__name__}"
             )
 
-        cleaned_new: list[str] = []
-        for ev_id in evidence_ids:
-            clean_ev_id = _validate_evidence_id(ev_id, "evidence_id")
-            if clean_ev_id not in cleaned_new:
-                cleaned_new.append(clean_ev_id)
+        validated_new = [
+            _validate_evidence_id(ev_id, "evidence_id")
+            for ev_id in evidence_ids
+        ]
+        dedup_new: list[str] = []
+        seen_new: set[str] = set()
+        for clean_ev_id in reversed(validated_new):
+            if clean_ev_id not in seen_new:
+                seen_new.add(clean_ev_id)
+                dedup_new.append(clean_ev_id)
+        dedup_new.reverse()
 
         now = utc_now_iso()
         with self._db.write_tx() as conn:
@@ -2185,12 +2454,18 @@ class ObligationLedger:
                 raise ValueError(
                     f"Unknown obligation_id {_safe_value_preview(obligation_id)}"
                 )
-            merged, _ = _parse_id_list_json(
+            self._validate_obligation_row_columns(row)
+            existing_ids, _ = _parse_id_list_json(
                 row["supporting_evidence_json"], EVIDENCE_ID_RE
             )
-            for ev_id in cleaned_new:
-                if ev_id not in merged:
-                    merged.append(ev_id)
+            dedup_existing: list[str] = []
+            seen_existing: set[str] = set()
+            for eid in reversed(existing_ids):
+                if eid not in seen_new and eid not in seen_existing:
+                    seen_existing.add(eid)
+                    dedup_existing.append(eid)
+            dedup_existing.reverse()
+            merged = dedup_existing + dedup_new
             conn.execute(
                 """
                 UPDATE obligations
@@ -2252,14 +2527,54 @@ class ObligationLedger:
                 f"Unknown obligation_id {_safe_value_preview(obligation_id)}"
             )
 
-        clean_sup_ev_ids, sup_json_corrupt = _parse_id_list_json(
+        (
+            _,
+            boundary,
+            claim,
+            req_auth,
+            raw_status,
+            art_path,
+            sanitized_art_sha,
+            _,
+        ) = self._validate_obligation_row_columns(row)
+        pre_linked_unks = self.unknown_machine.list_unknowns(
+            obligation_id=obligation_id
+        )
+
+        raw_sup_ev_ids, sup_json_corrupt = _parse_id_list_json(
             row["supporting_evidence_json"], EVIDENCE_ID_RE
         )
-        req_auth: str = row["required_authority"]
-        boundary: str = row["boundary"]
-        claim: str = row["claim"]
-        art_path: Optional[str] = row["artifact_path"]
-        art_sha: Optional[str] = row["artifact_sha256"]
+        dedup_sup: list[str] = []
+        seen_sup: set[str] = set()
+        for eid in reversed(raw_sup_ev_ids):
+            if eid not in seen_sup:
+                seen_sup.add(eid)
+                dedup_sup.append(eid)
+        dedup_sup.reverse()
+        clean_sup_ev_ids = dedup_sup
+
+        # Pre-validate ObligationRecord construction before any unknown/ledger mutation
+        try:
+            self._emit_verified_obligation_dict(
+                ObligationRecord(
+                    obligation_id=obligation_id,
+                    boundary=boundary,
+                    claim=claim,
+                    required_authority=req_auth,
+                    supporting_evidence=clean_sup_ev_ids,
+                    residual_unknowns=[],
+                    status="UNKNOWN",
+                    artifact_path=art_path,
+                    artifact_sha256=sanitized_art_sha,
+                )
+            )
+        except TimeoutError:
+            raise
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise EvidenceIntegrityError(
+                f"Tampered ObligationRecord fields for {_safe_value_preview(obligation_id)}: {exc}"
+            ) from exc
+
         has_bound_obl_cols = any(
             row[col] is not None
             for col in (
@@ -2270,6 +2585,7 @@ class ObligationLedger:
             )
         )
 
+        slot_records: list[Optional[EvidenceRecord]] = []
         loaded_records: list[EvidenceRecord] = []
         had_missing_or_corrupt = sup_json_corrupt or (
             len(clean_sup_ev_ids) == 0
@@ -2279,10 +2595,13 @@ class ObligationLedger:
                 rec = self.evidence_store.get_evidence(ev_id)
             except EvidenceIntegrityError:
                 had_missing_or_corrupt = True
+                slot_records.append(None)
                 continue
             if rec is None:
                 had_missing_or_corrupt = True
+                slot_records.append(None)
                 continue
+            slot_records.append(rec)
             loaded_records.append(rec)
 
         has_any_subject_bound = any(
@@ -2297,17 +2616,20 @@ class ObligationLedger:
             or (req_auth != "analyst-inference")
         )
 
-        latest_contra_idx = -1
+        latest_contra_pos = -1
         had_tool_failure = False
         had_stale_subject = False
-        record_freshness: list[bool] = []
-        for idx, r in enumerate(loaded_records):
+        slot_freshness: list[bool] = []
+        for pos, r in enumerate(slot_records):
+            if r is None:
+                slot_freshness.append(False)
+                continue
             is_fresh = _is_evidence_subject_fresh(r)
-            record_freshness.append(is_fresh)
+            slot_freshness.append(is_fresh)
             if not is_fresh:
                 had_stale_subject = True
             if r.metadata.get("contradiction") is True:
-                latest_contra_idx = idx
+                latest_contra_pos = pos
             if r.metadata.get("tool_failure") is True:
                 had_tool_failure = True
 
@@ -2327,16 +2649,28 @@ class ObligationLedger:
             stale_detected = True
             recommended_probe = "REAToolBridge"
         else:
+            post_contra_count = (
+                (len(slot_records) - 1 - latest_contra_pos)
+                if latest_contra_pos >= 0
+                else 0
+            )
+            post_contra_missing_or_corrupt = False
+            post_contra_stale = False
+            post_contra_tool_failure = False
             baseline_real = row["baseline_realpath"]
-            for idx, r in enumerate(loaded_records):
-                if idx <= latest_contra_idx:
+            for pos, r in enumerate(slot_records):
+                if pos <= latest_contra_pos:
                     continue
-                if (
-                    r.metadata.get("contradiction") is True
-                    or r.metadata.get("tool_failure") is True
-                ):
+                if r is None:
+                    post_contra_missing_or_corrupt = True
                     continue
-                if not record_freshness[idx]:
+                if r.metadata.get("tool_failure") is True:
+                    post_contra_tool_failure = True
+                    continue
+                if r.metadata.get("contradiction") is True:
+                    continue
+                if not slot_freshness[pos]:
+                    post_contra_stale = True
                     continue
                 rank = AUTHORITY_RANK[r.authority]
                 if rank < req_rank:
@@ -2354,14 +2688,63 @@ class ObligationLedger:
                     and r.subject_path != baseline_real
                 ):
                     had_stale_subject = True
+                    post_contra_stale = True
                     continue
                 qualifying_records.append(r)
 
             if not qualifying_records:
-                if latest_contra_idx >= 0:
-                    failure_reason = "contradiction"
-                    contradiction_detected = True
-                    recommended_probe = "AuditorSubagent"
+                if latest_contra_pos >= 0:
+                    pos_by_ev_id = {
+                        eid: idx for idx, eid in enumerate(clean_sup_ev_ids)
+                    }
+                    contra_unks = [
+                        u
+                        for u in pre_linked_unks
+                        if u["reason"] == "contradiction"
+                    ]
+                    has_unresolved_contra = any(
+                        u["status"] != "RESOLVED" for u in contra_unks
+                    )
+                    resolved_contra = [
+                        u for u in contra_unks if u["status"] == "RESOLVED"
+                    ]
+                    if post_contra_count == 0 or has_unresolved_contra:
+                        contra_superseded = False
+                    elif resolved_contra:
+                        contra_superseded = any(
+                            isinstance(u.get("resolved_by_evidence"), str)
+                            and pos_by_ev_id.get(
+                                str(u["resolved_by_evidence"]), -1
+                            )
+                            > latest_contra_pos
+                            for u in resolved_contra
+                        )
+                    else:
+                        contra_superseded = bool(
+                            raw_status == "VERIFIED"
+                            and (
+                                post_contra_stale
+                                or post_contra_missing_or_corrupt
+                            )
+                        )
+
+                    if not contra_superseded:
+                        failure_reason = "contradiction"
+                        contradiction_detected = True
+                        recommended_probe = "AuditorSubagent"
+                    elif post_contra_stale:
+                        failure_reason = "stale_artifact"
+                        stale_detected = True
+                        recommended_probe = "REAToolBridge"
+                    elif post_contra_tool_failure:
+                        failure_reason = "tool_failure"
+                        recommended_probe = "ExplorerSubagent"
+                    elif post_contra_missing_or_corrupt:
+                        failure_reason = "missing_evidence"
+                        recommended_probe = "REAToolBridge"
+                    else:
+                        failure_reason = "insufficient_authority"
+                        recommended_probe = "REAToolBridge"
                 elif had_stale_subject:
                     failure_reason = "stale_artifact"
                     stale_detected = True
@@ -2405,7 +2788,7 @@ class ObligationLedger:
                 residual_unknowns=active_unk_ids,
                 status="UNKNOWN",
                 artifact_path=art_path,
-                artifact_sha256=art_sha,
+                artifact_sha256=sanitized_art_sha,
             )
             obl_dict = self._emit_verified_obligation_dict(failed_obl)
             verdict = self._gate.evaluate_g3(
@@ -2457,7 +2840,7 @@ class ObligationLedger:
             residual_unknowns=[],
             status="VERIFIED",
             artifact_path=art_path,
-            artifact_sha256=art_sha,
+            artifact_sha256=sanitized_art_sha,
         )
         verdict = self._gate.evaluate_g3(
             evidence_records=qualifying_records,
@@ -2491,7 +2874,7 @@ class ObligationLedger:
                 residual_unknowns=active_unk_ids,
                 status="UNKNOWN",
                 artifact_path=art_path,
-                artifact_sha256=art_sha,
+                artifact_sha256=sanitized_art_sha,
             )
             obl_dict = self._emit_verified_obligation_dict(fallback_obl)
             with self._db.write_tx() as conn:
@@ -2590,6 +2973,7 @@ class ObligationLedger:
                 raise ValueError(
                     f"Linked obligation {_safe_value_preview(obl_id)} not found in ObligationLedger"
                 )
+            self._validate_obligation_row_columns(obl_row)
             existing_sup, _ = _parse_id_list_json(
                 obl_row["supporting_evidence_json"], EVIDENCE_ID_RE
             )
@@ -2676,35 +3060,16 @@ class ObligationLedger:
     def evaluate_reconstruction_coverage(self) -> dict[str, Any]:
         self._ensure_open()
         with self._db.connect() as conn:
-            obl_rows = conn.execute(
-                """
-                SELECT status, supporting_evidence_json, residual_unknowns_json,
-                       artifact_path, tracked_abspath, baseline_realpath, artifact_sha256
-                FROM obligations
-                """
-            ).fetchall()
+            obl_rows = conn.execute("SELECT * FROM obligations").fetchall()
         total = len(obl_rows)
         verified = 0
         pending = 0
         unknown = 0
         for r in obl_rows:
-            sup_ids, sup_bad = _parse_id_list_json(
-                r["supporting_evidence_json"], EVIDENCE_ID_RE
-            )
-            unk_ids, unk_bad = _parse_id_list_json(
-                r["residual_unknowns_json"], UNKNOWN_ID_RE
-            )
-            st = r["status"]
-            if (
-                st == "VERIFIED"
-                and not sup_bad
-                and len(sup_ids) > 0
-                and not unk_bad
-                and len(unk_ids) == 0
-                and self._is_verified_bound_cols_valid(r)
-            ):
+            rec = self._row_to_record(r)
+            if rec.status == "VERIFIED":
                 verified += 1
-            elif st == "PENDING" and not sup_bad and not unk_bad:
+            elif rec.status == "PENDING":
                 pending += 1
             else:
                 unknown += 1
@@ -3014,6 +3379,8 @@ class AuditChainLogger:
                         valid_count,
                         f"Non-canonical tampered findings_json at seq {r_seq}",
                     )
+            except TimeoutError:
+                raise
             except Exception:
                 return (
                     False,
@@ -3093,6 +3460,105 @@ class AuditChainLogger:
             ).fetchone()
         return int(row["cnt"]) if row is not None else 0
 
+    def _row_to_event_dict(self, r: sqlite3.Row) -> dict[str, Any]:
+        r_seq = r["seq"]
+        if isinstance(r_seq, bool) or not isinstance(r_seq, int) or r_seq < 1:
+            raise EvidenceIntegrityError(
+                f"Corrupted seq {_safe_value_preview(r_seq)} in security_events"
+            )
+        r_ts = r["timestamp"]
+        r_type = r["event_type"]
+        r_findings = r["findings_json"]
+        r_preview = r["content_preview"]
+        r_action = r["action_taken"]
+        r_prev = r["prev_hash"]
+        r_hash = r["entry_hash"]
+        if not all(
+            isinstance(col, str)
+            for col in (
+                r_ts,
+                r_type,
+                r_findings,
+                r_preview,
+                r_action,
+                r_prev,
+                r_hash,
+            )
+        ):
+            raise EvidenceIntegrityError(
+                f"Corrupted column types in security_events at seq {r_seq}"
+            )
+        for col_name, col_val, req_non_empty in (
+            ("timestamp", r_ts, True),
+            ("event_type", r_type, True),
+            ("findings_json", r_findings, True),
+            ("content_preview", r_preview, False),
+            ("action_taken", r_action, True),
+        ):
+            if req_non_empty and not col_val.strip():
+                raise EvidenceIntegrityError(
+                    f"Empty {col_name} in security_events at seq {r_seq}"
+                )
+            try:
+                _raw_str(col_val).encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise EvidenceIntegrityError(
+                    f"Invalid UTF-8 in {col_name} at seq {r_seq}"
+                ) from exc
+        if not SHA256_HEX_RE.match(r_prev) or not SHA256_HEX_RE.match(r_hash):
+            raise EvidenceIntegrityError(
+                f"Malformed hash column in security_events at seq {r_seq}"
+            )
+        try:
+            parsed_findings = _loads_canonical_json(r_findings)
+        except TimeoutError:
+            raise
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise EvidenceIntegrityError(
+                f"Invalid findings_json in security_events at seq {r_seq}: {exc}"
+            ) from exc
+        if not isinstance(parsed_findings, dict):
+            raise EvidenceIntegrityError(
+                f"findings_json must decode to an object at seq {r_seq}"
+            )
+        try:
+            canonical_str = canonical_json_bytes(parsed_findings).decode(
+                "utf-8"
+            )
+        except TimeoutError:
+            raise
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise EvidenceIntegrityError(
+                f"Non-canonical findings_json at seq {r_seq}: {exc}"
+            ) from exc
+        if canonical_str != r_findings:
+            raise EvidenceIntegrityError(
+                f"Non-canonical tampered findings_json at seq {r_seq}"
+            )
+        recomputed = self._compute_entry_hash(
+            seq=r_seq,
+            timestamp=r_ts,
+            event_type=r_type,
+            findings_json=r_findings,
+            content_preview=r_preview,
+            action_taken=r_action,
+            prev_hash=r_prev,
+        )
+        if r_hash != recomputed:
+            raise EvidenceIntegrityError(
+                f"Tampered security_events entry_hash at seq {r_seq}"
+            )
+        return {
+            "seq": int(r_seq),
+            "timestamp": _raw_str(r_ts),
+            "event_type": _raw_str(r_type),
+            "findings": parsed_findings,
+            "content_preview": _raw_str(r_preview),
+            "action_taken": _raw_str(r_action),
+            "prev_hash": _raw_str(r_prev),
+            "entry_hash": _raw_str(r_hash),
+        }
+
     def list_events(
         self,
         limit: Optional[int] = None,
@@ -3132,19 +3598,7 @@ class AuditChainLogger:
                 tuple(params),
             ).fetchall()
 
-        return [
-            {
-                "seq": int(r["seq"]),
-                "timestamp": str(r["timestamp"]),
-                "event_type": str(r["event_type"]),
-                "findings": _loads_canonical_json(r["findings_json"]),
-                "content_preview": str(r["content_preview"]),
-                "action_taken": str(r["action_taken"]),
-                "prev_hash": str(r["prev_hash"]),
-                "entry_hash": str(r["entry_hash"]),
-            }
-            for r in rows
-        ]
+        return [self._row_to_event_dict(r) for r in rows]
 
 
 class FactExtractor:
@@ -3459,15 +3913,20 @@ class FactExtractor:
                 "gate_g3": g3_verdict.to_dict(),
             }
 
+        stored_evidence_id: Optional[str] = (
+            evidence_id if promoted_by_rea else None
+        )
         now = utc_now_iso()
         with self._db.write_tx() as conn:
             existing = conn.execute(
-                "SELECT created_at FROM extracted_facts WHERE key = ?",
+                "SELECT * FROM extracted_facts WHERE key = ?",
                 (clean_key,),
             ).fetchone()
-            created_at = (
-                str(existing["created_at"]) if existing is not None else now
-            )
+            if existing is not None:
+                self._row_to_fact_dict(existing)
+                created_at = _raw_str(existing["created_at"])
+            else:
+                created_at = now
             conn.execute(
                 """
                 INSERT INTO extracted_facts (
@@ -3488,7 +3947,7 @@ class FactExtractor:
                     prov.value,
                     1 if user_confirmed else 0,
                     1 if promoted_by_rea else 0,
-                    evidence_id,
+                    stored_evidence_id,
                     created_at,
                     now,
                 ),
@@ -3497,7 +3956,7 @@ class FactExtractor:
         audit_hash = self.audit_logger.log_event(
             event_type="FACT_INGESTED",
             findings={
-                "evidence_id": evidence_id,
+                "evidence_id": stored_evidence_id,
                 "key": clean_key,
                 "promoted_by_rea": promoted_by_rea,
                 "provenance": prov.value,
@@ -3514,11 +3973,114 @@ class FactExtractor:
             "value": clean_val,
             "provenance": prov.value,
             "user_confirmed": user_confirmed,
-            "evidence_id": evidence_id,
+            "evidence_id": stored_evidence_id,
             "promoted_by_rea": promoted_by_rea,
             "audit_entry_hash": audit_hash,
             "reason": None,
             "gate_g3": g3_verdict.to_dict(),
+        }
+
+    @staticmethod
+    def _row_to_fact_dict(row: sqlite3.Row) -> dict[str, Any]:
+        raw_key = row["key"]
+        key_preview = _safe_value_preview(raw_key)
+        if (
+            not isinstance(raw_key, str)
+            or not raw_key.strip()
+            or "\x00" in raw_key
+        ):
+            raise EvidenceIntegrityError(
+                f"Corrupted key {key_preview} in extracted_facts"
+            )
+        raw_val = row["value"]
+        if not isinstance(raw_val, str) or "\x00" in raw_val:
+            raise EvidenceIntegrityError(
+                f"Corrupted value in extracted_facts for {key_preview}"
+            )
+        for col_name, col_val in (("key", raw_key), ("value", raw_val)):
+            try:
+                _raw_str(col_val).encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise EvidenceIntegrityError(
+                    f"Invalid UTF-8 in {col_name} for {key_preview}"
+                ) from exc
+        raw_prov = row["provenance"]
+        if not isinstance(raw_prov, str) or raw_prov not in (
+            "user_direct",
+            "rea_verified",
+            "untrusted_tainted",
+        ):
+            raise EvidenceIntegrityError(
+                f"Corrupted provenance {_safe_value_preview(raw_prov)} for {key_preview}"
+            )
+        raw_uc = row["user_confirmed"]
+        if (
+            isinstance(raw_uc, bool)
+            or not isinstance(raw_uc, int)
+            or raw_uc not in (0, 1)
+        ):
+            raise EvidenceIntegrityError(
+                f"Corrupted user_confirmed {_safe_value_preview(raw_uc)} for {key_preview}"
+            )
+        raw_prom = row["promoted_by_rea"]
+        if (
+            isinstance(raw_prom, bool)
+            or not isinstance(raw_prom, int)
+            or raw_prom not in (0, 1)
+        ):
+            raise EvidenceIntegrityError(
+                f"Corrupted promoted_by_rea {_safe_value_preview(raw_prom)} for {key_preview}"
+            )
+        raw_ev = row["evidence_id"]
+        if raw_ev is not None and (
+            not isinstance(raw_ev, str) or not EVIDENCE_ID_RE.match(raw_ev)
+        ):
+            raise EvidenceIntegrityError(
+                f"Corrupted evidence_id {_safe_value_preview(raw_ev)} for {key_preview}"
+            )
+        for ts_col in ("created_at", "updated_at"):
+            ts_val = row[ts_col]
+            if (
+                not isinstance(ts_val, str)
+                or not ts_val.strip()
+                or "\x00" in ts_val
+            ):
+                raise EvidenceIntegrityError(
+                    f"Corrupted {ts_col} in extracted_facts for {key_preview}"
+                )
+            try:
+                _raw_str(ts_val).encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise EvidenceIntegrityError(
+                    f"Invalid UTF-8 in {ts_col} for {key_preview}"
+                ) from exc
+
+        if raw_prov == "untrusted_tainted" and raw_uc == 0 and raw_prom == 0:
+            raise EvidenceIntegrityError(
+                f"Quarantine bypass detected in extracted_facts for {key_preview}"
+            )
+        if raw_prov == "rea_verified" and (raw_prom == 0 or raw_ev is None):
+            raise EvidenceIntegrityError(
+                f"Unverified rea_verified row in extracted_facts for {key_preview}"
+            )
+        if raw_prom == 1 and raw_ev is None:
+            raise EvidenceIntegrityError(
+                f"promoted_by_rea=1 without evidence_id in extracted_facts for {key_preview}"
+            )
+        if raw_prom == 0 and raw_ev is not None:
+            raise EvidenceIntegrityError(
+                f"Unverified evidence_id persisted with promoted_by_rea=0 for {key_preview}"
+            )
+
+        return {
+            "key": _raw_str(raw_key),
+            "value": _raw_str(raw_val),
+            "provenance": _raw_str(raw_prov),
+            "user_confirmed": bool(raw_uc),
+            "promoted_by_rea": bool(raw_prom),
+            "evidence_id": _raw_str(raw_ev) if isinstance(raw_ev, str) else None,
+            "created_at": _raw_str(row["created_at"]),
+            "updated_at": _raw_str(row["updated_at"]),
         }
 
     def get_fact(self, key: str) -> Optional[dict[str, Any]]:
@@ -3533,16 +4095,7 @@ class FactExtractor:
             ).fetchone()
         if row is None:
             return None
-        return {
-            "key": str(row["key"]),
-            "value": str(row["value"]),
-            "provenance": str(row["provenance"]),
-            "user_confirmed": bool(row["user_confirmed"]),
-            "promoted_by_rea": bool(row["promoted_by_rea"]),
-            "evidence_id": row["evidence_id"],
-            "created_at": str(row["created_at"]),
-            "updated_at": str(row["updated_at"]),
-        }
+        return self._row_to_fact_dict(row)
 
     def list_facts(self) -> list[dict[str, Any]]:
         self._ensure_open()
@@ -3550,19 +4103,7 @@ class FactExtractor:
             rows = conn.execute(
                 "SELECT * FROM extracted_facts ORDER BY created_at ASC, key ASC"
             ).fetchall()
-        return [
-            {
-                "key": str(r["key"]),
-                "value": str(r["value"]),
-                "provenance": str(r["provenance"]),
-                "user_confirmed": bool(r["user_confirmed"]),
-                "promoted_by_rea": bool(r["promoted_by_rea"]),
-                "evidence_id": r["evidence_id"],
-                "created_at": str(r["created_at"]),
-                "updated_at": str(r["updated_at"]),
-            }
-            for r in rows
-        ]
+        return [self._row_to_fact_dict(r) for r in rows]
 
     def count_facts(self) -> int:
         self._ensure_open()
