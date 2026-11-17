@@ -1,0 +1,1670 @@
+"""Layer 2: Prompt Cache & Token-Budget Compaction Engine (Features F8, F9, F10, F11, Gate G1).
+
+Implements SHA-256 byte-invariant FrozenPrefixBuilder and DynamicSuffixBuilder,
+UTF-8 codepoint-safe 16KB proactive tool output truncation, a mathematically
+reachable 4-stage token-deficit compaction ladder preserving 100% tool-call
+referential integrity, L0-L2 tiered summary pyramids, and 100:1 subagent
+reconnaissance output distillation.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import math
+import os
+import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, Optional, Union
+
+from chimera.gates import QualityGateController
+from chimera.schemas import parse_yaml_frontmatter
+from chimera.types import (
+    AUTHORITY_RANK,
+    CONFIDENCE_RANK,
+    EVIDENCE_ID_PATTERN,
+    EVIDENCE_ID_RE,
+    MAX_TOOL_RESULT_BYTES,
+    OBLIGATION_ID_PATTERN,
+    SHA256_HEX_RE,
+    UNKNOWN_ID_PATTERN,
+    VALID_GATE_IDS,
+    GateVerdict,
+    Message,
+    ObligationRecord,
+    ProvenanceLevel,
+    Role,
+    ToolSpec,
+    _require_non_bool_int,
+    _require_non_str_sequence,
+    _safe_value_preview,
+    mint_evidence_id,
+)
+
+__all__ = [
+    "PromptCacheSegment",
+    "PromptSection",
+    "FrozenPrefixBuilder",
+    "DynamicSuffixBuilder",
+    "truncate_tool_output",
+    "truncate_tool_output_dict",
+    "estimate_text_tokens",
+    "estimate_message_tokens",
+    "estimate_messages_tokens",
+    "verify_tool_referential_integrity",
+    "CompactionResult",
+    "TokenDeficitCompactor",
+    "TieredSummaryPyramid",
+    "build_summary_pyramid",
+    "DistilledReconResult",
+    "distill_recon_output",
+    "distill_recon_text",
+]
+
+PromptCacheSegment = Literal["frozen_prefix", "dynamic_suffix"]
+
+DEFAULT_SOUL_PATH: Path = Path("/data/data/com.termux/files/home/AGENTS.md")
+DEFAULT_SKILL_ROOTS: tuple[Path, ...] = (
+    Path("/data/data/com.termux/files/home/.agents/skills"),
+    Path("/data/data/com.termux/files/home/.gemini/antigravity-cli/skills"),
+    Path("/data/data/com.termux/files/home/.gemini/config/skills"),
+    Path("/data/data/com.termux/files/home/.gemini/antigravity-cli/builtin/skills"),
+)
+DEFAULT_REA_MCP_DIR: Path = Path(
+    "/data/data/com.termux/files/home/.gemini/antigravity-cli/mcp/rea"
+)
+
+STANDALONE_REA_STATIC_TOOLS: tuple[str, ...] = (
+    "inspect-binary-hardening",
+    "inspect-elf-notes",
+    "inspect-native-exports",
+    "inspect-byte-entropy",
+    "inspect-artifact",
+    "analyze-javascript-application",
+)
+
+# Per-file mtime+size caches for <1ms warm prefix construction
+_SKILL_FILE_CACHE: dict[tuple[str, int, int], tuple[dict[str, Any], str]] = {}
+_REA_DIR_CACHE: dict[tuple[str, int], tuple[tuple[str, ...], str]] = {}
+
+_CANONICAL_ID_TOKEN_RE: re.Pattern[str] = re.compile(
+    r"\b(?:ev_[a-f0-9]{64}|unk_[a-f0-9]{64}|obl_[a-f0-9]{8,64})\b"
+)
+_HIGH_SIGNAL_RE: re.Pattern[str] = re.compile(
+    r"\b(?:Traceback|Error|Exception|CRITICAL|FATAL|FAIL(?:ED)?|CVE-\d{4}-\d+|"
+    r"RELRO|PIE|NX|canary|SHA-256|sha256|VERIFIED|UNKNOWN|TAINT_QUARANTINE_BLOCK)\b",
+    re.IGNORECASE,
+)
+_PATH_LINE_RE: re.Pattern[str] = re.compile(
+    r"(?:/[A-Za-z0-9._-]+){2,}(?::\d+)?|\b[A-Za-z0-9_.-]+\.(?:py|js|ts|rs|c|h|elf|so|json|md)(?::\d+)?"
+)
+_SYMBOL_SIGNAL_RE: re.Pattern[str] = re.compile(
+    r"\b(?:def\s+\w+|class\s+\w+|export(?:ed|s)?|entry_point|section|symbol|status|passed|coverage)\b",
+    re.IGNORECASE,
+)
+_NOISE_LINE_RE: re.Pattern[str] = re.compile(
+    r"\A\s*(?:[=\-*#~_]{4,}|\[\s*(?:INFO|DEBUG|TRACE)\s*\][\s.]*|\d+%\s*\|.*)\s*\Z",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PromptSection:
+    """Immutable prompt section annotated with KV-cache segment residency."""
+
+    name: str
+    content: str
+    source: str
+    cache_segment: PromptCacheSegment
+
+
+def _load_cached_skill_md(skill_md: Path) -> tuple[dict[str, Any], str]:
+    st = skill_md.stat()
+    key = (str(skill_md), st.st_mtime_ns, st.st_size)
+    cached = _SKILL_FILE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    raw = skill_md.read_text(encoding="utf-8", errors="replace")
+    fm, body = parse_yaml_frontmatter(raw)
+    result = (fm, body.strip())
+    if len(_SKILL_FILE_CACHE) > 256:
+        _SKILL_FILE_CACHE.clear()
+    _SKILL_FILE_CACHE[key] = result
+    return result
+
+
+def _load_cached_rea_dir(rea_dir: Path) -> tuple[tuple[str, ...], str]:
+    if not rea_dir.is_dir():
+        return (), ""
+    st = rea_dir.stat()
+    key = (str(rea_dir), st.st_mtime_ns)
+    cached = _REA_DIR_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    names: list[str] = []
+    instructions_text = ""
+    with os.scandir(rea_dir) as it:
+        for entry in it:
+            if not entry.is_file():
+                continue
+            ename = entry.name
+            if ename.endswith(".json"):
+                names.append(ename[:-5])
+            elif ename == "instructions.md":
+                instructions_text = (
+                    Path(entry.path).read_text(encoding="utf-8", errors="replace").strip()
+                )
+    sorted_names = tuple(sorted(set(names)))
+    result = (sorted_names, instructions_text)
+    if len(_REA_DIR_CACHE) > 16:
+        _REA_DIR_CACHE.clear()
+    _REA_DIR_CACHE[key] = result
+    return result
+
+
+class FrozenPrefixBuilder:
+    """Builds and guards the SHA-256 byte-invariant static system prompt prefix (F8, Gate G1)."""
+
+    def __init__(
+        self,
+        *,
+        soul_path: Optional[Union[Path, str]] = DEFAULT_SOUL_PATH,
+        skill_roots: Optional[Sequence[Union[Path, str]]] = None,
+        rea_mcp_dir: Optional[Union[Path, str]] = DEFAULT_REA_MCP_DIR,
+        extra_tools: Optional[Sequence[Union[ToolSpec, Mapping[str, Any], str]]] = None,
+        agent_role: str = "Chimera Autonomous AI Harness",
+    ) -> None:
+        if not isinstance(agent_role, str) or not agent_role.strip():
+            raise ValueError("agent_role must be a non-empty string")
+        self._agent_role = agent_role.strip()
+
+        resolved_roots: list[Path] = []
+        if skill_roots is None:
+            resolved_roots = list(DEFAULT_SKILL_ROOTS)
+        else:
+            raw_roots = _require_non_str_sequence(skill_roots, "skill_roots")
+            resolved_roots = [Path(r) for r in raw_roots]
+
+        extra_tool_entries: list[str] = []
+        if extra_tools is not None:
+            raw_extra = _require_non_str_sequence(extra_tools, "extra_tools")
+            for item in raw_extra:
+                if isinstance(item, ToolSpec):
+                    extra_tool_entries.append(f"{item.name}: {item.description}".strip(": "))
+                elif isinstance(item, Mapping):
+                    tname = str(item.get("name", "")).strip()
+                    tdesc = str(item.get("description", "")).strip()
+                    if tname:
+                        extra_tool_entries.append(f"{tname}: {tdesc}".strip(": "))
+                elif isinstance(item, str) and item.strip():
+                    extra_tool_entries.append(item.strip())
+                else:
+                    raise ValueError(
+                        f"Invalid extra_tools entry: {_safe_value_preview(item)}"
+                    )
+        extra_tool_entries.sort()
+
+        # 1. Soul & Always-On Directives
+        soul_text = ""
+        soul_source = "builtin_soul"
+        if soul_path is not None:
+            sp = Path(soul_path)
+            if sp.is_file():
+                soul_text = sp.read_text(encoding="utf-8", errors="replace").strip()
+                soul_source = str(sp)
+        if not soul_text:
+            soul_text = (
+                f"# {self._agent_role}\n"
+                "Direct technical execution, zero sycophantic filler, verified ground truth."
+            )
+
+        # Scan & deduplicate skills across roots in priority order, then sort deterministically
+        dedup_skills: dict[str, dict[str, Any]] = {}
+        for root in resolved_roots:
+            if not root.is_dir():
+                continue
+            entries = sorted(root.iterdir(), key=lambda p: p.name)
+            for entry in entries:
+                skill_md = entry / "SKILL.md"
+                if not (entry.is_dir() and skill_md.is_file()):
+                    continue
+                fm, body = _load_cached_skill_md(skill_md)
+                canonical_name = str(fm.get("name") or entry.name).strip()
+                if not canonical_name or canonical_name in dedup_skills:
+                    continue
+                desc = " ".join(str(fm.get("description") or "").split())
+                always_on = bool(fm.get("always_on") is True)
+                dedup_skills[canonical_name] = {
+                    "name": canonical_name,
+                    "dir_name": entry.name,
+                    "description": desc,
+                    "always_on": always_on,
+                    "body": body if always_on else "",
+                    "source": str(skill_md),
+                }
+
+        sorted_skill_names = tuple(sorted(dedup_skills.keys()))
+        always_on_blocks: list[str] = []
+        skill_xml_lines: list[str] = []
+        for sname in sorted_skill_names:
+            info = dedup_skills[sname]
+            if info["always_on"] and info["body"]:
+                always_on_blocks.append(
+                    f"<always_on_skill name=\"{sname}\">\n{info['body']}\n</always_on_skill>"
+                )
+            alias_attr = (
+                f' alias="{info["dir_name"]}"'
+                if info["dir_name"] != sname
+                else ""
+            )
+            ao_attr = ' always_on="true"' if info["always_on"] else ""
+            skill_xml_lines.append(
+                f'  <skill name="{sname}"{alias_attr}{ao_attr}>{info["description"]}</skill>'
+            )
+
+        soul_section_body = f"<chimera_soul role=\"{self._agent_role}\">\n{soul_text}\n</chimera_soul>"
+        if always_on_blocks:
+            soul_section_body += "\n\n" + "\n\n".join(always_on_blocks)
+
+        sec_soul = PromptSection(
+            name="soul_and_directives",
+            content=soul_section_body,
+            source=soul_source,
+            cache_segment="frozen_prefix",
+        )
+
+        # 2. Compact Sorted Skill & Tool/MCP Catalog
+        rea_names: tuple[str, ...] = ()
+        rea_instructions = ""
+        rea_source = "none"
+        if rea_mcp_dir is not None:
+            rdir = Path(rea_mcp_dir)
+            rea_names, rea_instructions = _load_cached_rea_dir(rdir)
+            if rea_names:
+                rea_source = str(rdir)
+
+        catalog_lines: list[str] = [
+            "<chimera_catalog>",
+            f'  <skills count="{len(sorted_skill_names)}">',
+            *skill_xml_lines,
+            "  </skills>",
+            "  <hermes_tool_grammar>",
+            "    Invoke tools directly in the active turn whenever inspection, execution, or verification is required; never emit bare action promises without tool calls.",
+            "  </hermes_tool_grammar>",
+            f'  <rea_standalone_static count="{len(STANDALONE_REA_STATIC_TOOLS)}">'
+            + ", ".join(STANDALONE_REA_STATIC_TOOLS)
+            + "</rea_standalone_static>",
+            f'  <rea_mcp_tools count="{len(rea_names)}">'
+            + ", ".join(rea_names)
+            + "</rea_mcp_tools>",
+        ]
+        if extra_tool_entries:
+            catalog_lines.append(
+                f'  <extra_tools count="{len(extra_tool_entries)}">'
+                + " | ".join(extra_tool_entries)
+                + "</extra_tools>"
+            )
+        if rea_instructions:
+            catalog_lines.append(
+                f"  <rea_mcp_instructions>{rea_instructions}</rea_mcp_instructions>"
+            )
+        catalog_lines.append("</chimera_catalog>")
+
+        sec_catalog = PromptSection(
+            name="skill_and_tool_catalog",
+            content="\n".join(catalog_lines),
+            source=rea_source,
+            cache_segment="frozen_prefix",
+        )
+
+        # 3. REA Verification & Sequential Quality Gate Contracts
+        authorities_ordered = ", ".join(
+            f"{k}:{v}" for k, v in AUTHORITY_RANK.items()
+        )
+        confidences_ordered = ", ".join(
+            f"{k}:{v}" for k, v in CONFIDENCE_RANK.items()
+        )
+        contracts_content = "\n".join(
+            [
+                "<chimera_verification_contracts>",
+                f"  <evidence_id_pattern>{EVIDENCE_ID_PATTERN}</evidence_id_pattern>",
+                f"  <obligation_id_pattern>{OBLIGATION_ID_PATTERN}</obligation_id_pattern>",
+                f"  <unknown_id_pattern>{UNKNOWN_ID_PATTERN}</unknown_id_pattern>",
+                f"  <authority_hierarchy>{authorities_ordered}</authority_hierarchy>",
+                f"  <confidence_hierarchy>{confidences_ordered}</confidence_hierarchy>",
+                f"  <proactive_tool_ceiling_bytes>{MAX_TOOL_RESULT_BYTES}</proactive_tool_ceiling_bytes>",
+                "  <retained_evidence_paging>view_offset >= 0, 1 <= view_limit <= 500</retained_evidence_paging>",
+                "  <taint_quarantine>untrusted_tainted tool/external outputs blocked from memory.db unless user-confirmed or REA-promoted</taint_quarantine>",
+                f"  <quality_gates>{', '.join(VALID_GATE_IDS)}</quality_gates>",
+                "</chimera_verification_contracts>",
+            ]
+        )
+
+        sec_contracts = PromptSection(
+            name="rea_and_gate_contracts",
+            content=contracts_content,
+            source="ARCHITECTURE_DESIGN.md",
+            cache_segment="frozen_prefix",
+        )
+
+        self._sections: tuple[PromptSection, ...] = (
+            sec_soul,
+            sec_catalog,
+            sec_contracts,
+        )
+        self._skill_names: tuple[str, ...] = sorted_skill_names
+        self._rea_tool_names: tuple[str, ...] = rea_names
+        self._content: str = "\n\n".join(sec.content for sec in self._sections)
+        self._sha256: str = hashlib.sha256(self._content.encode("utf-8")).hexdigest()
+
+    @property
+    def content(self) -> str:
+        return self._content
+
+    @property
+    def sha256(self) -> str:
+        return self._sha256
+
+    @property
+    def sections(self) -> tuple[PromptSection, ...]:
+        return self._sections
+
+    @property
+    def skill_names(self) -> tuple[str, ...]:
+        return self._skill_names
+
+    @property
+    def rea_tool_names(self) -> tuple[str, ...]:
+        return self._rea_tool_names
+
+    @property
+    def skill_count(self) -> int:
+        return len(self._skill_names)
+
+    @property
+    def rea_tool_count(self) -> int:
+        return len(self._rea_tool_names)
+
+    def verify_or_restore(
+        self,
+        candidate_prefix: Any,
+        *,
+        gate_controller: Optional[QualityGateController] = None,
+    ) -> tuple[bool, str, bool]:
+        """Verify candidate_prefix SHA-256 invariance or restore canonical frozen_prefix."""
+        ctrl = gate_controller if gate_controller is not None else QualityGateController()
+        if isinstance(candidate_prefix, str):
+            cand_sha = hashlib.sha256(candidate_prefix.encode("utf-8")).hexdigest()
+            matched = (cand_sha == self._sha256) and (candidate_prefix == self._content)
+            ctrl.evaluate_g1(
+                expected_prefix_sha256=self._sha256,
+                current_prefix_sha256=cand_sha,
+                frozen_prefix=candidate_prefix,
+            )
+        else:
+            matched = False
+            ctrl.evaluate_g1(
+                expected_prefix_sha256=self._sha256,
+                frozen_prefix=candidate_prefix,
+            )
+
+        restored = not matched
+        return matched, self._content, restored
+
+    def inspect_and_verify(
+        self,
+        mutate_probe: Optional[str] = None,
+        *,
+        gate_controller: Optional[QualityGateController] = None,
+    ) -> dict[str, Any]:
+        """Inspect static prefix metadata and optionally test mutation detection & restoration."""
+        ctrl = gate_controller if gate_controller is not None else QualityGateController()
+        if mutate_probe is None:
+            candidate = self._content
+        elif isinstance(mutate_probe, str):
+            candidate = f"{self._content}\n{mutate_probe}" if mutate_probe else f"{self._content} "
+        else:
+            raise TypeError(
+                f"mutate_probe must be str or None, got {type(mutate_probe).__name__}"
+            )
+
+        matched, canonical, restored = self.verify_or_restore(
+            candidate, gate_controller=ctrl
+        )
+        initial_verdict = ctrl.latest_verdicts.get("G1")
+        if restored:
+            post_verdict = ctrl.evaluate_g1(
+                expected_prefix_sha256=self._sha256,
+                current_prefix_sha256=self._sha256,
+                frozen_prefix=canonical,
+            )
+        else:
+            post_verdict = (
+                initial_verdict
+                if initial_verdict is not None
+                else ctrl.evaluate_g1(
+                    expected_prefix_sha256=self._sha256,
+                    current_prefix_sha256=self._sha256,
+                    frozen_prefix=canonical,
+                )
+            )
+
+        return {
+            "prefix_sha256": self._sha256,
+            "matched": matched,
+            "restored": restored,
+            "prefix_bytes": len(self._content.encode("utf-8")),
+            "skill_count": len(self._skill_names),
+            "rea_tool_count": len(self._rea_tool_names),
+            "initial_gate_g1": (
+                initial_verdict.to_dict() if initial_verdict is not None else None
+            ),
+            "gate_g1": post_verdict.to_dict(),
+        }
+
+
+class DynamicSuffixBuilder:
+    """Builds per-turn mutable context suffix strictly isolated from frozen_prefix (F8)."""
+
+    def sections(
+        self,
+        *,
+        hof_framing: Optional[str] = None,
+        working_directory: Optional[Union[str, Path]] = None,
+        turn_index: int = 0,
+        autotune_params: Optional[Mapping[str, Any]] = None,
+        registry_deltas: Optional[Sequence[Union[str, Mapping[str, Any]]]] = None,
+        obligations_summary: Optional[
+            Union[Sequence[Union[Mapping[str, Any], ObligationRecord]], str]
+        ] = None,
+        memory_pyramid: Optional[Mapping[str, str]] = None,
+        diagnostics: Optional[Union[Sequence[str], str]] = None,
+        extra_notes: Optional[str] = None,
+    ) -> list[PromptSection]:
+        valid_turn = _require_non_bool_int(turn_index, "turn_index")
+        if valid_turn < 0:
+            raise ValueError(
+                f"turn_index must be >= 0, got {_safe_value_preview(valid_turn)}"
+            )
+
+        built: list[PromptSection] = []
+        state_attrs = [f'turn="{valid_turn}"']
+        if working_directory is not None:
+            state_attrs.append(f'cwd="{str(working_directory)}"')
+        built.append(
+            PromptSection(
+                name="turn_state",
+                content=f"<dynamic_turn_state {' '.join(state_attrs)} />",
+                source="layer2_dynamic",
+                cache_segment="dynamic_suffix",
+            )
+        )
+
+        if hof_framing is not None:
+            if not isinstance(hof_framing, str):
+                raise TypeError("hof_framing must be str or None")
+            if hof_framing.strip():
+                built.append(
+                    PromptSection(
+                        name="boundary_framing",
+                        content=hof_framing.strip(),
+                        source="layer1_ingress",
+                        cache_segment="dynamic_suffix",
+                    )
+                )
+
+        if autotune_params is not None:
+            if not isinstance(autotune_params, Mapping):
+                raise ValueError("autotune_params must be a mapping")
+            serialized_at = json.dumps(
+                dict(autotune_params), sort_keys=True, ensure_ascii=False
+            )
+            built.append(
+                PromptSection(
+                    name="autotune_profile",
+                    content=f"<autotune_profile>{serialized_at}</autotune_profile>",
+                    source="layer1_autotune",
+                    cache_segment="dynamic_suffix",
+                )
+            )
+
+        if registry_deltas is not None:
+            deltas_seq = _require_non_str_sequence(registry_deltas, "registry_deltas")
+            if deltas_seq:
+                delta_lines = [
+                    item
+                    if isinstance(item, str)
+                    else json.dumps(dict(item), sort_keys=True, ensure_ascii=False)
+                    for item in deltas_seq
+                ]
+                built.append(
+                    PromptSection(
+                        name="registry_deltas",
+                        content="<registry_update>\n"
+                        + "\n".join(delta_lines)
+                        + "\n</registry_update>",
+                        source="skills_registry",
+                        cache_segment="dynamic_suffix",
+                    )
+                )
+
+        if obligations_summary is not None:
+            if isinstance(obligations_summary, str):
+                obl_text = obligations_summary.strip()
+            else:
+                obl_seq = _require_non_str_sequence(
+                    obligations_summary, "obligations_summary"
+                )
+                obl_lines: list[str] = []
+                for entry in obl_seq:
+                    if isinstance(entry, ObligationRecord):
+                        obl_lines.append(
+                            f"{entry.obligation_id}:{entry.status}:{entry.boundary}"
+                        )
+                    elif isinstance(entry, Mapping):
+                        oid = entry.get("obligation_id") or entry.get("id") or "?"
+                        obl_lines.append(
+                            f"{oid}:{entry.get('status', '?')}:{entry.get('boundary', '?')}"
+                        )
+                    else:
+                        raise ValueError("Invalid entry in obligations_summary")
+                obl_text = "\n".join(obl_lines)
+            if obl_text:
+                built.append(
+                    PromptSection(
+                        name="obligations_summary",
+                        content=f"<active_obligations>\n{obl_text}\n</active_obligations>",
+                        source="layer4_verification",
+                        cache_segment="dynamic_suffix",
+                    )
+                )
+
+        if memory_pyramid is not None:
+            if not isinstance(memory_pyramid, Mapping):
+                raise ValueError("memory_pyramid must be a mapping")
+            l2 = str(memory_pyramid.get("L2", "")).strip()
+            l1 = str(memory_pyramid.get("L1", "")).strip()
+            if l2 or l1:
+                built.append(
+                    PromptSection(
+                        name="memory_pyramid",
+                        content=f"<memory_pyramid>\nL2: {l2}\nL1: {l1}\n</memory_pyramid>",
+                        source="layer2_pyramid",
+                        cache_segment="dynamic_suffix",
+                    )
+                )
+
+        if diagnostics is not None:
+            if isinstance(diagnostics, str):
+                diag_text = diagnostics.strip()
+            else:
+                diag_seq = _require_non_str_sequence(diagnostics, "diagnostics")
+                diag_text = "\n".join(str(x) for x in diag_seq if str(x).strip())
+            if diag_text:
+                built.append(
+                    PromptSection(
+                        name="diagnostics",
+                        content=f"<diagnostics>\n{diag_text}\n</diagnostics>",
+                        source="layer7_resilience",
+                        cache_segment="dynamic_suffix",
+                    )
+                )
+
+        if extra_notes is not None:
+            if not isinstance(extra_notes, str):
+                raise TypeError("extra_notes must be str or None")
+            if extra_notes.strip():
+                built.append(
+                    PromptSection(
+                        name="extra_notes",
+                        content=f"<notes>{extra_notes.strip()}</notes>",
+                        source="runtime",
+                        cache_segment="dynamic_suffix",
+                    )
+                )
+
+        return built
+
+    def build(self, **kwargs: Any) -> str:
+        """Render all active dynamic suffix sections into a single string."""
+        secs = self.sections(**kwargs)
+        return "\n".join(sec.content for sec in secs)
+
+    def assemble_system_prompt(
+        self, frozen_prefix: FrozenPrefixBuilder, **kwargs: Any
+    ) -> tuple[str, str, str]:
+        """Combine frozen_prefix and dynamic_suffix without mutating frozen_prefix."""
+        if not isinstance(frozen_prefix, FrozenPrefixBuilder):
+            raise TypeError("frozen_prefix must be a FrozenPrefixBuilder instance")
+        sha_before = frozen_prefix.sha256
+        suffix = self.build(**kwargs)
+        if frozen_prefix.sha256 != sha_before or not SHA256_HEX_RE.match(
+            frozen_prefix.sha256
+        ):
+            raise RuntimeError("frozen_prefix invariance violated during assembly")
+        combined = (
+            f"{frozen_prefix.content}\n\n{suffix}"
+            if suffix
+            else frozen_prefix.content
+        )
+        return frozen_prefix.content, suffix, combined
+
+
+def _utf8_safe_head(utf8_bytes: bytes, max_head_bytes: int) -> str:
+    """Slice up to max_head_bytes from start of valid UTF-8 bytes without splitting codepoints."""
+    if max_head_bytes <= 0 or not utf8_bytes:
+        return ""
+    if len(utf8_bytes) <= max_head_bytes:
+        return utf8_bytes.decode("utf-8")
+    end = max_head_bytes
+    while end > 0 and (utf8_bytes[end] & 0xC0) == 0x80:
+        end -= 1
+    return utf8_bytes[:end].decode("utf-8")
+
+
+def _utf8_safe_tail(utf8_bytes: bytes, max_tail_bytes: int) -> str:
+    """Slice up to max_tail_bytes from end of valid UTF-8 bytes without splitting codepoints."""
+    if max_tail_bytes <= 0 or not utf8_bytes:
+        return ""
+    if len(utf8_bytes) <= max_tail_bytes:
+        return utf8_bytes.decode("utf-8")
+    start = len(utf8_bytes) - max_tail_bytes
+    while start < len(utf8_bytes) and (utf8_bytes[start] & 0xC0) == 0x80:
+        start += 1
+    return utf8_bytes[start:].decode("utf-8")
+
+
+def truncate_tool_output(
+    raw_output: Union[str, bytes, bytearray, memoryview],
+    evidence_id: Optional[str] = None,
+    max_bytes: int = MAX_TOOL_RESULT_BYTES,
+) -> tuple[str, str, bool]:
+    """Proactively cap tool output at max_bytes with UTF-8 safety and ev_<sha256> pointer (F9)."""
+    max_b = _require_non_bool_int(max_bytes, "max_bytes")
+    if max_b <= 0:
+        raise ValueError(
+            f"max_bytes must be a positive integer (> 0), got {_safe_value_preview(max_b)}"
+        )
+
+    if isinstance(raw_output, str):
+        raw_bytes = raw_output.encode("utf-8", errors="replace")
+        utf8_bytes = raw_bytes
+    elif isinstance(raw_output, (bytes, bytearray, memoryview)):
+        raw_bytes = bytes(raw_output)
+        utf8_bytes = raw_bytes.decode("utf-8", errors="replace").encode("utf-8")
+    else:
+        raise TypeError(
+            f"raw_output must be str or bytes-like, got {type(raw_output).__name__}"
+        )
+
+    if evidence_id is None:
+        ev_id, _ = mint_evidence_id(raw_bytes)
+    else:
+        if not isinstance(evidence_id, str) or not EVIDENCE_ID_RE.match(evidence_id):
+            raise ValueError(
+                f"Invalid evidence_id {_safe_value_preview(evidence_id)}; expected {EVIDENCE_ID_PATTERN}"
+            )
+        ev_id = evidence_id
+
+    if len(raw_bytes) <= max_b and len(utf8_bytes) <= max_b:
+        return utf8_bytes.decode("utf-8"), ev_id, False
+
+    marker = f"\n...[OUTPUT TRUNCATED: Exceeded 16KB limit; see {ev_id}]...\n"
+    marker_bytes = marker.encode("utf-8")  # 120 UTF-8 bytes
+    if max_b >= len(marker_bytes):
+        avail = max_b - len(marker_bytes)
+        head_budget = avail // 2
+        tail_budget = avail - head_budget
+        truncated = (
+            f"{_utf8_safe_head(utf8_bytes, head_budget)}"
+            f"{marker}"
+            f"{_utf8_safe_tail(utf8_bytes, tail_budget)}"
+        )
+    else:
+        compact_marker = f"[OUTPUT TRUNCATED: {ev_id}]"  # 88 UTF-8 bytes
+        cm_bytes = compact_marker.encode("utf-8")
+        if max_b >= len(cm_bytes):
+            head_budget = max_b - len(cm_bytes)
+            truncated = f"{_utf8_safe_head(utf8_bytes, head_budget)}{compact_marker}"
+        else:
+            truncated = _utf8_safe_head(utf8_bytes, max_b)
+
+    return truncated, ev_id, True
+
+
+def truncate_tool_output_dict(
+    raw_output: Union[str, bytes, bytearray, memoryview],
+    evidence_id: Optional[str] = None,
+    max_bytes: int = MAX_TOOL_RESULT_BYTES,
+) -> dict[str, Any]:
+    """Dictionary wrapper around truncate_tool_output for CLI serialization."""
+    text, ev_id, was_truncated = truncate_tool_output(
+        raw_output, evidence_id=evidence_id, max_bytes=max_bytes
+    )
+    return {
+        "output": text,
+        "evidence_id": ev_id,
+        "truncated": was_truncated,
+        "byte_length": len(text.encode("utf-8")),
+        "max_bytes": max_bytes,
+    }
+
+
+def estimate_text_tokens(text: str) -> int:
+    """Deterministic UTF-8 byte-based token estimator (~4 UTF-8 bytes per token)."""
+    if not isinstance(text, str):
+        raise TypeError(f"text must be str, got {type(text).__name__}")
+    if not text:
+        return 0
+    return (len(text.encode("utf-8", errors="replace")) + 3) // 4
+
+
+def estimate_message_tokens(msg: Union[Message, Mapping[str, Any]]) -> int:
+    """Estimate token footprint of a single Message (>= 1 token per message)."""
+    if isinstance(msg, Message):
+        content_bytes = len((msg.content or "").encode("utf-8", errors="replace"))
+        tc_bytes = (
+            len(
+                json.dumps(
+                    msg.tool_calls, separators=(",", ":"), ensure_ascii=False
+                ).encode("utf-8", errors="replace")
+            )
+            if msg.tool_calls
+            else 0
+        )
+        name_bytes = len(msg.name.encode("utf-8")) if msg.name else 0
+        id_bytes = len(msg.tool_call_id.encode("utf-8")) if msg.tool_call_id else 0
+    elif isinstance(msg, Mapping):
+        raw_c = msg.get("content") or ""
+        content_bytes = len(str(raw_c).encode("utf-8", errors="replace"))
+        raw_tc = msg.get("tool_calls") or []
+        tc_bytes = (
+            len(
+                json.dumps(raw_tc, separators=(",", ":"), ensure_ascii=False).encode(
+                    "utf-8", errors="replace"
+                )
+            )
+            if raw_tc
+            else 0
+        )
+        raw_name = msg.get("name")
+        name_bytes = len(str(raw_name).encode("utf-8")) if raw_name else 0
+        raw_id = msg.get("tool_call_id")
+        id_bytes = len(str(raw_id).encode("utf-8")) if raw_id else 0
+    else:
+        raise TypeError(
+            f"msg must be Message or Mapping, got {type(msg).__name__}"
+        )
+
+    total_bytes = content_bytes + tc_bytes + name_bytes + id_bytes
+    return max(1, (total_bytes + 3) // 4)
+
+
+def estimate_messages_tokens(
+    messages: Sequence[Union[Message, Mapping[str, Any]]],
+) -> int:
+    """Estimate total token count across a sequence of messages."""
+    seq = _require_non_str_sequence(messages, "messages")
+    return sum(estimate_message_tokens(m) for m in seq)
+
+
+def _extract_declared_call_ids(msg: Message) -> list[str]:
+    ids: list[str] = []
+    for idx, tc in enumerate(msg.tool_calls):
+        raw_id = tc.get("id") or tc.get("tool_call_id")
+        if raw_id is not None and str(raw_id).strip():
+            ids.append(str(raw_id).strip())
+        else:
+            ids.append(f"__anon_call_{idx}__")
+    return ids
+
+
+def verify_tool_referential_integrity(
+    messages: Sequence[Union[Message, Mapping[str, Any]]],
+) -> tuple[bool, list[str]]:
+    """Verify 0 orphan role='tool' responses and 0 unanswered assistant.tool_calls."""
+    seq = _require_non_str_sequence(messages, "messages")
+    coerced: list[Message] = [
+        m if isinstance(m, Message) else Message.from_dict(m) for m in seq
+    ]
+    errors: list[str] = []
+    idx = 0
+    n = len(coerced)
+    while idx < n:
+        msg = coerced[idx]
+        if msg.role == Role.ASSISTANT.value and msg.tool_calls:
+            declared_named = {
+                str(tc.get("id") or tc.get("tool_call_id")).strip()
+                for tc in msg.tool_calls
+                if (tc.get("id") or tc.get("tool_call_id"))
+            }
+            expected_count = len(msg.tool_calls)
+            matched_named: set[str] = set()
+            observed_tools = 0
+            j = idx + 1
+            while j < n and coerced[j].role == Role.TOOL.value:
+                tmsg = coerced[j]
+                observed_tools += 1
+                if tmsg.tool_call_id is not None and tmsg.tool_call_id.strip():
+                    tid = tmsg.tool_call_id.strip()
+                    if declared_named and tid not in declared_named:
+                        errors.append(
+                            f"Orphan tool_call_id={tid!r} at index {j} does not match preceding assistant tool_calls {sorted(declared_named)!r}."
+                        )
+                    else:
+                        matched_named.add(tid)
+                j += 1
+            if declared_named:
+                missing = declared_named - matched_named
+                if missing:
+                    errors.append(
+                        f"Unanswered assistant tool_calls {sorted(missing)!r} declared at index {idx}."
+                    )
+            elif observed_tools < expected_count:
+                errors.append(
+                    f"Assistant at index {idx} declared {expected_count} tool_calls but only {observed_tools} tool responses followed."
+                )
+            idx = j
+            continue
+
+        if msg.role == Role.TOOL.value:
+            errors.append(
+                f"Orphan role='tool' message at index {idx} (tool_call_id={msg.tool_call_id!r}) without preceding assistant tool_calls."
+            )
+        idx += 1
+
+    return len(errors) == 0, errors
+
+
+def _bounded_char_slice(text: str, max_chars: int) -> str:
+    """Deterministically bound string length to <= max_chars without splitting words mid-way when avoidable."""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 3:
+        return text[:max_chars]
+    cut_limit = max_chars - 3
+    prefix = text[:cut_limit]
+    last_space = prefix.rfind(" ")
+    if last_space >= cut_limit // 2:
+        prefix = prefix[:last_space].rstrip(" ,;:-")
+    return f"{prefix}..."
+
+
+def build_summary_pyramid(
+    source: Union[str, Sequence[Union[Message, Mapping[str, Any]]]],
+) -> dict[str, str]:
+    """Build 3-tier summary pyramid {'L0': verbatim, 'L1': <=200 chars, 'L2': <=50 chars} (F11)."""
+    if isinstance(source, str):
+        if "\x00" in source:
+            raise ValueError("source must not contain NUL bytes")
+        l0 = source
+        normalized = " ".join(source.split())
+        if not normalized:
+            return {"L0": l0, "L1": "", "L2": ""}
+        return {
+            "L0": l0,
+            "L1": _bounded_char_slice(normalized, 200),
+            "L2": _bounded_char_slice(normalized, 50),
+        }
+
+    seq = _require_non_str_sequence(source, "source")
+    if not seq:
+        return {"L0": "", "L1": "", "L2": ""}
+
+    msgs: list[Message] = [
+        m if isinstance(m, Message) else Message.from_dict(m) for m in seq
+    ]
+    l0 = msgs[-1].content or ""
+
+    # L1: concise factual summary across up to last 5 turns (<= 200 chars)
+    recent_snippets: list[str] = []
+    for m in msgs[-5:]:
+        compact_c = " ".join((m.content or "").split())
+        if compact_c:
+            recent_snippets.append(f"{m.role}: {compact_c[:60]}")
+        elif m.tool_calls:
+            names = ",".join(str(tc.get("name", "tool")) for tc in m.tool_calls[:2])
+            recent_snippets.append(f"{m.role}[{names}]")
+    l1_raw = " | ".join(recent_snippets)
+    l1 = _bounded_char_slice(l1_raw, 200) if l1_raw else ""
+
+    # L2: ultra-compact index bullet for session milestone (<= 50 chars)
+    non_sys = [m for m in msgs if m.role != Role.SYSTEM.value]
+    anchor = non_sys[0] if non_sys else msgs[0]
+    anchor_text = " ".join((anchor.content or "").split())
+    if anchor_text:
+        l2_raw = f"[{len(msgs)}m] {anchor_text}"
+    else:
+        l2_raw = f"[{len(msgs)}m] {anchor.role}"
+    l2 = _bounded_char_slice(l2_raw, 50) if l1 or anchor_text else ""
+
+    return {"L0": l0, "L1": l1, "L2": l2}
+
+
+class TieredSummaryPyramid:
+    """Object wrapper around build_summary_pyramid exposing L0, L1, L2 tiers (F11)."""
+
+    def __init__(
+        self, source: Union[str, Sequence[Union[Message, Mapping[str, Any]]]]
+    ) -> None:
+        tiers = build_summary_pyramid(source)
+        self.L0: str = tiers["L0"]
+        self.L1: str = tiers["L1"]
+        self.L2: str = tiers["L2"]
+
+    def to_dict(self) -> dict[str, str]:
+        return {"L0": self.L0, "L1": self.L1, "L2": self.L2}
+
+    @classmethod
+    def build(
+        cls, source: Union[str, Sequence[Union[Message, Mapping[str, Any]]]]
+    ) -> dict[str, str]:
+        return build_summary_pyramid(source)
+
+
+def _build_briefing_summary(discarded: Sequence[Message], max_words: int = 100) -> str:
+    """Condense discarded conversation messages into a <=100-word state brief."""
+    if not discarded:
+        return "Active session tail fallback active; zero prior turns discarded."
+
+    parts: list[str] = [f"Condensed {len(discarded)} prior turns:"]
+    seen_ev: list[str] = []
+    highlights: list[str] = []
+    for m in discarded:
+        if m.evidence_id and m.evidence_id not in seen_ev:
+            seen_ev.append(m.evidence_id)
+        for found_id in _CANONICAL_ID_TOKEN_RE.findall(m.content or ""):
+            if found_id not in seen_ev:
+                seen_ev.append(found_id)
+        snippet_words = (m.content or "").split()[:10]
+        if snippet_words and len(highlights) < 5:
+            highlights.append(f"{m.role}: {' '.join(snippet_words)}")
+
+    if seen_ev:
+        parts.append("Evidence/IDs: " + ", ".join(seen_ev[:3]) + ".")
+    if highlights:
+        parts.append("Summary: " + " | ".join(highlights))
+
+    words = " ".join(parts).split()
+    if len(words) > max_words:
+        words = words[:max_words]
+    return " ".join(words)
+
+
+@dataclass
+class CompactionResult:
+    """Result of TokenDeficitCompactor.compact including Stage 0..4 telemetry and Gate G1."""
+
+    messages: list[Message]
+    initial_tokens: int
+    final_tokens: int
+    budget_tokens: int
+    delta_tokens: int
+    stage_reached: int
+    pyramid: dict[str, str]
+    briefing_summary: str
+    gate_g1: GateVerdict
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "messages": [m.to_dict() for m in self.messages],
+            "message_count": len(self.messages),
+            "initial_tokens": self.initial_tokens,
+            "final_tokens": self.final_tokens,
+            "budget_tokens": self.budget_tokens,
+            "delta_tokens": self.delta_tokens,
+            "stage_reached": self.stage_reached,
+            "pyramid": dict(self.pyramid),
+            "briefing_summary": self.briefing_summary,
+            "gate_g1": self.gate_g1.to_dict(),
+        }
+
+
+def _group_atomic_units(non_system: list[Message]) -> list[list[Message]]:
+    """Group assistant tool_calls with their matching role='tool' responses atomically."""
+    units: list[list[Message]] = []
+    idx = 0
+    n = len(non_system)
+    while idx < n:
+        msg = non_system[idx]
+        if msg.role == Role.ASSISTANT.value and msg.tool_calls:
+            call_ids = {
+                str(tc.get("id") or tc.get("tool_call_id")).strip()
+                for tc in msg.tool_calls
+                if (tc.get("id") or tc.get("tool_call_id"))
+            }
+            unit = [msg]
+            j = idx + 1
+            while j < n and non_system[j].role == Role.TOOL.value:
+                cand_tool = non_system[j]
+                if (
+                    not call_ids
+                    or cand_tool.tool_call_id is None
+                    or cand_tool.tool_call_id.strip() in call_ids
+                ):
+                    unit.append(cand_tool)
+                    j += 1
+                else:
+                    break
+            units.append(unit)
+            idx = j
+        else:
+            units.append([msg])
+            idx += 1
+    return units
+
+
+def _is_tool_pair_unit(unit: list[Message]) -> bool:
+    return bool(
+        unit
+        and (
+            (unit[0].role == Role.ASSISTANT.value and bool(unit[0].tool_calls))
+            or any(m.role == Role.TOOL.value for m in unit)
+        )
+    )
+
+
+def _collapse_tool_unit_to_single_message(unit: list[Message]) -> Message:
+    """Collapse an atomic (assistant tool_calls, tool...) unit into 1 plain observation message."""
+    tool_names = [
+        str(tc.get("name") or "tool")
+        for m in unit
+        if m.role == Role.ASSISTANT.value
+        for tc in m.tool_calls
+    ]
+    ev_ids = [m.evidence_id for m in unit if m.evidence_id]
+    prefix = f"[Collapsed tool exchange: {','.join(tool_names[:2]) or 'tool'}"
+    if ev_ids:
+        prefix += f" {ev_ids[0]}"
+    prefix += "]"
+    tail_text = " ".join((unit[-1].content or "").split())[:120]
+    combined = f"{prefix} {tail_text}".strip()
+    return Message(
+        role=Role.ASSISTANT.value,
+        content=combined,
+        provenance=unit[0].provenance,
+        tool_calls=[],
+        evidence_id=ev_ids[0] if ev_ids else None,
+    )
+
+
+class TokenDeficitCompactor:
+    """Mathematically reachable 4-stage token-deficit compaction engine (F10, Gate G1)."""
+
+    def __init__(
+        self,
+        *,
+        token_counter: Optional[Callable[[Sequence[Message]], int]] = None,
+        max_tool_result_bytes: int = MAX_TOOL_RESULT_BYTES,
+        floor_turns: int = 8,
+    ) -> None:
+        max_b = _require_non_bool_int(max_tool_result_bytes, "max_tool_result_bytes")
+        if max_b <= 0:
+            raise ValueError(
+                f"max_tool_result_bytes must be > 0, got {_safe_value_preview(max_b)}"
+            )
+        ft = _require_non_bool_int(floor_turns, "floor_turns")
+        if ft < 1:
+            raise ValueError(
+                f"floor_turns must be >= 1, got {_safe_value_preview(ft)}"
+            )
+        self.token_counter = token_counter
+        self.max_tool_result_bytes = max_b
+        self.floor_turns = ft
+
+    def _count_tokens(self, msgs: Sequence[Message]) -> int:
+        if self.token_counter is not None:
+            val = self.token_counter(msgs)
+            return max(0, int(val))
+        return estimate_messages_tokens(msgs)
+
+    def _tool_bytes_compliant(self, msgs: Sequence[Message]) -> bool:
+        for m in msgs:
+            if m.role == Role.TOOL.value:
+                blen = len((m.content or "").encode("utf-8", errors="replace"))
+                has_marker = "[OUTPUT TRUNCATED:" in (m.content or "") and (
+                    re.search(r"ev_[a-f0-9]{64}", m.content or "") is not None
+                )
+                ceiling = (
+                    self.max_tool_result_bytes + 256
+                    if has_marker
+                    else self.max_tool_result_bytes
+                )
+                if blen > ceiling:
+                    return False
+        return True
+
+    def compact(
+        self,
+        messages: Sequence[Union[Message, Mapping[str, Any]]],
+        context_window_tokens: int = 32768,
+        max_context_messages: int = 100,
+        *,
+        budget_tokens: Optional[int] = None,
+        budget_ratio: float = 0.85,
+        frozen_prefix: Optional[Union[FrozenPrefixBuilder, str]] = None,
+        expected_prefix_sha256: Optional[str] = None,
+        gate_controller: Optional[QualityGateController] = None,
+    ) -> CompactionResult:
+        """Compact messages across reachable Stages 0..4 until delta_tokens <= 0 and count <= max."""
+        raw_seq = _require_non_str_sequence(messages, "messages")
+        work_msgs: list[Message] = [
+            copy.deepcopy(m) if isinstance(m, Message) else Message.from_dict(m)
+            for m in raw_seq
+        ]
+
+        cw = _require_non_bool_int(context_window_tokens, "context_window_tokens")
+        if cw <= 0:
+            raise ValueError(
+                f"context_window_tokens must be > 0, got {_safe_value_preview(cw)}"
+            )
+
+        max_msgs = _require_non_bool_int(max_context_messages, "max_context_messages")
+        if max_msgs < 0 or (len(work_msgs) > 0 and max_msgs < 1):
+            raise ValueError(
+                f"max_context_messages must be >= 1 when messages are present, got {_safe_value_preview(max_msgs)}"
+            )
+
+        if (
+            isinstance(budget_ratio, bool)
+            or not isinstance(budget_ratio, (int, float))
+            or not math.isfinite(float(budget_ratio))
+            or not (0.0 < float(budget_ratio) <= 1.0)
+        ):
+            raise ValueError(
+                f"budget_ratio must be in (0.0, 1.0], got {_safe_value_preview(budget_ratio)}"
+            )
+
+        if budget_tokens is not None:
+            eff_budget = _require_non_bool_int(budget_tokens, "budget_tokens")
+            if eff_budget <= 0:
+                raise ValueError(
+                    f"budget_tokens must be > 0, got {_safe_value_preview(eff_budget)}"
+                )
+        else:
+            if cw.bit_length() > 900:
+                scaled_num = round(float(budget_ratio) * 10000)
+                eff_budget = max(1, (cw * scaled_num) // 10000)
+            else:
+                eff_budget = max(1, int(math.floor(cw * float(budget_ratio))))
+
+        ctrl = gate_controller if gate_controller is not None else QualityGateController()
+
+        prefix_str: Optional[str] = None
+        exp_sha: Optional[str] = expected_prefix_sha256
+        if isinstance(frozen_prefix, FrozenPrefixBuilder):
+            prefix_str = frozen_prefix.content
+            if exp_sha is None:
+                exp_sha = frozen_prefix.sha256
+        elif isinstance(frozen_prefix, str):
+            prefix_str = frozen_prefix
+        elif frozen_prefix is not None:
+            raise TypeError(
+                "frozen_prefix must be FrozenPrefixBuilder, str, or None"
+            )
+
+        initial_tokens = self._count_tokens(work_msgs)
+        pyramid = build_summary_pyramid(work_msgs)
+
+        def _fits(cand: list[Message]) -> bool:
+            return (
+                len(cand) <= max_msgs
+                and self._count_tokens(cand) <= eff_budget
+                and self._tool_bytes_compliant(cand)
+            )
+
+        def _finalize(
+            final_msgs: list[Message], stage: int, brief: str
+        ) -> CompactionResult:
+            f_tokens = self._count_tokens(final_msgs)
+            d_tokens = f_tokens - eff_budget
+            verdict = ctrl.evaluate_g1(
+                expected_prefix_sha256=exp_sha,
+                frozen_prefix=prefix_str,
+                messages=final_msgs,
+                message_count=len(final_msgs),
+                max_context_messages=max_msgs,
+                delta_tokens=d_tokens,
+                token_count=f_tokens,
+                budget_tokens=eff_budget,
+                max_tool_result_bytes=self.max_tool_result_bytes,
+            )
+            return CompactionResult(
+                messages=final_msgs,
+                initial_tokens=initial_tokens,
+                final_tokens=f_tokens,
+                budget_tokens=eff_budget,
+                delta_tokens=d_tokens,
+                stage_reached=stage,
+                pyramid=pyramid,
+                briefing_summary=brief,
+                gate_g1=verdict,
+            )
+
+        # Stage 0: Fits within token budget, message limit, and 16KB tool ceiling
+        if _fits(work_msgs):
+            return _finalize(work_msgs, 0, "")
+
+        # Stage 1: Proactive >16KB truncation + historical tool observation masking in older half
+        total_len = len(work_msgs)
+        older_cutoff = max(1, total_len // 2)
+        non_sys_indices = [
+            i for i, m in enumerate(work_msgs) if m.role != Role.SYSTEM.value
+        ]
+        older_ns_set = set(non_sys_indices[: max(1, len(non_sys_indices) // 2)])
+
+        for idx, msg in enumerate(work_msgs):
+            if msg.role != Role.TOOL.value:
+                continue
+            if idx < older_cutoff or idx in older_ns_set:
+                ev_id = msg.evidence_id or mint_evidence_id(msg.content or "")[0]
+                masked_str = f"[Tool result truncated: see {ev_id}]"
+                if len(masked_str.encode("utf-8")) <= len(
+                    (msg.content or "").encode("utf-8")
+                ):
+                    msg.content = masked_str
+                    msg.evidence_id = ev_id
+            else:
+                raw_len = len((msg.content or "").encode("utf-8"))
+                if raw_len > self.max_tool_result_bytes:
+                    trunc_txt, ev_id, _ = truncate_tool_output(
+                        msg.content or "",
+                        evidence_id=msg.evidence_id,
+                        max_bytes=self.max_tool_result_bytes,
+                    )
+                    msg.content = trunc_txt
+                    msg.evidence_id = ev_id
+
+        if _fits(work_msgs):
+            return _finalize(work_msgs, 1, "")
+
+        # Partition into pinned system messages and atomic non-system units
+        pinned_system = [m for m in work_msgs if m.role == Role.SYSTEM.value]
+        non_system = [m for m in work_msgs if m.role != Role.SYSTEM.value]
+        floor_k = min(self.floor_turns, len(non_system))
+        units = _group_atomic_units(non_system)
+        discarded_msgs: list[Message] = []
+
+        def _assemble_stage2(
+            cur_units: list[list[Message]], dropped: list[Message]
+        ) -> list[Message]:
+            flat_rem = [m for u in cur_units for m in u]
+            if not dropped:
+                return pinned_system + flat_rem
+            dropped_pyr = build_summary_pyramid(dropped)
+            note = Message(
+                role=Role.SYSTEM.value,
+                content=f"[Compacted history — L2: {dropped_pyr['L2']} | L1: {dropped_pyr['L1']}]",
+                provenance=ProvenanceLevel.USER_DIRECT,
+            )
+            with_note = pinned_system + [note] + flat_rem
+            if len(with_note) <= max_msgs and self._count_tokens(with_note) <= eff_budget:
+                return with_note
+            # Keep note if it stays smaller than pre-drop state and fits max_msgs - 0
+            if len(with_note) <= max_msgs:
+                return with_note
+            return pinned_system + flat_rem
+
+        # Stage 2: Sliding window from head of dynamic suffix down to protected floor K
+        while len(units) > 1:
+            cand_stage2 = _assemble_stage2(units, discarded_msgs)
+            if _fits(cand_stage2):
+                break
+            rem_after_pop = sum(len(u) for u in units[1:])
+            if rem_after_pop < floor_k:
+                break
+            popped_unit = units.pop(0)
+            discarded_msgs.extend(popped_unit)
+
+        stage2_msgs = _assemble_stage2(units, discarded_msgs)
+        if _fits(stage2_msgs):
+            return _finalize(stage2_msgs, 2, "")
+
+        # Stage 3: Atomic pruning of matched intermediate (assistant tool_calls, tool) pairs inside floor
+        while len(units) >= 3:
+            cand_stage3 = _assemble_stage2(units, discarded_msgs)
+            if _fits(cand_stage3):
+                break
+            mid_tool_idx: Optional[int] = None
+            for u_idx in range(1, len(units) - 1):
+                if _is_tool_pair_unit(units[u_idx]):
+                    mid_tool_idx = u_idx
+                    break
+            if mid_tool_idx is None:
+                break
+            removed_pair = units.pop(mid_tool_idx)
+            discarded_msgs.extend(removed_pair)
+
+        stage3_msgs = _assemble_stage2(units, discarded_msgs)
+        if _fits(stage3_msgs):
+            return _finalize(stage3_msgs, 3, "")
+
+        # Stage 4: Hard tail fallback + <=100-word briefing summary + strict count/token bounding
+        # Keep atomic tail units up to 4 messages (last 2 conversation exchanges)
+        tail_units: list[list[Message]] = []
+        tail_msg_count = 0
+        for u in reversed(units):
+            if tail_units and (tail_msg_count + len(u) > 4):
+                break
+            tail_units.append(u)
+            tail_msg_count += len(u)
+        tail_units.reverse()
+
+        kept_ids = {id(m) for u in tail_units for m in u}
+        for u in units:
+            for m in u:
+                if id(m) not in kept_ids:
+                    discarded_msgs.append(m)
+
+        # Also discard surplus pinned_system beyond first if needed
+        if len(pinned_system) > 1:
+            discarded_msgs.extend(pinned_system[1:])
+
+        briefing_summary = _build_briefing_summary(discarded_msgs, max_words=100)
+        brief_msg = Message(
+            role=Role.SYSTEM.value,
+            content=f"[BRIEFING] {briefing_summary}",
+            provenance=ProvenanceLevel.USER_DIRECT,
+        )
+
+        # Max messages we can possibly hold while respecting both max_msgs and >=1 token/msg
+        max_slot_count = max(1, min(max_msgs, eff_budget))
+
+        # Collapse multi-message tool units if they cannot fit atomically in remaining slots
+        normalized_tail_units: list[list[Message]] = []
+        for u in tail_units:
+            if len(u) > max_slot_count:
+                normalized_tail_units.append([_collapse_tool_unit_to_single_message(u)])
+            else:
+                normalized_tail_units.append(u)
+
+        # Assemble candidate Stage 4 list within max_slot_count preserving atomic units
+        stage4_prefix: list[Message] = []
+        if pinned_system and max_slot_count >= 3:
+            stage4_prefix.append(copy.deepcopy(pinned_system[0]))
+        if max_slot_count >= 2:
+            stage4_prefix.append(brief_msg)
+
+        avail_tail_slots = max_slot_count - len(stage4_prefix)
+        selected_tail: list[Message] = []
+        chosen_tail_units: list[list[Message]] = []
+        used_slots = 0
+        for u in reversed(normalized_tail_units):
+            if used_slots + len(u) <= avail_tail_slots:
+                chosen_tail_units.append(u)
+                used_slots += len(u)
+            elif not chosen_tail_units and avail_tail_slots >= 1 and len(u) > 1:
+                chosen_tail_units.append([_collapse_tool_unit_to_single_message(u)])
+                used_slots += 1
+                break
+        chosen_tail_units.reverse()
+        for u in chosen_tail_units:
+            selected_tail.extend(copy.deepcopy(m) for m in u)
+
+        stage4_msgs = stage4_prefix + selected_tail
+        if not stage4_msgs:
+            # max_slot_count == 1 fallback
+            if normalized_tail_units:
+                last_u = normalized_tail_units[-1]
+                single = (
+                    copy.deepcopy(last_u[-1])
+                    if len(last_u) == 1
+                    else _collapse_tool_unit_to_single_message(last_u)
+                )
+                if single.role == Role.TOOL.value:
+                    single = _collapse_tool_unit_to_single_message(last_u)
+                stage4_msgs = [single]
+            elif pinned_system:
+                stage4_msgs = [copy.deepcopy(pinned_system[0])]
+            else:
+                stage4_msgs = [brief_msg]
+
+        # Enforce strict token budget via UTF-8-safe per-message byte bounding if still over eff_budget
+        if self._count_tokens(stage4_msgs) > eff_budget:
+            # First collapse any surviving tool-pair units whose tool_calls JSON alone overflows per-msg share
+            per_share = max(1, eff_budget // len(stage4_msgs))
+            has_heavy_tc = any(
+                m.tool_calls and estimate_message_tokens(m) > per_share
+                for m in stage4_msgs
+            )
+            if has_heavy_tc:
+                rebuilt: list[Message] = []
+                idx_s4 = 0
+                while idx_s4 < len(stage4_msgs):
+                    cur_m = stage4_msgs[idx_s4]
+                    if cur_m.role == Role.ASSISTANT.value and cur_m.tool_calls:
+                        grp = [cur_m]
+                        j_s4 = idx_s4 + 1
+                        while (
+                            j_s4 < len(stage4_msgs)
+                            and stage4_msgs[j_s4].role == Role.TOOL.value
+                        ):
+                            grp.append(stage4_msgs[j_s4])
+                            j_s4 += 1
+                        rebuilt.append(_collapse_tool_unit_to_single_message(grp))
+                        idx_s4 = j_s4
+                    else:
+                        rebuilt.append(cur_m)
+                        idx_s4 += 1
+                stage4_msgs = rebuilt
+
+            # Iteratively tighten per-message UTF-8 byte cap until _count_tokens(stage4_msgs) <= eff_budget
+            n_m = len(stage4_msgs)
+            base_tokens = eff_budget // n_m
+            rem_tokens = eff_budget % n_m
+            byte_caps = [
+                max(1, (base_tokens + (1 if i < rem_tokens else 0)) * 4)
+                for i in range(n_m)
+            ]
+
+            for _ in range(20):
+                for i, m in enumerate(stage4_msgs):
+                    overhead_b = (
+                        len(m.name.encode("utf-8")) if m.name else 0
+                    ) + (
+                        len(m.tool_call_id.encode("utf-8"))
+                        if m.tool_call_id
+                        else 0
+                    )
+                    if overhead_b >= byte_caps[i]:
+                        m.name = None
+                        if m.role != Role.TOOL.value:
+                            m.tool_call_id = None
+                        overhead_b = (
+                            len(m.tool_call_id.encode("utf-8"))
+                            if m.tool_call_id
+                            else 0
+                        )
+                    content_cap = max(0, byte_caps[i] - overhead_b)
+                    m.content = _utf8_safe_head(
+                        (m.content or "").encode("utf-8"), content_cap
+                    )
+
+                if self._count_tokens(stage4_msgs) <= eff_budget:
+                    break
+                byte_caps = [max(0, cap // 2) for cap in byte_caps]
+
+        # Ensure tool messages also obey max_tool_result_bytes
+        for m in stage4_msgs:
+            if m.role == Role.TOOL.value:
+                if len((m.content or "").encode("utf-8")) > self.max_tool_result_bytes:
+                    trunc_txt, ev_id, _ = truncate_tool_output(
+                        m.content or "",
+                        evidence_id=m.evidence_id,
+                        max_bytes=self.max_tool_result_bytes,
+                    )
+                    m.content = trunc_txt
+                    m.evidence_id = ev_id
+
+        return _finalize(stage4_msgs, 4, briefing_summary)
+
+
+class DistilledReconResult(dict):  # type: ignore[type-arg]
+    """Dict + attribute + string-coercible result for 100:1 subagent recon distillation (F11)."""
+
+    def __getattr__(self, item: str) -> Any:
+        if item in self:
+            return self[item]
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {item!r}"
+        )
+
+    def __str__(self) -> str:
+        return str(self.get("distilled_text", ""))
+
+
+def _compact_line_preserving_ids(line: str, max_chars: int) -> str:
+    """Bound a distilled line to <= max_chars without ever truncating ev_/obl_/unk_ IDs."""
+    cleaned = " ".join(line.split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+
+    id_tokens = _CANONICAL_ID_TOKEN_RE.findall(cleaned)
+    if not id_tokens:
+        return _bounded_char_slice(cleaned, max_chars)
+
+    # Remove IDs from remainder to grab concise context words, then recombine intact IDs + context
+    stripped_rest = _CANONICAL_ID_TOKEN_RE.sub("", cleaned)
+    stripped_rest = " ".join(stripped_rest.split()).strip(" :;,-|")
+    ids_joined = " ".join(dict.fromkeys(id_tokens))
+    if len(ids_joined) >= max_chars:
+        return ids_joined
+    rem_budget = max_chars - len(ids_joined) - 1
+    if rem_budget <= 4 or not stripped_rest:
+        return ids_joined
+    return f"{ids_joined} {_bounded_char_slice(stripped_rest, rem_budget)}"
+
+
+def _score_recon_line(line: str) -> int:
+    if _NOISE_LINE_RE.match(line):
+        return -50
+    score = 0
+    if _CANONICAL_ID_TOKEN_RE.search(line):
+        score += 120
+    if _HIGH_SIGNAL_RE.search(line):
+        score += 65
+    if _PATH_LINE_RE.search(line):
+        score += 40
+    if _SYMBOL_SIGNAL_RE.search(line):
+        score += 25
+    if any(ch.isdigit() for ch in line):
+        score += 5
+    return score
+
+
+def distill_recon_output(raw_text: str, max_lines: int = 10) -> DistilledReconResult:
+    """Distill verbose exploration logs into <= max_lines high-signal lines (>=100:1 on >=10KB) (F11)."""
+    if not isinstance(raw_text, str):
+        raise TypeError(f"raw_text must be str, got {type(raw_text).__name__}")
+    if "\x00" in raw_text:
+        raise ValueError("raw_text must not contain NUL bytes")
+    max_l = _require_non_bool_int(max_lines, "max_lines")
+    if max_l <= 0:
+        raise ValueError(
+            f"max_lines must be > 0, got {_safe_value_preview(max_l)}"
+        )
+
+    ev_id, _ = mint_evidence_id(raw_text)
+    input_chars = len(raw_text)
+
+    if not raw_text or not raw_text.strip():
+        ratio = 1.0 if input_chars == 0 else float(input_chars)
+        return DistilledReconResult(
+            distilled_text="",
+            lines=[],
+            line_count=0,
+            max_lines=max_l,
+            input_chars=input_chars,
+            output_chars=0,
+            compression_ratio=ratio,
+            evidence_id=ev_id,
+        )
+
+    # Expand mega single-line logs into candidate clauses without splitting canonical IDs
+    raw_lines: list[str] = []
+    for raw_ln in raw_text.splitlines():
+        s_ln = raw_ln.strip()
+        if not s_ln:
+            continue
+        if len(s_ln) > 320 and ("; " in s_ln or ". " in s_ln):
+            clauses = re.split(r"(?<=[.;])\s+", s_ln)
+            for cl in clauses:
+                if cl.strip():
+                    raw_lines.append(cl.strip())
+        else:
+            raw_lines.append(s_ln)
+
+    deduped: list[tuple[int, int, str]] = []
+    seen_norm: set[str] = set()
+    for orig_idx, cand in enumerate(raw_lines):
+        norm = " ".join(cand.split())
+        if not norm or norm in seen_norm:
+            continue
+        seen_norm.add(norm)
+        sc = _score_recon_line(norm)
+        if sc < 0 and len(raw_lines) > 1:
+            continue
+        deduped.append((sc, orig_idx, norm))
+
+    if not deduped:
+        first_norm = " ".join(raw_text.split())[:120]
+        deduped = [(0, 0, first_norm)]
+
+    # Rank by (-score, orig_idx)
+    ranked = sorted(deduped, key=lambda item: (-item[0], item[1]))
+
+    # Enforce >= 100:1 char budget on >= 10KB logs while keeping canonical IDs intact
+    if input_chars >= 10_000:
+        total_char_budget = max(80, input_chars // 100)
+        per_line_cap = max(72, min(140, total_char_budget))
+    else:
+        total_char_budget = max(160, input_chars)
+        per_line_cap = 160
+
+    chosen_with_idx: list[tuple[int, str]] = []
+    used_chars = 0
+    for _sc, orig_idx, text_line in ranked:
+        if len(chosen_with_idx) >= max_l:
+            break
+        remaining_budget = (
+            total_char_budget - used_chars - (1 if chosen_with_idx else 0)
+        )
+        if chosen_with_idx and remaining_budget < 24:
+            break
+        line_cap = (
+            min(per_line_cap, max(24, remaining_budget))
+            if chosen_with_idx
+            else min(per_line_cap, total_char_budget)
+        )
+        compacted = _compact_line_preserving_ids(text_line, line_cap)
+        proj_chars = used_chars + (1 if chosen_with_idx else 0) + len(compacted)
+        if chosen_with_idx and input_chars >= 10_000 and proj_chars > total_char_budget:
+            continue
+        chosen_with_idx.append((orig_idx, compacted))
+        used_chars = proj_chars
+
+    chosen_with_idx.sort(key=lambda item: item[0])
+    final_lines = [ln for _, ln in chosen_with_idx]
+    distilled_text = "\n".join(final_lines)
+    output_chars = len(distilled_text)
+    compression_ratio = round(input_chars / max(1, output_chars), 2)
+
+    return DistilledReconResult(
+        distilled_text=distilled_text,
+        lines=final_lines,
+        line_count=len(final_lines),
+        max_lines=max_l,
+        input_chars=input_chars,
+        output_chars=output_chars,
+        compression_ratio=compression_ratio,
+        evidence_id=ev_id,
+    )
+
+
+def distill_recon_text(raw_text: str, max_lines: int = 10) -> str:
+    """Return plain distilled text string for callers expecting str."""
+    return str(distill_recon_output(raw_text, max_lines=max_lines)["distilled_text"])
