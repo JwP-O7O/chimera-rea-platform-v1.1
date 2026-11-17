@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -131,11 +132,51 @@ def mint_evidence_id(payload: Union[bytes, str]) -> tuple[str, str]:
     return f"ev_{digest}", digest
 
 
+def _safe_value_preview(value: Any) -> str:
+    """Format an arbitrary Python value safely without huge-int ValueError crashes."""
+    if isinstance(value, bool):
+        return repr(value)
+    if isinstance(value, int) and abs(value).bit_length() > 1024:
+        sign = "-" if value < 0 else ""
+        return f"<{sign}int bit_length={abs(value).bit_length()}>"
+    try:
+        rendered = repr(value)
+    except Exception:
+        return f"<{type(value).__name__} object>"
+    return rendered if len(rendered) <= 160 else rendered[:157] + "..."
+
+
 def _require_non_bool_int(value: Any, field_name: str) -> int:
     """Validate that value is a genuine int and strictly not a bool."""
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{field_name} must be an integer (not bool), got {value!r}")
+        raise ValueError(
+            f"{field_name} must be an integer (not bool), got {_safe_value_preview(value)}"
+        )
     return int(value)
+
+
+def _require_non_str_sequence(value: Any, field_name: str) -> list[Any]:
+    """Validate that value is a non-string/bytes Sequence (or None -> [])."""
+    if value is None:
+        return []
+    if isinstance(value, (str, bytes, bytearray, memoryview)) or not isinstance(
+        value, Sequence
+    ):
+        raise ValueError(
+            f"{field_name} must be a non-string sequence, got {type(value).__name__}"
+        )
+    return list(value)
+
+
+def _require_mapping_copy(value: Any, field_name: str) -> dict[str, Any]:
+    """Validate that value is a Mapping (or None -> {}) and return a deep-copied dict."""
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError(
+            f"{field_name} must be a mapping, got {type(value).__name__}"
+        )
+    return copy.deepcopy(dict(value))
 
 
 def mint_obligation_id(boundary: str, claim: str) -> str:
@@ -191,8 +232,16 @@ class Message:
                 raise ValueError(
                     f"Invalid evidence_id {self.evidence_id!r}; expected {EVIDENCE_ID_PATTERN}"
                 )
-        self.tool_calls = [copy.deepcopy(dict(tc)) for tc in (self.tool_calls or [])]
-        self.metadata = copy.deepcopy(dict(self.metadata or {}))
+        raw_tcs = _require_non_str_sequence(self.tool_calls, "Message.tool_calls")
+        validated_tcs: list[dict[str, Any]] = []
+        for tc in raw_tcs:
+            if not isinstance(tc, Mapping):
+                raise ValueError(
+                    f"Message.tool_calls entries must be mappings, got {type(tc).__name__}"
+                )
+            validated_tcs.append(copy.deepcopy(dict(tc)))
+        self.tool_calls = validated_tcs
+        self.metadata = _require_mapping_copy(self.metadata, "Message.metadata")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -236,20 +285,15 @@ class Message:
             else ProvenanceLevel.USER_DIRECT
         )
         raw_prov = data.get("provenance")
-        raw_tool_calls = data.get("tool_calls")
-        if raw_tool_calls is not None and (
-            isinstance(raw_tool_calls, (str, bytes))
-            or not hasattr(raw_tool_calls, "__iter__")
-        ):
-            raise ValueError("Message.tool_calls must be a sequence of mappings")
-        raw_meta = data.get("metadata")
-        if raw_meta is not None and not isinstance(raw_meta, Mapping):
-            raise ValueError("Message.metadata must be a mapping")
+        raw_tool_calls = _require_non_str_sequence(
+            data.get("tool_calls"), "Message.tool_calls"
+        )
+        raw_meta = _require_mapping_copy(data.get("metadata"), "Message.metadata")
         return cls(
             role=role,
             content="" if data.get("content") is None else str(data.get("content")),
             provenance=ProvenanceLevel.coerce(raw_prov, default_prov),
-            tool_calls=copy.deepcopy(list(raw_tool_calls or [])),
+            tool_calls=copy.deepcopy(raw_tool_calls),
             tool_call_id=(
                 None
                 if data.get("tool_call_id") is None
@@ -257,7 +301,7 @@ class Message:
             ),
             name=None if data.get("name") is None else str(data.get("name")),
             evidence_id=data.get("evidence_id"),
-            metadata=copy.deepcopy(dict(raw_meta or {})),
+            metadata=raw_meta,
         )
 
 
@@ -285,17 +329,19 @@ class ParsedIntent:
             .upper()
             or "GENERAL"
         )
-        self.goals = [str(g) for g in copy.deepcopy(list(self.goals or []))]
-        self.target_paths = [
-            str(p) for p in copy.deepcopy(list(self.target_paths or []))
-        ]
+        raw_goals = _require_non_str_sequence(self.goals, "ParsedIntent.goals")
+        raw_paths = _require_non_str_sequence(
+            self.target_paths, "ParsedIntent.target_paths"
+        )
+        self.goals = [str(g) for g in copy.deepcopy(raw_goals)]
+        self.target_paths = [str(p) for p in copy.deepcopy(raw_paths)]
         self.requires_tool = (
             False if self.requires_tool is None else bool(self.requires_tool)
         )
         self.provenance = ProvenanceLevel.coerce(
             self.provenance, ProvenanceLevel.USER_DIRECT
         )
-        self.metadata = copy.deepcopy(dict(self.metadata or {}))
+        self.metadata = _require_mapping_copy(self.metadata, "ParsedIntent.metadata")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -325,17 +371,22 @@ class ParsedIntent:
         qt_val = data.get("query_type")
         query_type = "GENERAL" if qt_val is None else str(qt_val)
         req_val = data.get("requires_tool")
+        raw_goals = _require_non_str_sequence(data.get("goals"), "ParsedIntent.goals")
+        raw_paths = _require_non_str_sequence(
+            data.get("target_paths"), "ParsedIntent.target_paths"
+        )
+        raw_meta = _require_mapping_copy(data.get("metadata"), "ParsedIntent.metadata")
         return cls(
             raw_prompt=raw,
             sanitized_prompt=sanitized,
             query_type=query_type,
-            goals=[str(g) for g in (data.get("goals") or [])],
-            target_paths=[str(p) for p in (data.get("target_paths") or [])],
+            goals=[str(g) for g in raw_goals],
+            target_paths=[str(p) for p in raw_paths],
             requires_tool=False if req_val is None else bool(req_val),
             provenance=ProvenanceLevel.coerce(
                 data.get("provenance"), ProvenanceLevel.USER_DIRECT
             ),
-            metadata=copy.deepcopy(dict(data.get("metadata") or {})),
+            metadata=raw_meta,
         )
 
 
@@ -380,23 +431,30 @@ class ToolSpec:
             if self.transport is None
             else (str(self.transport).strip() or "inprocess")
         )
-        self.metadata = copy.deepcopy(dict(self.metadata or {}))
+        self.metadata = _require_mapping_copy(self.metadata, "ToolSpec.metadata")
         if self.metadata.get("polling") is True:
             self.is_polling = True
         else:
             self.is_polling = bool(self.is_polling)
         if self.is_polling:
             self.metadata.setdefault("polling", True)
-        if (
-            isinstance(self.timeout_sec, bool)
-            or not isinstance(self.timeout_sec, (int, float))
-            or not math.isfinite(self.timeout_sec)
-            or float(self.timeout_sec) <= 0.0
+        if isinstance(self.timeout_sec, bool) or not isinstance(
+            self.timeout_sec, (int, float)
         ):
             raise ValueError(
-                f"ToolSpec.timeout_sec must be a finite number > 0, got {self.timeout_sec!r}"
+                f"ToolSpec.timeout_sec must be a finite number > 0, got {_safe_value_preview(self.timeout_sec)}"
             )
-        self.timeout_sec = float(self.timeout_sec)
+        try:
+            timeout_f = float(self.timeout_sec)
+        except OverflowError as exc:
+            raise ValueError(
+                f"ToolSpec.timeout_sec overflows float: {_safe_value_preview(self.timeout_sec)}"
+            ) from exc
+        if not math.isfinite(timeout_f) or timeout_f <= 0.0:
+            raise ValueError(
+                f"ToolSpec.timeout_sec must be a finite number > 0, got {_safe_value_preview(self.timeout_sec)}"
+            )
+        self.timeout_sec = timeout_f
 
     def to_schema_dict(self) -> dict[str, Any]:
         return {
@@ -672,9 +730,10 @@ class GateVerdict:
                 f"Invalid gate_id {self.gate_id!r}; expected one of {VALID_GATE_IDS}"
             )
         self.passed = bool(self.passed)
-        self.reasons = [str(r) for r in copy.deepcopy(list(self.reasons or []))]
+        raw_reasons = _require_non_str_sequence(self.reasons, "GateVerdict.reasons")
+        self.reasons = [str(r) for r in copy.deepcopy(raw_reasons)]
         self.remediation = None if self.remediation is None else str(self.remediation)
-        self.details = copy.deepcopy(dict(self.details or {}))
+        self.details = _require_mapping_copy(self.details, "GateVerdict.details")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -698,19 +757,22 @@ class GateVerdict:
             raise ValueError("GateVerdict.gate_id is required")
         if "passed" not in data or data["passed"] is None:
             raise ValueError("GateVerdict.passed is required")
-        raw_details = data.get("details")
-        if raw_details is not None and not isinstance(raw_details, Mapping):
-            raise ValueError("GateVerdict.details must be a mapping")
+        raw_reasons = _require_non_str_sequence(
+            data.get("reasons"), "GateVerdict.reasons"
+        )
+        raw_details = _require_mapping_copy(
+            data.get("details"), "GateVerdict.details"
+        )
         return cls(
             gate_id=str(data["gate_id"]),
             passed=bool(data["passed"]),
-            reasons=list(data.get("reasons") or []),
+            reasons=raw_reasons,
             remediation=(
                 None
                 if data.get("remediation") is None
                 else str(data.get("remediation"))
             ),
-            details=copy.deepcopy(dict(raw_details or {})),
+            details=raw_details,
         )
 
 
@@ -755,7 +817,7 @@ class EvidenceRecord:
         )
         if raw_byte_len < 0:
             raise ValueError(
-                f"EvidenceRecord.byte_length must be >= 0, got {raw_byte_len!r}"
+                f"EvidenceRecord.byte_length must be >= 0, got {_safe_value_preview(raw_byte_len)}"
             )
         if raw_byte_len == 0 and self.payload_text:
             self.byte_length = len(self.payload_text.encode("utf-8", errors="replace"))
@@ -763,7 +825,7 @@ class EvidenceRecord:
             self.byte_length = raw_byte_len
         if not self.created_at:
             self.created_at = utc_now_iso()
-        self.metadata = copy.deepcopy(dict(self.metadata or {}))
+        self.metadata = _require_mapping_copy(self.metadata, "EvidenceRecord.metadata")
 
     @property
     def authority_rank(self) -> int:
@@ -896,30 +958,26 @@ class ObligationRecord:
             raise ValueError(
                 f"Invalid status {self.status!r}; expected one of {VALID_OBLIGATION_STATUSES}"
             )
-        if self.supporting_evidence is not None and (
-            isinstance(self.supporting_evidence, (str, bytes))
-            or not hasattr(self.supporting_evidence, "__iter__")
-        ):
-            raise ValueError("ObligationRecord.supporting_evidence must be a sequence")
+        raw_ev_seq = _require_non_str_sequence(
+            self.supporting_evidence, "ObligationRecord.supporting_evidence"
+        )
         validated_ev: list[str] = []
-        for ev in self.supporting_evidence or []:
+        for ev in raw_ev_seq:
             if not isinstance(ev, str) or not EVIDENCE_ID_RE.match(ev):
                 raise ValueError(
-                    f"Invalid supporting_evidence ID {ev!r}; expected {EVIDENCE_ID_PATTERN}"
+                    f"Invalid supporting_evidence ID {_safe_value_preview(ev)}; expected {EVIDENCE_ID_PATTERN}"
                 )
             validated_ev.append(ev)
         self.supporting_evidence = validated_ev
 
-        if self.residual_unknowns is not None and (
-            isinstance(self.residual_unknowns, (str, bytes))
-            or not hasattr(self.residual_unknowns, "__iter__")
-        ):
-            raise ValueError("ObligationRecord.residual_unknowns must be a sequence")
+        raw_unk_seq = _require_non_str_sequence(
+            self.residual_unknowns, "ObligationRecord.residual_unknowns"
+        )
         validated_unk: list[str] = []
-        for unk in self.residual_unknowns or []:
+        for unk in raw_unk_seq:
             if not isinstance(unk, str) or not UNKNOWN_ID_RE.match(unk):
                 raise ValueError(
-                    f"Invalid residual_unknowns ID {unk!r}; expected {UNKNOWN_ID_PATTERN}"
+                    f"Invalid residual_unknowns ID {_safe_value_preview(unk)}; expected {UNKNOWN_ID_PATTERN}"
                 )
             validated_unk.append(unk)
         self.residual_unknowns = validated_unk
@@ -971,16 +1029,12 @@ class ObligationRecord:
             raise ValueError("ObligationRecord.boundary is required")
         if "claim" not in data or data["claim"] is None:
             raise ValueError("ObligationRecord.claim is required")
-        raw_ev = data.get("supporting_evidence")
-        if raw_ev is not None and (
-            isinstance(raw_ev, (str, bytes)) or not hasattr(raw_ev, "__iter__")
-        ):
-            raise ValueError("ObligationRecord.supporting_evidence must be a sequence")
-        raw_unk = data.get("residual_unknowns")
-        if raw_unk is not None and (
-            isinstance(raw_unk, (str, bytes)) or not hasattr(raw_unk, "__iter__")
-        ):
-            raise ValueError("ObligationRecord.residual_unknowns must be a sequence")
+        raw_ev = _require_non_str_sequence(
+            data.get("supporting_evidence"), "ObligationRecord.supporting_evidence"
+        )
+        raw_unk = _require_non_str_sequence(
+            data.get("residual_unknowns"), "ObligationRecord.residual_unknowns"
+        )
         return cls(
             obligation_id=data["obligation_id"],
             boundary=str(data["boundary"]),
@@ -990,8 +1044,8 @@ class ObligationRecord:
                 if data.get("required_authority") is None
                 else str(data.get("required_authority"))
             ),
-            supporting_evidence=list(raw_ev or []),
-            residual_unknowns=list(raw_unk or []),
+            supporting_evidence=raw_ev,
+            residual_unknowns=raw_unk,
             status=(
                 "PENDING" if data.get("status") is None else str(data.get("status"))
             ),

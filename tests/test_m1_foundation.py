@@ -645,6 +645,58 @@ class TestCoreTypesAndDataclasses(unittest.TestCase):
                 }
             )
 
+    def test_parsed_intent_and_gate_verdict_reject_str_bytes_and_non_sequences(
+        self,
+    ) -> None:
+        bad_seq_inputs: tuple[Any, ...] = (
+            "abc",
+            b"abc",
+            bytearray(b"abc"),
+            memoryview(b"abc"),
+            {"k": "v"},
+            42,
+            True,
+        )
+        for bad_seq in bad_seq_inputs:
+            with self.assertRaises(ValueError, msg=f"goals={bad_seq!r}"):
+                ParsedIntent.from_dict({"raw_prompt": "x", "goals": bad_seq})
+            with self.assertRaises(ValueError, msg=f"target_paths={bad_seq!r}"):
+                ParsedIntent.from_dict({"raw_prompt": "x", "target_paths": bad_seq})
+            with self.assertRaises(ValueError, msg=f"ctor goals={bad_seq!r}"):
+                ParsedIntent(raw_prompt="x", sanitized_prompt="x", goals=bad_seq)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError, msg=f"ctor target_paths={bad_seq!r}"):
+                ParsedIntent(raw_prompt="x", sanitized_prompt="x", target_paths=bad_seq)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError, msg=f"reasons={bad_seq!r}"):
+                GateVerdict.from_dict({"gate_id": "G0", "passed": False, "reasons": bad_seq})
+            with self.assertRaises(ValueError, msg=f"ctor reasons={bad_seq!r}"):
+                GateVerdict(gate_id="G0", passed=False, reasons=bad_seq)  # type: ignore[arg-type]
+
+        for bad_map in ("not-a-dict", [1, 2], 99):
+            with self.assertRaises(ValueError):
+                ParsedIntent.from_dict({"raw_prompt": "x", "metadata": bad_map})
+            with self.assertRaises(ValueError):
+                GateVerdict.from_dict({"gate_id": "G1", "passed": True, "details": bad_map})
+
+        # Huge int timeout_sec raises ValueError cleanly (never OverflowError)
+        with self.assertRaises(ValueError):
+            ToolSpec(name="huge_to", description="d", timeout_sec=1 << 15000)
+
+        # Valid tuple and list sequences coerce cleanly to list[str]
+        pi_ok = ParsedIntent.from_dict(
+            {
+                "raw_prompt": "inspect binary",
+                "goals": ("hardening", "exports"),
+                "target_paths": ["/data/bin/sh"],
+            }
+        )
+        self.assertEqual(pi_ok.goals, ["hardening", "exports"])
+        self.assertEqual(pi_ok.target_paths, ["/data/bin/sh"])
+        gv_ok = GateVerdict.from_dict(
+            {"gate_id": "g3", "passed": False, "reasons": ("missing_sha", "open_unknown")}
+        )
+        self.assertEqual(gv_ok.gate_id, "G3")
+        self.assertEqual(gv_ok.reasons, ["missing_sha", "open_unknown"])
+
 
 class TestDraft202012JsonSchemaEngine(unittest.TestCase):
     """Exhaustively test all 25+ JSON Schema Draft 2020-12 keywords and Python type traps."""
@@ -1058,6 +1110,193 @@ class TestDraft202012JsonSchemaEngine(unittest.TestCase):
         ok_root_bad, errs_root_bad = validate_json_schema("hello", 12345)  # type: ignore[arg-type]
         self.assertFalse(ok_root_bad)
         self.assertGreaterEqual(len(errs_root_bad), 1)
+
+    def test_hash_consed_diamond_dag_canonicalizer_in_const_enum_and_unique_items(
+        self,
+    ) -> None:
+        diam64_int: Any = {"leaf": 1}
+        diam64_float: Any = {"leaf": 1.0}
+        diam64_bool: Any = {"leaf": True}
+        diam64_list: Any = [1, 2]
+        for _ in range(64):
+            diam64_int = {"l": diam64_int, "r": diam64_int}
+            diam64_float = {"l": diam64_float, "r": diam64_float}
+            diam64_bool = {"l": diam64_bool, "r": diam64_bool}
+            diam64_list = [diam64_list, diam64_list]
+
+        diam100_int: Any = {"leaf": -0.0}
+        diam100_zero: Any = {"leaf": 0}
+        for _ in range(100):
+            diam100_int = {"l": diam100_int, "r": diam100_int}
+            diam100_zero = {"l": diam100_zero, "r": diam100_zero}
+
+        t0 = time.perf_counter()
+        ok_mismatch, errs_mismatch = validate_json_schema(diam64_int, {"const": "nope"})
+        ok_self, errs_self = validate_json_schema(diam64_int, {"const": diam64_int})
+        ok_float_eq, _ = validate_json_schema(diam64_int, {"const": diam64_float})
+        ok_bool_neq, _ = validate_json_schema(diam64_int, {"const": diam64_bool})
+        ok_enum_miss, _ = validate_json_schema(diam64_int, {"enum": ["a", diam64_bool]})
+        ok_enum_hit, _ = validate_json_schema(diam64_int, {"enum": ["a", diam64_float]})
+        ok_not_null, _ = validate_json_schema(diam64_int, {"not": {"const": None}})
+        ok_uniq_dup, errs_uniq_dup = validate_json_schema(
+            diam64_list, {"type": "array", "uniqueItems": True}
+        )
+        ok_uniq_distinct, _ = validate_json_schema(
+            [diam64_int, diam64_bool], {"type": "array", "uniqueItems": True}
+        )
+        ok_uniq_num_dup, _ = validate_json_schema(
+            [diam64_int, diam64_float], {"type": "array", "uniqueItems": True}
+        )
+        ok_100, _ = validate_json_schema(diam100_int, {"const": diam100_zero})
+        elapsed_s = time.perf_counter() - t0
+
+        self.assertFalse(ok_mismatch)
+        self.assertGreaterEqual(len(errs_mismatch), 1)
+        self.assertTrue(ok_self, errs_self)
+        self.assertTrue(ok_float_eq)
+        self.assertFalse(ok_bool_neq)
+        self.assertFalse(ok_enum_miss)
+        self.assertTrue(ok_enum_hit)
+        self.assertTrue(ok_not_null)
+        self.assertFalse(ok_uniq_dup)
+        self.assertGreaterEqual(len(errs_uniq_dup), 1)
+        self.assertTrue(ok_uniq_distinct)
+        self.assertFalse(ok_uniq_num_dup)
+        self.assertTrue(ok_100)
+        self.assertLess(elapsed_s, 0.1, f"Diamond DAG canonicalization took {elapsed_s:.4f}s")
+
+    def test_huge_integer_over_4300_digits_safe_formatting_and_gate_g2_safety(
+        self,
+    ) -> None:
+        huge = 1 << 15000
+        neg_huge = -(1 << 15000)
+
+        failing_cases: list[tuple[Any, dict[str, Any]]] = [
+            (huge, {"type": "string"}),
+            (huge, {"type": ["string", "null"]}),
+            (huge, {"type": "integer", "maximum": 10}),
+            (huge, {"type": "integer", "exclusiveMaximum": 10.5}),
+            (neg_huge, {"type": "integer", "minimum": 0}),
+            (neg_huge, {"type": "integer", "exclusiveMinimum": -1.5}),
+            (huge, {"type": "integer", "multipleOf": 3}),
+            (huge, {"type": "integer", "multipleOf": 0.3}),
+            (huge, {"const": 5}),
+            (huge, {"enum": [1, 2]}),
+            ({huge: "v"}, {"type": "object"}),
+            ([huge], {"type": "string"}),
+            ("x", {"type": "object", "additionalProperties": huge}),
+            (5, {"multipleOf": neg_huge}),
+            (
+                "x",
+                {
+                    "$ref": "#/prefixItems/" + ("9" * 5000),
+                    "prefixItems": [{"type": "string"}],
+                },
+            ),
+        ]
+        for inst, sc in failing_cases:
+            ok, errs = validate_json_schema(inst, sc)
+            self.assertFalse(ok)
+            self.assertGreaterEqual(len(errs), 1)
+            self.assertTrue(isinstance(errs[0], str) and len(errs[0]) > 0)
+
+        self.assertTrue(
+            validate_json_schema(
+                huge, {"type": "integer", "minimum": 10, "multipleOf": 8}
+            )[0]
+        )
+        self.assertTrue(
+            validate_json_schema(huge, {"type": "integer", "multipleOf": 0.5})[0]
+        )
+        self.assertTrue(validate_json_schema(huge, {"const": 1 << 15000})[0])
+
+        # QualityGateController.evaluate_g2 must fail closed without ValueError/OverflowError
+        ctrl = QualityGateController(is_termux=True)
+        g2_spec = ToolSpec(
+            name="read_bounded",
+            description="Bounded reader",
+            parameters={
+                "type": "object",
+                "properties": {"max_bytes": {"type": "integer", "maximum": 4096}},
+                "required": ["max_bytes"],
+                "additionalProperties": False,
+            },
+        )
+        verdict = ctrl.evaluate_g2(
+            tool_name="read_bounded",
+            arguments={"max_bytes": huge},
+            tool_registered=True,
+            tool_spec=g2_spec,
+        )
+        self.assertFalse(verdict.passed)
+        self.assertEqual(verdict.gate_id, "G2")
+        self.assertTrue(any("bit_length=" in r for r in verdict.reasons))
+
+        verdict_bad_key = ctrl.evaluate_g2(
+            tool_name="read_bounded",
+            arguments={huge: 10},  # type: ignore[dict-item]
+            tool_registered=True,
+            tool_spec=g2_spec,
+        )
+        self.assertFalse(verdict_bad_key.passed)
+        self.assertTrue(any("bit_length=" in r for r in verdict_bad_key.reasons))
+
+    def test_draft202012_if_then_else_conditional_applicators_and_depth_unwinding(
+        self,
+    ) -> None:
+        cond_schema: dict[str, Any] = {
+            "type": "object",
+            "if": {"properties": {"kind": {"const": "elf"}}, "required": ["kind"]},
+            "then": {"properties": {"bits": {"enum": [32, 64]}}, "required": ["bits"]},
+            "else": {"properties": {"subsystem": {"type": "string"}}, "required": ["subsystem"]},
+        }
+        self.assertTrue(validate_json_schema({"kind": "elf", "bits": 64}, cond_schema)[0])
+        self.assertFalse(validate_json_schema({"kind": "elf", "bits": 999}, cond_schema)[0])
+        self.assertTrue(
+            validate_json_schema({"kind": "pe", "subsystem": "gui"}, cond_schema)[0]
+        )
+        self.assertFalse(
+            validate_json_schema({"kind": "pe", "subsystem": 123}, cond_schema)[0]
+        )
+
+        # Draft 2020-12: then/else without if have no dynamic effect, but static subschema validity is enforced
+        self.assertTrue(
+            validate_json_schema("abc", {"then": {"type": "null"}, "else": False})[0]
+        )
+        for bad_cond_schema in (
+            {"if": {"$ref": "#/nonexistent"}, "then": True},
+            {"if": True, "then": 123},
+            {"if": False, "else": "not_a_schema"},
+            {"then": {"type": "bogus_type"}},
+            {
+                "$defs": {"loop": {"if": {"$ref": "#/$defs/loop"}}},
+                "$ref": "#/$defs/loop",
+            },
+        ):
+            ok_bad, errs_bad = validate_json_schema({"a": 1}, bad_cond_schema)  # type: ignore[arg-type]
+            self.assertFalse(ok_bad)
+            self.assertGreaterEqual(len(errs_bad), 1)
+
+        # _ValidationDepthError inside 'if' must unwind cleanly without taking 'else: True'
+        deep_arr: Any = 1
+        for _ in range(120):
+            deep_arr = [deep_arr]
+        depth_if_schema: dict[str, Any] = {
+            "$defs": {
+                "int_list": {
+                    "type": "array",
+                    "items": {
+                        "anyOf": [{"type": "integer"}, {"$ref": "#/$defs/int_list"}]
+                    },
+                }
+            },
+            "if": {"$ref": "#/$defs/int_list"},
+            "then": False,
+            "else": True,
+        }
+        ok_depth, errs_depth = validate_json_schema(deep_arr, depth_if_schema)
+        self.assertFalse(ok_depth)
+        self.assertTrue(any("maximum validation depth exceeded" in e for e in errs_depth))
 
 
 class TestReal255ReaMcpSchemasOnDisk(unittest.TestCase):
@@ -1667,7 +1906,7 @@ class TestReal24SkillsAndYamlParserOnDisk(unittest.TestCase):
         complex_md = (
             "---\n"
             "name: 'hermes''s-skill'\n"
-            'phrases: "alpha", "beta"\n'
+            'phrases: e.g. "alpha", "beta"\n'
             "tools: [read_file, 'edit, file', 42]\n"
             "literal_clip: |\n"
             "  line 1: a\n"
@@ -1681,11 +1920,14 @@ class TestReal24SkillsAndYamlParserOnDisk(unittest.TestCase):
         )
         fm, body = parse_yaml_frontmatter(complex_md)
         self.assertEqual(fm["name"], "hermes's-skill")
-        self.assertEqual(fm["phrases"], '"alpha", "beta"')
+        self.assertEqual(fm["phrases"], 'e.g. "alpha", "beta"')
         self.assertEqual(fm["tools"], ["read_file", "edit, file", 42])
         self.assertEqual(fm["literal_clip"], "line 1: a\nline 2: b\n")
         self.assertEqual(fm["steps"], ["first", {"cmd": "echo hi", "timeout": 1.5}])
         self.assertEqual(body, "Body text\n")
+
+        with self.assertRaises(ValueError):
+            parse_yaml_frontmatter('---\nphrases: "alpha", "beta"\n---\n')
 
     def test_yaml_sequence_nested_mappings_block_scalars_multiline_quotes_and_all_roots(
         self,
@@ -1828,6 +2070,68 @@ class TestReal24SkillsAndYamlParserOnDisk(unittest.TestCase):
             parse_yaml_frontmatter("---\nsteps:\n  - plain\n    - bad_nested\n---\n")
         with self.assertRaises(ValueError):
             parse_yaml_frontmatter('---\nsteps:\n  - "closed"\n    extra\n---\n')
+
+    def test_yaml_strict_quoted_trailing_tokens_mapping_plain_continuations_and_doc_end_closer(
+        self,
+    ) -> None:
+        malformed_docs = (
+            '---\nkey: "hello" trailing_garbage\n---\n',
+            '---\nkey: "hello" "unclosed\n---\n',
+            '---\nkey: "hello" "world"\n---\n',
+            "---\nkey: 'hello' trailing_garbage\n---\n",
+            "---\nkey: 'hello' 'world'\n---\n",
+            '---\nkey: "hello"#nospace_comment\n---\n',
+            '---\nitems:\n  - "hello" trailing_garbage\n---\n',
+            "---\nitems:\n  - 'hello' trailing_garbage\n---\n",
+            '---\nkey: [1, 2] trailing_garbage\n---\n',
+            '---\nkey: {a: 1} trailing_garbage\n---\n',
+            '---\nkey: [1, 2}\n---\n',
+            '---\nkey: ["hello" trailing, 2]\n---\n',
+            '---\nkey: "multi\n  line" trailing_garbage\n---\n',
+            '---\ntitle: first line\n  nested_key: 123\n---\n',
+            '---\ntitle: first line\n  "quoted_nested": 123\n---\n',
+            '---\ntitle: first line\n  empty_nested:\n---\n',
+            '---\ntitle: first line\n  - seq_item\n---\n',
+            '---\ntitle: first line\n  -\n---\n',
+            '---\ntitle: first line\n\t  tabbed\n---\n',
+            '---\ntitle: first line\n  \ttabbed\n---\n',
+            '---\ntitle: first line\n\n  nested_after_blank: 123\n---\n',
+        )
+        for bad_doc in malformed_docs:
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_doc!r}"):
+                parse_yaml_frontmatter(bad_doc)
+
+        # Genuine multi-line mapping plain scalars fold accurately
+        valid_plain_map = (
+            "---\n"
+            "summary: first plain line # comment\n"
+            "  --flag second plain line\n"
+            "\n"
+            '  third paragraph with "mid-quotes"\n'
+            "count: 7\n"
+            "---\n"
+            "Body\n"
+        )
+        fm, body = parse_yaml_frontmatter(valid_plain_map)
+        self.assertEqual(
+            fm["summary"],
+            'first plain line --flag second plain line\nthird paragraph with "mid-quotes"',
+        )
+        self.assertEqual(fm["count"], 7)
+        self.assertEqual(body, "Body\n")
+
+        # Standalone parse_yaml_mapping supports closing '...' and '---' markers while rejecting trailing garbage
+        self.assertEqual(
+            parse_yaml_mapping("---\na: 1\nb:\n...\n"),
+            {"a": 1, "b": None},
+        )
+        self.assertEqual(
+            parse_yaml_mapping("a: hello\n...\n# trailing comment\n"),
+            {"a": "hello"},
+        )
+        self.assertEqual(parse_yaml_mapping("---\n...\n"), {})
+        with self.assertRaises(ValueError):
+            parse_yaml_mapping("---\na: 1\n...\nb: 2\n")
 
 
 class TestQualityGateControllerAndTermuxGuards(unittest.TestCase):
