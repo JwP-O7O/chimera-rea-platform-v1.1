@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -39,7 +40,10 @@ _TRACEBACK_FRAME_RE: re.Pattern[str] = re.compile(
 )
 _CARET_LINE_RE: re.Pattern[str] = re.compile(r"^[\s~^]+$")
 _EXC_LINE_RE: re.Pattern[str] = re.compile(
-    r"^(?P<etype>[A-Za-z_][A-Za-z0-9_.]*)(?::\s*(?P<emsg>.*))?\Z"
+    r"^(?:"
+    r"(?P<etype>[A-Za-z_][A-Za-z0-9_.]*):\s*(?P<emsg>.*)"
+    r"|(?P<etype_bare>[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Exit|Interrupt))"
+    r")\Z"
 )
 _SHELL_META_RE: re.Pattern[str] = re.compile(r"[|&;<>()$`\\\"'\n*?\[\]{}~]")
 
@@ -129,6 +133,20 @@ _RETRYABLE_PHRASES: tuple[str, ...] = (
 )
 
 
+_NEGATED_ESCALATE_RE: re.Pattern[str] = re.compile(
+    r"\b(?:do\s+not|don['’]?t|should\s+not|shouldn['’]?t|never|not|no(?:\s+need\s+to)?)\s+escalate\b"
+)
+_NEGATED_FATAL_RE: re.Pattern[str] = re.compile(
+    r"\b(?:non[-\s]+fatal|not\s+fatal)\b"
+)
+
+
+def _phrase_matches(phrase: str, haystack: str) -> bool:
+    if phrase.isdigit():
+        return re.search(rf"\b{re.escape(phrase)}\b", haystack) is not None
+    return phrase in haystack
+
+
 class ResilienceError(ValueError):
     """Raised on invalid resilience inputs or configuration."""
 
@@ -214,6 +232,29 @@ class LoopGuard:
         self._poll_count = 0
 
     @staticmethod
+    def _normalize_mapping_for_json(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            str_keys = {k for k in value.keys() if isinstance(k, str)}
+            non_str_raw = [str(k) for k in value.keys() if not isinstance(k, str)]
+            out: dict[str, Any] = {}
+            for k, v in value.items():
+                if isinstance(k, float) and not math.isfinite(k):
+                    raise ValueError("Out of range float values are not JSON compliant")
+                if isinstance(k, str):
+                    nk = k
+                else:
+                    cand = str(k)
+                    if cand not in str_keys and non_str_raw.count(cand) == 1:
+                        nk = cand
+                    else:
+                        nk = f"__key_{type(k).__name__}_{k!r}"
+                out[nk] = LoopGuard._normalize_mapping_for_json(v)
+            return out
+        if isinstance(value, (list, tuple)):
+            return [LoopGuard._normalize_mapping_for_json(item) for item in value]
+        return value
+
+    @staticmethod
     def canonicalize_call(
         tool_name: str, args: Optional[Mapping[str, Any]] = None
     ) -> tuple[str, str, str]:
@@ -223,7 +264,7 @@ class LoopGuard:
         if args is None:
             norm_args: dict[str, Any] = {}
         elif isinstance(args, Mapping):
-            norm_args = dict(args)
+            norm_args = LoopGuard._normalize_mapping_for_json(args)
         else:
             raise ValueError(f"args must be a mapping or None, got {type(args).__name__}")
         try:
@@ -418,6 +459,9 @@ def classify_error(
 
     exc_lower = exc_name.rsplit(".", 1)[-1].lower() if exc_name else ""
     combined_lower = f"{exc_name} {err_text}".lower()
+    phrase_haystack = _NEGATED_FATAL_RE.sub(
+        " ", _NEGATED_ESCALATE_RE.sub(" ", combined_lower)
+    )
     raw_backoff = 300 if eff_attempt >= 5 else min(10 * (2**eff_attempt), 300)
 
     def _result(
@@ -438,7 +482,7 @@ def classify_error(
     if (
         isinstance(err, EscalateError)
         or exc_lower in _ESCALATE_CLASS_NAMES
-        or any(phrase in combined_lower for phrase in _ESCALATE_PHRASES)
+        or any(_phrase_matches(phrase, phrase_haystack) for phrase in _ESCALATE_PHRASES)
     ):
         return _result("escalate", False, True, 0, "Requires human escalation or approval")
 
@@ -492,11 +536,11 @@ def classify_error(
 
     # 4. Deterministic keyword rules (fatal before retryable)
     for phrase in _FATAL_PHRASES:
-        if phrase in combined_lower:
+        if _phrase_matches(phrase, phrase_haystack):
             return _result("fatal", False, False, 0, f"Fatal pattern matched: {phrase}")
 
     for phrase in _RETRYABLE_PHRASES:
-        if phrase in combined_lower:
+        if _phrase_matches(phrase, phrase_haystack):
             return _result(
                 "retryable",
                 True,
@@ -570,7 +614,7 @@ class ASTTracebackDiagnostics:
                 break
             m_exc = _EXC_LINE_RE.match(stripped)
             if m_exc is not None:
-                raw_etype = m_exc.group("etype")
+                raw_etype = m_exc.group("etype") or m_exc.group("etype_bare")
                 exception_type = raw_etype.rsplit(".", 1)[-1]
                 exception_message = (m_exc.group("emsg") or "").strip()
                 break
@@ -635,7 +679,12 @@ class ASTTracebackDiagnostics:
 
                 _walk(tree, None, None)
                 enclosing_class = best_class
-                enclosing_function = best_func if best_func is not None else fallback_func
+                if best_func is not None:
+                    enclosing_function = best_func
+                elif best_class is not None and fallback_func == best_class:
+                    enclosing_function = None
+                else:
+                    enclosing_function = fallback_func
             except (SyntaxError, OSError, UnicodeError):
                 ast_parsed = False
                 enclosing_class = None
@@ -970,7 +1019,11 @@ class GitMicroCommitManager:
 
         if failure_stage is not None:
             self._rollback_changes(snapshots, created_dirs)
-            tb_source = fail_stderr or fail_stdout
+            tb_source = (
+                fail_stderr
+                if 'File "' in fail_stderr or not fail_stdout
+                else (fail_stdout if 'File "' in fail_stdout else fail_stderr)
+            )
             if tb_source and ("File \"" in tb_source):
                 try:
                     diagnostics = ASTTracebackDiagnostics.analyze(tb_source)

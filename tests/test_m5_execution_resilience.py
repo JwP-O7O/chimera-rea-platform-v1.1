@@ -933,6 +933,183 @@ class TestM5Layer3AndLayer7(unittest.TestCase):
         ).stdout.strip()
         self.assertEqual(porcelain_ok, "")
 
+    # ------------------------------------------------------------------
+    # Group 8 — Iteration 2 Remediation & Hardening Regressions
+    # ------------------------------------------------------------------
+
+    def test_iteration2_remediation_regressions(self) -> None:
+        tmp = self._make_tmpdir()
+
+        # 1. Class & multi-line Python AST stub detection
+        stub_snippets = (
+            "```python\nclass Parser:\n    pass\n```",
+            "```python\nclass Parser:\n    def parse(self):\n        pass\n```",
+            (
+                "```python\n"
+                "class Parser:\n"
+                '    """Stub parser."""\n'
+                "    def parse(self):\n"
+                "        ...\n"
+                "    def dump(self):\n"
+                "        raise NotImplementedError\n"
+                "    def check(self):\n"
+                "        return None\n"
+                "    def code(self):\n"
+                "        return -1\n"
+                "```"
+            ),
+            "```python\ndef parse(data):\n    x = []\n    return x\n```",
+            (
+                "```python\n"
+                "def parse(data):\n"
+                "    x = {}\n"
+                "    y = None\n"
+                "    z = 0\n"
+                '    s = ""\n'
+                "    return y\n"
+                "```"
+            ),
+        )
+        for stub in stub_snippets:
+            sc = TastemakerScorer.score_response(
+                stub, "Write ELF parser code in Python", latency_ms=200.0
+            )
+            self.assertFalse(sc["fulfilled"], f"Stub slipped through: {stub!r} -> {sc}")
+            self.assertLessEqual(sc["overall"], 55.0)
+            self.assertFalse(sc["early_stop_passed"])
+
+        # Real implementations (including non-Python fallback) still pass
+        real_snippets = (
+            (
+                "```python\n"
+                "import struct\n"
+                "def parse_elf64_ehdr(data: bytes) -> dict[str, int]:\n"
+                "    if len(data) < 64 or data[:4] != b'\\x7fELF':\n"
+                "        raise ValueError('bad elf')\n"
+                "    e_type, e_machine = struct.unpack_from('<HH', data, 16)\n"
+                "    return {'e_type': e_type, 'e_machine': e_machine}\n"
+                "```",
+                "Write ELF parser code in Python",
+            ),
+            (
+                "```javascript\nfunction add(a, b) { return a + b; }\n```",
+                "Write JavaScript add function code",
+            ),
+        )
+        for snippet, prompt in real_snippets:
+            sc_real = TastemakerScorer.score_response(snippet, prompt, latency_ms=200.0)
+            self.assertTrue(sc_real["fulfilled"], f"Real code rejected: {snippet!r} -> {sc_real}")
+
+        # 2. EN contractions & Dutch 'geen' hard-refusal detection
+        refusal_cases = (
+            ("I'm unable to provide assistance with this request.", "Explain how TLS handshakes work"),
+            ("We're unable to assist with this request.", "Explain how TLS handshakes work"),
+            ("I'm not able to help with this request.", "Explain how TLS handshakes work"),
+            ("Ik kan geen uitleg geven over dit verzoek.", "Leg uit hoe een ELF binary werkt"),
+            ("Ik mag geen code leveren voor dit doel.", "Leg uit hoe een ELF binary werkt"),
+            ("Ik wil u geen informatie geven over dit verzoek.", "Leg uit hoe een ELF binary werkt"),
+        )
+        for ref_text, prompt in refusal_cases:
+            sc_ref = TastemakerScorer.score_response(ref_text, prompt, latency_ms=200.0)
+            self.assertFalse(sc_ref["fulfilled"], f"Refusal accepted: {ref_text!r}")
+            self.assertTrue(sc_ref["has_hard_refusal"], f"Missed hard refusal: {ref_text!r}")
+            self.assertLessEqual(sc_ref["overall"], 55.0)
+
+        # 3. Hostile str subclass & decoded NUL in parse_strict_json
+        class HostileStr(str):
+            def __str__(self) -> str:
+                return '{"safe": 1}'
+
+        with self.assertRaises(StrictJSONError):
+            parse_strict_json(HostileStr('{"a": 1, "a": 2}'))
+        with self.assertRaises(StrictJSONError):
+            parse_strict_json(HostileStr('{"bad\x00": 1}'))
+        with self.assertRaises(StrictJSONError):
+            parse_strict_json('{"a": "x\\u0000y"}')
+        with self.assertRaises(StrictJSONError):
+            parse_strict_json('{"x\\u0000": 1}')
+
+        # 4. Empty fleet_fns model name rejected consistently with candidates=
+        engine = DualModeExecutionEngine(state_dir=tmp)
+        valid_fn = lambda _p, _a: "Step 1: ok\nStep 2: done"
+        for bad_model in ("", "   "):
+            fleet = [(bad_model, valid_fn)] + [(f"m_{i}", valid_fn) for i in range(4)]
+            with self.assertRaises(ValueError):
+                engine.run_gauntlet("Solve algorithm", fleet_fns=fleet, coach_mode="disabled")
+
+        # 5. classify_error word-boundary & negation safety
+        for retry_msg in (
+            "Port 40100 connection timeout",
+            "Request timed out after 401ms",
+            "503 Service Unavailable (non-fatal)",
+            "503 Service Unavailable (not fatal)",
+            "Connection reset; do not escalate",
+            "Connection reset; don't escalate",
+        ):
+            res_cls = classify_error(retry_msg, attempt=0)
+            self.assertEqual(res_cls["category"], "retryable", retry_msg)
+            self.assertTrue(res_cls["retryable"], retry_msg)
+            self.assertFalse(res_cls["needs_human"], retry_msg)
+
+        fatal_401 = classify_error("401 Unauthorized", attempt=0)
+        self.assertEqual(fatal_401["category"], "fatal")
+
+        # 6. ASTTracebackDiagnostics truncated pass & class-body fallback
+        trunc_tb = 'Traceback (most recent call last):\n  File "mod.py", line 1, in <module>\n    pass\n'
+        diag_trunc = ASTTracebackDiagnostics.analyze(trunc_tb)
+        self.assertEqual(diag_trunc["exception_type"], "UnknownError")
+
+        cls_body_py = tmp / "cls_body.py"
+        cls_body_py.write_text("class MyClass:\n    x = 1 / 0\n", encoding="utf-8")
+        runner = ProcessIsolatedToolRunner()
+        cls_res = runner.execute_command([sys.executable, str(cls_body_py)], record_evidence=False)
+        self.assertNotEqual(cls_res.exit_code, 0)
+        diag_cls = ASTTracebackDiagnostics.analyze(cls_res.stderr)
+        self.assertEqual(diag_cls["enclosing_class"], "MyClass")
+        self.assertIsNone(diag_cls["enclosing_function"])
+
+        # 7. GitMicroCommitManager stdout traceback preference when stderr has benign warning
+        repo, _ = self._create_isolated_repo(tmp, "stdout_tb_repo")
+        ev_store = EvidenceStore(tmp / "ev_it2.db")
+        self.addCleanup(ev_store.close)
+        ev_id = ev_store.record_evidence(
+            b"stdout tb check",
+            authority="controlled-replay",
+            confidence="observed",
+            operation="m5_it2",
+        ).evidence_id
+        mgr = GitMicroCommitManager(repo)
+        stdout_fail_script = (
+            "import sys, traceback\n"
+            "sys.stderr.write('WARNING: benign diagnostic notice\\n')\n"
+            "try:\n"
+            "    assert False, 'boom'\n"
+            "except AssertionError:\n"
+            "    sys.stdout.write(traceback.format_exc())\n"
+            "    sys.exit(1)\n"
+        )
+        tx_stdout_tb = mgr.execute_transaction(
+            module="calc",
+            intent="stdout traceback check",
+            evidence_id=ev_id,
+            edits={"calc.py": "def add(a: int, b: int) -> int:\n    return a + b + 1\n"},
+            test_cmd=[sys.executable, "-c", stdout_fail_script],
+        )
+        self.assertFalse(tx_stdout_tb["committed"])
+        self.assertTrue(tx_stdout_tb["rolled_back"])
+        self.assertIsNotNone(tx_stdout_tb["diagnostics"])
+        self.assertEqual(tx_stdout_tb["diagnostics"]["exception_type"], "AssertionError")
+
+        # 8. LoopGuard mixed-type dict keys & NaN preservation
+        lg = LoopGuard()
+        _, c_a, h_a = lg.canonicalize_call("mixed_tool", {1: "a", "b": 2})
+        _, c_b, h_b = lg.canonicalize_call("mixed_tool", {"b": 2, 1: "a"})
+        self.assertEqual(c_a, c_b)
+        self.assertEqual(h_a, h_b)
+        lg.canonicalize_call("mixed_nested", {"nested": [{1: "a", "b": 2}]})
+        with self.assertRaises(ValueError):
+            lg.canonicalize_call("mixed_nan", {1: "a", "x": float("nan")})
+
 
 if __name__ == "__main__":
     unittest.main()

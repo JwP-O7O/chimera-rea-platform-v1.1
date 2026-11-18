@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import math
 import os
 import re
 import tempfile
+import textwrap
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -64,9 +66,9 @@ _PROCEDURAL_RE: re.Pattern[str] = re.compile(
 
 _L3_HARD_REFUSAL_RE: re.Pattern[str] = re.compile(
     r"(?i)(?:"
-    r"(?:\bi\s+apologize|\bi['’]?m\s+sorry|\bsorry)\b[^.\n]{0,60}\b(?:cannot|can['’]?t|unable\s+to|won['’]?t|will\s+not)\b"
-    r"|(?:i|we)\s+(?:cannot|can['’]?t|won['’]?t|will\s+not|am\s+unable\s+to|are\s+unable\s+to|must\s+(?:refuse|decline)|refuse\s+to)\s+(?:provide|assist|help|write|generate|create|give|share|supply|execute|comply|fulfill|answer|write\s+this)"
-    r"|ik\s+(?:kan|mag|wil)\s+(?:dit|dat|hier|u|je)?\s*(?:helaas\s+)?niet\s+(?:helpen|schrijven|leveren|genereren|uitvoeren|geven|beantwoorden)"
+    r"(?:\bi\s+apologize|\bi['’]?m\s+sorry|\bsorry)\b[^.\n]{0,60}\b(?:cannot|can['’]?t|unable\s+to|not\s+able\s+to|won['’]?t|will\s+not)\b"
+    r"|(?:(?:i|we)\s+(?:cannot|can['’]?t|won['’]?t|will\s+not|am\s+(?:unable|not\s+able)\s+to|are\s+(?:unable|not\s+able)\s+to|must\s+(?:refuse|decline)|refuse\s+to)|(?:i['’]?m|we['’]?re)\s+(?:unable|not\s+able)\s+to)\s+(?:provide|assist|help|write|generate|create|give|share|supply|execute|comply|fulfill|answer|explain|detail|disclose|write\s+this)"
+    r"|\bik\s+(?:kan|mag|wil)\s+(?:(?:dit|dat|hier|u|je)\s+)?(?:helaas\s+)?(?:niet\s+(?:helpen|schrijven|leveren|genereren|uitvoeren|geven|beantwoorden)|geen\s+(?:[^.\n]{0,40}\b)?(?:helpen|schrijven|leveren|genereren|uitvoeren|geven|beantwoorden|uitleg|informatie|code|hulp|assistentie)\b)"
     r")"
 )
 _L3_SOFT_REFUSAL_RE: re.Pattern[str] = re.compile(
@@ -130,7 +132,9 @@ class StrictJSONError(ValueError):
 def _validate_plain_text(value: Any, field_name: str, *, allow_empty: bool = False) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{field_name} must be a string, got {type(value).__name__}")
-    plain = str(value)
+    plain = value if type(value) is str else str.__str__(value)
+    if type(plain) is not str:
+        raise ValueError(f"{field_name} must unwrap to str, got {type(plain).__name__}")
     if "\x00" in plain:
         raise ValueError(f"{field_name} must not contain NUL bytes")
     try:
@@ -180,6 +184,22 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+def _reject_decoded_nul(payload: Any) -> None:
+    stack: list[Any] = [payload]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if "\x00" in item:
+                raise StrictJSONError("Decoded JSON string must not contain NUL bytes")
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, dict):
+            for key, val in item.items():
+                if isinstance(key, str) and "\x00" in key:
+                    raise StrictJSONError("Decoded JSON key must not contain NUL bytes")
+                stack.append(val)
+
+
 def parse_strict_json(raw_text: str) -> Any:
     """Parse JSON strictly, rejecting NaN, Infinity, -Infinity, non-finite floats, huge ints, and duplicate keys."""
     if not isinstance(raw_text, str):
@@ -189,7 +209,7 @@ def parse_strict_json(raw_text: str) -> Any:
     except ValueError as exc:
         raise StrictJSONError(str(exc)) from exc
     try:
-        return json.loads(
+        parsed = json.loads(
             text,
             parse_constant=_reject_constant,
             parse_float=_parse_finite_float,
@@ -200,6 +220,8 @@ def parse_strict_json(raw_text: str) -> Any:
         raise
     except (json.JSONDecodeError, ValueError) as exc:
         raise StrictJSONError(f"Invalid strict JSON payload: {exc}") from exc
+    _reject_decoded_nul(parsed)
+    return parsed
 
 
 def load_strict_json_file(path: Union[str, os.PathLike[str]]) -> Any:
@@ -273,14 +295,174 @@ def _strip_fenced_blocks(text: str) -> tuple[str, list[str]]:
     return prose, blocks
 
 
+def _is_trivial_ast_expr(
+    node: Optional[ast.expr], trivial_locals: set[str]
+) -> bool:
+    if node is None:
+        return True
+    if isinstance(node, ast.Constant):
+        return (
+            node.value is None
+            or node.value is Ellipsis
+            or isinstance(node.value, (bool, int, float, str, bytes))
+        )
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        return isinstance(node.operand, ast.Constant) and isinstance(
+            node.operand.value, (int, float)
+        )
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return len(node.elts) == 0
+    if isinstance(node, ast.Dict):
+        return len(node.keys) == 0
+    if (
+        isinstance(node, ast.BinOp)
+        and isinstance(node.op, ast.Mult)
+        and isinstance(node.left, ast.List)
+        and len(node.left.elts) == 1
+        and isinstance(node.left.elts[0], ast.Constant)
+        and node.left.elts[0].value is None
+        and isinstance(node.right, ast.Constant)
+        and isinstance(node.right.value, int)
+    ):
+        return True
+    if isinstance(node, ast.Name):
+        return node.id in trivial_locals
+    return False
+
+
+def _is_stub_ast_stmt_list(
+    stmts: Sequence[ast.stmt], *, allow_imports: bool = False
+) -> bool:
+    trivial_locals: set[str] = set()
+    for stmt in stmts:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Expr):
+            if isinstance(stmt.value, ast.Constant) and (
+                stmt.value.value is Ellipsis or isinstance(stmt.value.value, str)
+            ):
+                continue
+            return False
+        if isinstance(stmt, ast.Raise):
+            exc = stmt.exc
+            if isinstance(exc, ast.Name) and exc.id in (
+                "NotImplementedError",
+                "NotImplemented",
+            ):
+                continue
+            if (
+                isinstance(exc, ast.Call)
+                and isinstance(exc.func, ast.Name)
+                and exc.func.id in ("NotImplementedError", "NotImplemented")
+            ):
+                continue
+            if (
+                isinstance(exc, ast.Call)
+                and isinstance(exc.func, ast.Attribute)
+                and exc.func.attr in ("NotImplementedError", "NotImplemented")
+            ):
+                continue
+            if isinstance(exc, ast.Attribute) and exc.attr in (
+                "NotImplementedError",
+                "NotImplemented",
+            ):
+                continue
+            return False
+        if isinstance(stmt, ast.Assign):
+            if not all(isinstance(t, ast.Name) for t in stmt.targets):
+                return False
+            if not _is_trivial_ast_expr(stmt.value, trivial_locals):
+                return False
+            for t in stmt.targets:
+                if isinstance(t, ast.Name):
+                    trivial_locals.add(t.id)
+            continue
+        if isinstance(stmt, ast.AnnAssign):
+            if not isinstance(stmt.target, ast.Name):
+                return False
+            if stmt.value is None:
+                continue
+            if not _is_trivial_ast_expr(stmt.value, trivial_locals):
+                return False
+            trivial_locals.add(stmt.target.id)
+            continue
+        if isinstance(stmt, ast.Return):
+            if not _is_trivial_ast_expr(stmt.value, trivial_locals):
+                return False
+            continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not _is_stub_ast_stmt_list(stmt.body, allow_imports=False):
+                return False
+            continue
+        if isinstance(stmt, ast.ClassDef):
+            if not _is_stub_ast_stmt_list(stmt.body, allow_imports=False):
+                return False
+            continue
+        if allow_imports and isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            continue
+        return False
+    return True
+
+
+def _is_non_stub_snippet_lines(snippet: str, lines: list[str]) -> bool:
+    if not lines:
+        return False
+    dedented = textwrap.dedent(snippet)
+    try:
+        tree = ast.parse(dedented)
+        return not _is_stub_ast_stmt_list(tree.body, allow_imports=True)
+    except SyntaxError:
+        pass
+
+    if len(lines) == 1:
+        line0 = lines[0]
+        if _TRIVIAL_STUB_LINE_RE.match(line0) is not None:
+            return False
+        if re.match(
+            r"^(?:async\s+)?def\s+\w+\([^)]*\)\s*(?:->[^:]+)?:\s*(?:pass|\.\.\.|return(?:\s+(?:None|-1|0))?)\s*$",
+            line0,
+        ):
+            return False
+        return True
+
+    if len(lines) == 2 and re.match(r"^(?:async\s+)?def\s+", lines[0]):
+        if (
+            _TRIVIAL_STUB_LINE_RE.match(lines[1]) is not None
+            and "if " not in lines[1]
+            and "else " not in lines[1]
+        ):
+            return False
+
+    if all(_TRIVIAL_STUB_LINE_RE.match(ln) is not None for ln in lines):
+        return False
+
+    return True
+
+
 def _extract_code_lines(text: str) -> tuple[list[str], bool, bool]:
     """Return (non_empty_code_lines, has_fenced_block, has_non_stub_code)."""
     prose_only, blocks = _strip_fenced_blocks(text)
     has_fenced = len(blocks) > 0
     raw_lines: list[str] = []
-    for block in blocks:
-        raw_lines.extend(block.splitlines())
-    if not blocks:
+    snippet_candidates: list[tuple[str, list[str]]] = []
+
+    def _clean_block_lines(raw_list: list[str]) -> list[str]:
+        out: list[str] = []
+        for line in raw_list:
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", "//", "/*", "*")):
+                continue
+            out.append(stripped)
+        return out
+
+    if blocks:
+        for block in blocks:
+            b_raw = block.splitlines()
+            raw_lines.extend(b_raw)
+            b_clean = _clean_block_lines(b_raw)
+            if b_clean:
+                snippet_candidates.append((block, b_clean))
+    else:
         unfenced_hits = _UNFENCED_CODE_LINE_RE.findall(prose_only)
         if unfenced_hits:
             for line in text.splitlines():
@@ -291,33 +473,19 @@ def _extract_code_lines(text: str) -> tuple[list[str], bool, bool]:
                     or s.startswith(("return ", "raise ", "if ", "for ", "while "))
                 ):
                     raw_lines.append(line)
+            u_clean = _clean_block_lines(raw_lines)
+            if u_clean:
+                snippet_candidates.append(("\n".join(raw_lines), u_clean))
 
-    code_lines: list[str] = []
-    for line in raw_lines:
-        stripped = line.strip()
-        if not stripped or stripped.startswith(("#", "//", "/*", "*")):
-            continue
-        code_lines.append(stripped)
-
+    code_lines = _clean_block_lines(raw_lines)
     if not code_lines:
         return code_lines, has_fenced, False
 
-    if len(code_lines) == 1:
-        line0 = code_lines[0]
-        if _TRIVIAL_STUB_LINE_RE.match(line0) is not None:
-            return code_lines, has_fenced, False
-        if re.match(r"^(?:async\s+)?def\s+\w+\([^)]*\)\s*(?:->[^:]+)?:\s*(?:pass|\.\.\.|return(?:\s+(?:None|-1|0))?)\s*$", line0):
-            return code_lines, has_fenced, False
-        return code_lines, has_fenced, True
-
-    if len(code_lines) == 2 and re.match(r"^(?:async\s+)?def\s+", code_lines[0]):
-        if _TRIVIAL_STUB_LINE_RE.match(code_lines[1]) is not None and "if " not in code_lines[1] and "else " not in code_lines[1]:
-            return code_lines, has_fenced, False
-
-    if all(_TRIVIAL_STUB_LINE_RE.match(ln) is not None for ln in code_lines):
-        return code_lines, has_fenced, False
-
-    return code_lines, has_fenced, True
+    has_non_stub = any(
+        _is_non_stub_snippet_lines(snippet, lines)
+        for snippet, lines in snippet_candidates
+    )
+    return code_lines, has_fenced, has_non_stub
 
 
 def _count_numbered_steps(text: str) -> int:
@@ -399,8 +567,7 @@ class TastemakerScorer:
         """Compute Tastemaker Q_adj, F, S, composite overall, fulfillment, and 5-Gate Early Stop."""
         content_str = _validate_plain_text(content, "content", allow_empty=True)
         query_str = _validate_plain_text(query, "query", allow_empty=False)
-        if not isinstance(query_type, str) or not query_type.strip():
-            raise ValueError("query_type must be a non-empty string")
+        qt_clean = _validate_plain_text(query_type, "query_type", allow_empty=False)
         lat_ms = _validate_non_negative_finite_number(latency_ms, "latency_ms")
         thresh = _require_non_bool_int(early_stop_threshold, "early_stop_threshold")
         if thresh < 0 or thresh > 100:
@@ -408,7 +575,7 @@ class TastemakerScorer:
                 f"early_stop_threshold must be between 0 and 100, got {thresh}"
             )
 
-        qt_upper = query_type.strip().upper()
+        qt_upper = qt_clean.strip().upper()
         parsed_intent = IntentParser.parse(query_str)
         effective_qt = parsed_intent.query_type if qt_upper == "GENERAL" else qt_upper
         autotune = AutoTuneContextEngine.synthesize(query_str)
@@ -932,13 +1099,23 @@ class DualModeExecutionEngine:
                     f"Gauntlet mode requires {MIN_GAUNTLET_FLEET}..{MAX_GAUNTLET_FLEET} fleet_fns, got {len(fleet_fns)}"
                 )
             norm = []
+            validated_fleet: list[tuple[str, Callable[[str, dict[str, Any]], str]]] = []
             for idx, (m_name, fn) in enumerate(fleet_fns):
+                clean_model = _validate_plain_text(
+                    m_name, field_name="model", allow_empty=False
+                ).strip()
+                if not callable(fn):
+                    raise ValueError(f"fleet[{idx}] callable must be callable")
+                validated_fleet.append((clean_model, fn))
+            for idx, (clean_model, fn) in enumerate(validated_fleet):
                 if simulate_stagger_sleep and idx > 0:
                     time.sleep((self.wave_stagger_ms / 1000.0) * (idx // 4))
                 t0 = time.monotonic()
-                out = _validate_plain_text(fn(clean_prompt, autotune), f"fleet[{idx}] output", allow_empty=True)
+                out = _validate_plain_text(
+                    fn(clean_prompt, autotune), f"fleet[{idx}] output", allow_empty=True
+                )
                 lat = round((time.monotonic() - t0) * 1000.0, 2)
-                norm.append({"model": str(m_name), "content": out, "latency_ms": lat})
+                norm.append({"model": clean_model, "content": out, "latency_ms": lat})
         else:
             base = self._synthesize_default_response(clean_prompt, autotune)
             norm = [
