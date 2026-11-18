@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import gc
+import hashlib
 import http.server
 import json
 import os
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import warnings
 import zipfile
 from typing import Any
@@ -911,6 +913,337 @@ class TestM4Layer5AndSkillsRegistry(unittest.TestCase):
                 reg.reload()
                 with self.assertRaises(TombstonedEntryError):
                     reg.execute_skill_script("jailed_skill", "run.py")
+            finally:
+                ev_store.close()
+
+    # ------------------------------------------------------------------
+    # 6. Iteration 2 Remediation Regression Tests (Fixes 1-8)
+    # ------------------------------------------------------------------
+
+    def test_hermes_interceptor_contractions_adverbs_nl_noun_phrases_and_negations(self) -> None:
+        hook = HermesToolEnforcementInterceptor()
+
+        must_reject = (
+            "I'll analyze the binary right away.",
+            "I'll quickly inspect the binary.",
+            "We'll inspect the ELF headers.",
+            "We will inspect the ELF headers.",
+            "Let's inspect the binary now.",
+            "I am currently inspecting the binary.",
+            "I'm currently inspecting the binary.",
+            "We are inspecting the binary.",
+            "Ik ga eerst de binaire code bekijken.",
+            "Ik ga het bestand nu bekijken.",
+            "Ik zal de code meteen analyseren.",
+            "I will not inspect foo. I will inspect bar.",
+        )
+        for text in must_reject:
+            ev = hook.evaluate_turn(text, [])
+            self.assertTrue(ev["rejected"], msg=f"Expected rejection for: {text!r}")
+            self.assertFalse(ev["passed"], msg=f"Expected passed=False for: {text!r}")
+
+        must_allow = (
+            "I'm not even going to inspect the file.",
+            "Do not say I will inspect the file.",
+            "I won't inspect the file.",
+            "Ik ga het bestand niet inspecteren.",
+            "Ik zal nooit het bestand analyseren.",
+        )
+        for text in must_allow:
+            ev = hook.evaluate_turn(text, [])
+            self.assertFalse(
+                ev["rejected"],
+                msg=f"Unexpected rejection for {text!r}: {ev['matched_phrases']}",
+            )
+            self.assertTrue(ev["passed"], msg=f"Expected passed=True for: {text!r}")
+
+    def test_stdio_mcp_client_timeout_reaps_zombie_and_supports_post_timeout_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            pid_log = tdp / "pids.log"
+            mode_flag = tdp / "hang_init.flag"
+            mode_flag.write_text("1", encoding="utf-8")
+
+            mock_server = tdp / "mock_mcp_server.py"
+            mock_server.write_text(
+                (
+                    "import json, os, pathlib, sys, time\n"
+                    f"pid_log = pathlib.Path({str(pid_log)!r})\n"
+                    "with pid_log.open('a', encoding='utf-8') as fh:\n"
+                    "    fh.write(f'{os.getpid()}\\n')\n"
+                    f"hang_flag = pathlib.Path({str(mode_flag)!r})\n"
+                    "for line in sys.stdin:\n"
+                    "    line = line.strip()\n"
+                    "    if not line:\n"
+                    "        continue\n"
+                    "    req = json.loads(line)\n"
+                    "    rid = req.get('id')\n"
+                    "    method = req.get('method')\n"
+                    "    if method == 'initialize':\n"
+                    "        if hang_flag.exists():\n"
+                    "            hang_flag.unlink()\n"
+                    "            time.sleep(30)\n"
+                    "        resp = {'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': '2024-11-05', 'serverInfo': {'name': 'mock', 'version': '1.0'}}}\n"
+                    "        sys.stdout.write(json.dumps(resp) + '\\n')\n"
+                    "        sys.stdout.flush()\n"
+                    "    elif method == 'tools/call':\n"
+                    "        arg_mode = (req.get('params') or {}).get('arguments', {}).get('mode')\n"
+                    "        if arg_mode == 'sleep':\n"
+                    "            time.sleep(30)\n"
+                    "        resp = {'jsonrpc': '2.0', 'id': rid, 'result': {'ok': True, 'mode': arg_mode}}\n"
+                    "        sys.stdout.write(json.dumps(resp) + '\\n')\n"
+                    "        sys.stdout.flush()\n"
+                ),
+                encoding="utf-8",
+            )
+
+            client = StdioMCPClient(command=[sys.executable, str(mock_server)], default_timeout_sec=2.0)
+            try:
+                # 1. Timeout during initialize() -> kills & reaps child, resets state
+                with self.assertRaises(MCPTransportError):
+                    client.call_tool("probe", {"mode": "fast"}, timeout=0.25)
+
+                pids_after_init_to = [
+                    int(p) for p in pid_log.read_text(encoding="utf-8").splitlines() if p.strip()
+                ]
+                self.assertEqual(len(pids_after_init_to), 1)
+                _assert_pid_reaped(self, pids_after_init_to[0])
+                self.assertIsNone(client._proc)
+                self.assertFalse(client._initialized)
+
+                # 2. Reuse same client -> fresh spawn succeeds
+                ok_res = client.call_tool("probe", {"mode": "fast"}, timeout=2.0)
+                self.assertEqual(ok_res, {"ok": True, "mode": "fast"})
+
+                # 3. Timeout during tools/call -> kills & reaps child, resets state
+                with self.assertRaises(MCPTransportError):
+                    client.call_tool("probe", {"mode": "sleep"}, timeout=0.25)
+
+                pids_after_call_to = [
+                    int(p) for p in pid_log.read_text(encoding="utf-8").splitlines() if p.strip()
+                ]
+                self.assertEqual(len(pids_after_call_to), 2)
+                _assert_pid_reaped(self, pids_after_call_to[1])
+
+                # 4. Reuse same client a third time -> succeeds cleanly
+                ok_res_2 = client.call_tool("probe", {"mode": "recovered"}, timeout=2.0)
+                self.assertEqual(ok_res_2, {"ok": True, "mode": "recovered"})
+            finally:
+                client.close()
+
+    def test_execute_command_raw_handles_secondary_wait_timeout_expired(self) -> None:
+        runner = ProcessIsolatedToolRunner(max_workers=1, max_pending=0)
+        real_popen = subprocess.Popen
+
+        class _WaitTimeoutPopenProxy:
+            def __init__(self, proc: subprocess.Popen[bytes]) -> None:
+                self._proc = proc
+                self._wait_calls = 0
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._proc, name)
+
+            def communicate(self, *args: Any, **kwargs: Any) -> tuple[bytes, bytes]:
+                return self._proc.communicate(*args, **kwargs)
+
+            def wait(self, timeout: float | None = None) -> int:
+                self._wait_calls += 1
+                if self._wait_calls == 1:
+                    raise subprocess.TimeoutExpired(self._proc.args, timeout or 2.0)
+                return self._proc.wait(timeout=timeout)
+
+        def _wrapped_popen(*args: Any, **kwargs: Any) -> Any:
+            return _WaitTimeoutPopenProxy(real_popen(*args, **kwargs))
+
+        with mock.patch("chimera.layer5_tools.subprocess.Popen", side_effect=_wrapped_popen):
+            res = runner.execute_command(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                timeout=0.15,
+                tool_name="secondary_wait_timeout",
+            )
+        self.assertFalse(res.success)
+        self.assertTrue(res.timed_out)
+        self.assertIsNotNone(res.killed_pgid)
+
+    def test_skills_registry_remediation_split_store_reload_guard_tombstone_timeout_jail(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            ev_store = EvidenceStore(tdp / "ev.db")
+            runner_no_store = ProcessIsolatedToolRunner(evidence_store=None)
+            try:
+                # Fix 1: reload() refuses protected host/builtin roots without writing registry_state.json
+                prot_root = tdp / "protected_builtin"
+                (prot_root / "sample_skill").mkdir(parents=True)
+                (prot_root / "sample_skill" / "SKILL.md").write_text(
+                    "---\nname: prot_sample\ndescription: protected\n---\nbody\n",
+                    encoding="utf-8",
+                )
+                bad_reg = ChimeraSkillAndToolRegistry(
+                    prot_root, runner_no_store, ev_store, builtin_skill_root=prot_root
+                )
+                with self.assertRaises(HostRootMutationError):
+                    bad_reg.reload()
+                self.assertFalse((prot_root / "registry_state.json").exists())
+
+                bad_live_reg = ChimeraSkillAndToolRegistry(
+                    DEFAULT_BUILTIN_SKILL_ROOT.parent, runner_no_store, ev_store
+                )
+                with self.assertRaises(HostRootMutationError):
+                    bad_live_reg.reload()
+                self.assertFalse(
+                    (DEFAULT_BUILTIN_SKILL_ROOT.parent / "registry_state.json").exists()
+                )
+
+                # Fix 2: Split EvidenceStore (runner.evidence_store is None) with empty, stderr-only, and >16KB stdout
+                reg = ChimeraSkillAndToolRegistry(tdp / "managed", runner_no_store, ev_store)
+                reg.create_skill(
+                    "empty_skill",
+                    description="empty",
+                    body="body",
+                    script_name="empty.py",
+                    script_code="pass\n",
+                )
+                reg.create_skill(
+                    "stderr_skill",
+                    description="stderr",
+                    body="body",
+                    script_name="err.py",
+                    script_code="import sys; sys.stderr.write('SKILL_STDERR_ONLY\\n')\n",
+                )
+                reg.create_skill(
+                    "big_skill",
+                    description="big",
+                    body="body",
+                    script_name="big.py",
+                    script_code="import sys; sys.stdout.write('X' * 25001)\n",
+                )
+                reg.register_tool(
+                    "empty_tool",
+                    handler_code="pass\n",
+                )
+                reg.register_tool(
+                    "stderr_tool",
+                    handler_code="import sys; sys.stderr.write('TOOL_STDERR_ONLY\\n')\n",
+                )
+                reg.register_tool(
+                    "big_tool",
+                    handler_code="import sys; sys.stdout.write('Y' * 25001)\n",
+                )
+
+                # Empty skill followed by empty tool must NOT raise ValueError on ev_e3b0c442...
+                r_es = reg.execute_skill_script("empty_skill", "empty.py")
+                r_et = reg.execute_managed_tool("empty_tool", {})
+                self.assertEqual(r_es["evidence_id"], r_et.evidence_id)
+
+                # Stderr-only skill & tool must mint hash of stderr, not ev_e3b0c442...
+                r_ss = reg.execute_skill_script("stderr_skill", "err.py")
+                ev_ss = ev_store.get_evidence(r_ss["evidence_id"])
+                self.assertIsNotNone(ev_ss)
+                assert ev_ss is not None
+                self.assertEqual(ev_ss.payload_text, "SKILL_STDERR_ONLY\n")
+                self.assertEqual(
+                    hashlib.sha256(ev_ss.payload_text.encode("utf-8")).hexdigest(),
+                    r_ss["evidence_id"][3:],
+                )
+
+                r_st = reg.execute_managed_tool("stderr_tool", {})
+                ev_st = ev_store.get_evidence(r_st.evidence_id or "")
+                self.assertIsNotNone(ev_st)
+                assert ev_st is not None
+                self.assertEqual(ev_st.payload_text, "TOOL_STDERR_ONLY\n")
+                self.assertEqual(
+                    hashlib.sha256(ev_st.payload_text.encode("utf-8")).hexdigest(),
+                    (r_st.evidence_id or "")[3:],
+                )
+
+                # >16KB stdout must store FULL 25001 bytes in EvidenceStore
+                r_bs = reg.execute_skill_script("big_skill", "big.py")
+                self.assertTrue(r_bs["truncated"])
+                ev_bs = ev_store.get_evidence(r_bs["evidence_id"])
+                self.assertIsNotNone(ev_bs)
+                assert ev_bs is not None
+                self.assertEqual(ev_bs.byte_length, 25001)
+                self.assertEqual(
+                    hashlib.sha256(ev_bs.payload_text.encode("utf-8")).hexdigest(),
+                    r_bs["evidence_id"][3:],
+                )
+
+                r_bt = reg.execute_managed_tool("big_tool", {})
+                self.assertTrue(r_bt.truncated)
+                ev_bt = ev_store.get_evidence(r_bt.evidence_id or "")
+                self.assertIsNotNone(ev_bt)
+                assert ev_bt is not None
+                self.assertEqual(ev_bt.byte_length, 25001)
+                self.assertEqual(
+                    hashlib.sha256(ev_bt.payload_text.encode("utf-8")).hexdigest(),
+                    (r_bt.evidence_id or "")[3:],
+                )
+
+                # Fix 3: edit_skill() revives tombstoned skill (parity with edit_tool())
+                reg.tombstone_entry("skill", "empty_skill", reason="temp_off")
+                with self.assertRaises(TombstonedEntryError):
+                    reg.execute_skill_script("empty_skill", "empty.py")
+                revived = reg.edit_skill(
+                    "empty_skill",
+                    script_name="empty.py",
+                    script_code="print('REVIVED_SKILL')\n",
+                )
+                self.assertEqual(revived.status, "ACTIVE")
+                rev_res = reg.execute_skill_script("empty_skill", "empty.py")
+                self.assertIn("REVIVED_SKILL", rev_res["stdout"])
+
+                # Fix 4: timeout_sec validation rejects bool, nan, inf, -inf, <= 0 in register_tool & edit_tool
+                for bad_timeout in (
+                    float("nan"),
+                    float("inf"),
+                    float("-inf"),
+                    0.0,
+                    -5.0,
+                    True,
+                    False,
+                ):
+                    with self.assertRaises(SkillRegistryError):
+                        reg.register_tool(
+                            "bad_timeout_tool",
+                            handler_code="print(1)\n",
+                            timeout_sec=bad_timeout,  # type: ignore[arg-type]
+                        )
+                    with self.assertRaises(SkillRegistryError):
+                        reg.edit_tool(
+                            "empty_tool",
+                            timeout_sec=bad_timeout,  # type: ignore[arg-type]
+                        )
+
+                # Fix 5: register_or_update_tool strips name & _discover_all jails tampered tool.json handler_rel
+                reg.register_or_update_tool(
+                    " empty_tool ",
+                    handler_code="print('STRIPPED_UPDATE')\n",
+                )
+                self.assertIn(
+                    "STRIPPED_UPDATE",
+                    reg.execute_managed_tool("empty_tool", {}).stdout,
+                )
+
+                evil_outside = tdp / "outside_handler.py"
+                evil_outside.write_text("print('ESCAPED')\n", encoding="utf-8")
+                tampered_dir = tdp / "managed" / "tools" / "tampered_tool"
+                tampered_dir.mkdir(parents=True)
+                (tampered_dir / "tool.json").write_text(
+                    json.dumps(
+                        {
+                            "name": "tampered_tool",
+                            "handler": "../../outside_handler.py",
+                            "interpreter": "python3",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                reg.reload()
+                with self.assertRaises(ToolNotFoundError):
+                    reg.get_managed_tool("tampered_tool")
+                self.assertTrue(
+                    any("tampered_tool" in err.get("path", "") for err in reg.isolated_errors)
+                )
             finally:
                 ev_store.close()
 

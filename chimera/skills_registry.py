@@ -6,6 +6,7 @@ import ast
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -218,6 +219,15 @@ def _validate_python_ast(code: str, filename: str) -> None:
         raise SkillRegistryError(
             f"Python syntax error in {filename} at line {exc.lineno}: {exc.msg}"
         ) from exc
+
+
+def _validate_timeout_sec(timeout_sec: Any) -> float:
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)):
+        raise SkillRegistryError("timeout_sec must be a finite number > 0")
+    val = float(timeout_sec)
+    if not math.isfinite(val) or val <= 0.0:
+        raise SkillRegistryError("timeout_sec must be a finite number > 0")
+    return val
 
 
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
@@ -602,11 +612,15 @@ class ChimeraSkillAndToolRegistry:
                     raw_meta = json.loads(meta_file.read_text(encoding="utf-8"))
                     if not isinstance(raw_meta, dict):
                         continue
-                    tname = str(raw_meta["name"])
-                    handler_rel = str(raw_meta["handler"])
-                    handler_path = tdir / handler_rel
-                    if not handler_path.is_file():
-                        continue
+                    raw_name = raw_meta["name"]
+                    if not isinstance(raw_name, str) or not raw_name.strip():
+                        raise SkillRegistryError("Managed tool 'name' must be a non-empty string")
+                    tname = raw_name.strip()
+                    handler_rel = raw_meta["handler"]
+                    if not isinstance(handler_rel, str):
+                        raise SkillRegistryError("Managed tool 'handler' must be a string")
+                    handler_path = _resolve_jailed_path(tdir, handler_rel, must_be_file=True)
+                    timeout_val = _validate_timeout_sec(raw_meta.get("timeout_sec", 60.0))
                     status = (
                         "TOMBSTONE"
                         if (tdir / "TOMBSTONE").is_file()
@@ -627,7 +641,7 @@ class ChimeraSkillAndToolRegistry:
                         interpreter=str(raw_meta.get("interpreter", "python3")),
                         handler_path=handler_path,
                         tool_dir=tdir,
-                        timeout_sec=float(raw_meta.get("timeout_sec", 60.0)),
+                        timeout_sec=timeout_val,
                         status=status,
                         sha256_digest=digest,
                         evidence_id=raw_meta.get("evidence_id"),
@@ -723,6 +737,66 @@ class ChimeraSkillAndToolRegistry:
             result["reference_sha256"] = hashlib.sha256(ref_bytes).hexdigest()
 
         return result
+
+    def _record_command_evidence(
+        self,
+        *,
+        result: ToolResult,
+        raw_stdout_bytes: bytes,
+        raw_stderr_bytes: bytes,
+        authority: str,
+        operation: str,
+        subject_path: Optional[str] = None,
+    ) -> Optional[str]:
+        if self._evidence_store is None:
+            return result.evidence_id
+        if (
+            result.evidence_id is None
+            and not raw_stdout_bytes
+            and not raw_stderr_bytes
+            and result.retryable
+            and result.error
+        ):
+            return None
+
+        ev_id = result.evidence_id
+        already_in_runner_store = (
+            self._runner.evidence_store is self._evidence_store
+            and ev_id is not None
+            and self._evidence_store.get_evidence(ev_id) is not None
+        )
+        if already_in_runner_store:
+            return ev_id
+
+        if raw_stdout_bytes:
+            payload_bytes = raw_stdout_bytes
+            target_ev_id: Optional[str] = ev_id
+        elif raw_stderr_bytes:
+            payload_bytes = raw_stderr_bytes
+            target_ev_id = None
+        else:
+            payload_bytes = b""
+            target_ev_id = ev_id
+
+        expected_sha256 = hashlib.sha256(payload_bytes).hexdigest()
+        expected_ev_id = (
+            target_ev_id if target_ev_id is not None else f"ev_{expected_sha256}"
+        )
+        existing = self._evidence_store.get_evidence(expected_ev_id)
+        if existing is not None and existing.sha256 == expected_sha256:
+            result.evidence_id = existing.evidence_id
+            return existing.evidence_id
+
+        rec_ev = self._evidence_store.record_evidence(
+            payload_bytes,
+            authority=authority,
+            confidence="observed",
+            evidence_id=target_ev_id,
+            subject_path=subject_path,
+            operation=operation,
+        )
+        result.evidence_id = rec_ev.evidence_id
+        return rec_ev.evidence_id
 
     def execute_skill_script(
         self,
@@ -824,27 +898,35 @@ class ChimeraSkillAndToolRegistry:
         if not g2_verdict.passed:
             raise GateRejectedError("; ".join(g2_verdict.reasons))
 
-        res = self._runner.execute_command(
-            [*cmd_prefix, *args_list],
-            timeout=timeout,
-            cwd=cwd,
-            shell=False,
-            tool_name=f"skill:{rec.canonical_name}:{script_real_path.name}",
-            record_evidence=True,
-        )
-        ev_id = res.evidence_id
-        if self._evidence_store is not None and (
-            self._runner.evidence_store is None or ev_id is None
-        ):
-            rec_ev = self._evidence_store.record_evidence(
-                res.stdout if res.stdout else res.stderr,
-                authority="controlled-replay",
-                confidence="observed",
-                evidence_id=ev_id,
-                subject_path=script_real_str,
-                operation="skill_exec",
+        if hasattr(self._runner, "_execute_command_raw"):
+            res, raw_stdout_bytes, raw_stderr_bytes = self._runner._execute_command_raw(
+                [*cmd_prefix, *args_list],
+                timeout=timeout,
+                cwd=cwd,
+                shell=False,
+                tool_name=f"skill:{rec.canonical_name}:{script_real_path.name}",
+                record_evidence=True,
             )
-            ev_id = rec_ev.evidence_id
+        else:
+            res = self._runner.execute_command(
+                [*cmd_prefix, *args_list],
+                timeout=timeout,
+                cwd=cwd,
+                shell=False,
+                tool_name=f"skill:{rec.canonical_name}:{script_real_path.name}",
+                record_evidence=True,
+            )
+            raw_stdout_bytes = res.stdout.encode("utf-8") if res.stdout else b""
+            raw_stderr_bytes = res.stderr.encode("utf-8") if res.stderr else b""
+
+        ev_id = self._record_command_evidence(
+            result=res,
+            raw_stdout_bytes=raw_stdout_bytes,
+            raw_stderr_bytes=raw_stderr_bytes,
+            authority="controlled-replay",
+            operation="skill_exec",
+            subject_path=script_real_str,
+        )
 
         return {
             "skill_name": rec.canonical_name,
@@ -983,6 +1065,9 @@ class ChimeraSkillAndToolRegistry:
         _atomic_write_text(managed_dir / "SKILL.md", rendered_md)
         if clean_script is not None and script_code is not None:
             _atomic_write_text(managed_dir / "scripts" / clean_script, script_code)
+        tomb_file = managed_dir / "TOMBSTONE"
+        if tomb_file.exists():
+            tomb_file.unlink()
 
         self._discover_all()
         return self.get_skill(existing.canonical_name)
@@ -1068,8 +1153,7 @@ class ChimeraSkillAndToolRegistry:
             )
         if not isinstance(handler_code, str) or not handler_code.strip():
             raise SkillRegistryError("handler_code must be a non-empty string")
-        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or float(timeout_sec) <= 0.0:
-            raise SkillRegistryError("timeout_sec must be > 0")
+        eff_timeout = _validate_timeout_sec(timeout_sec)
 
         schema_dict = self._validate_tool_schema(
             parameters if parameters is not None else {"type": "object", "properties": {}}
@@ -1101,7 +1185,7 @@ class ChimeraSkillAndToolRegistry:
             "parameters": schema_dict,
             "interpreter": interpreter,
             "handler": handler_filename,
-            "timeout_sec": float(timeout_sec),
+            "timeout_sec": eff_timeout,
             "status": "ACTIVE",
             "evidence_id": ev_id,
             "updated_at": utc_now_iso(),
@@ -1110,7 +1194,7 @@ class ChimeraSkillAndToolRegistry:
         _atomic_write_text(tool_dir / handler_filename, handler_code)
         _atomic_write_text(
             tool_dir / "tool.json",
-            json.dumps(tool_meta, indent=2, ensure_ascii=False),
+            json.dumps(tool_meta, indent=2, ensure_ascii=False, allow_nan=False),
         )
         self._discover_all()
         return self.get_managed_tool(slug)
@@ -1139,10 +1223,8 @@ class ChimeraSkillAndToolRegistry:
         eff_timeout = (
             existing.timeout_sec
             if timeout_sec is None
-            else float(timeout_sec)
+            else _validate_timeout_sec(timeout_sec)
         )
-        if eff_timeout <= 0.0:
-            raise SkillRegistryError("timeout_sec must be > 0")
 
         eff_code = (
             existing.handler_path.read_text(encoding="utf-8")
@@ -1190,7 +1272,7 @@ class ChimeraSkillAndToolRegistry:
         _atomic_write_text(existing.tool_dir / handler_filename, eff_code)
         _atomic_write_text(
             existing.tool_dir / "tool.json",
-            json.dumps(tool_meta, indent=2, ensure_ascii=False),
+            json.dumps(tool_meta, indent=2, ensure_ascii=False, allow_nan=False),
         )
         self._discover_all()
         return self.get_managed_tool(existing.name)
@@ -1205,9 +1287,12 @@ class ChimeraSkillAndToolRegistry:
         interpreter: Optional[str] = None,
         timeout_sec: Optional[float] = None,
     ) -> ManagedToolRecord:
-        if name in self._tools:
+        if not isinstance(name, str) or not name.strip():
+            raise SkillRegistryError("Tool name must be a non-empty string")
+        clean_name = name.strip()
+        if clean_name in self._tools:
             return self.edit_tool(
-                name,
+                clean_name,
                 description=description,
                 parameters=parameters,
                 handler_code=handler_code,
@@ -1217,7 +1302,7 @@ class ChimeraSkillAndToolRegistry:
         if handler_code is None:
             raise SkillRegistryError("handler_code is required when registering a new tool")
         return self.register_tool(
-            name,
+            clean_name,
             description="" if description is None else description,
             parameters=parameters,
             handler_code=handler_code,
@@ -1268,26 +1353,37 @@ class ChimeraSkillAndToolRegistry:
         exe = sys.executable if tool.interpreter == "python3" else tool.interpreter
         eff_timeout = timeout if timeout is not None else tool.timeout_sec
 
-        result = self._runner.execute_command(
-            [exe, str(tool.handler_path), args_json],
-            timeout=eff_timeout,
-            env={"CHIMERA_TOOL_ARGS": args_json},
-            stdin_data=args_json,
-            shell=False,
-            tool_name=tool.name,
-            record_evidence=True,
-        )
-        if self._evidence_store is not None and (
-            self._runner.evidence_store is None or result.evidence_id is None
-        ):
-            rec_ev = self._evidence_store.record_evidence(
-                result.stdout if result.stdout else result.stderr,
-                authority="external-service",
-                confidence="observed",
-                evidence_id=result.evidence_id,
-                operation=tool.name,
+        if hasattr(self._runner, "_execute_command_raw"):
+            result, raw_stdout_bytes, raw_stderr_bytes = self._runner._execute_command_raw(
+                [exe, str(tool.handler_path), args_json],
+                timeout=eff_timeout,
+                env={"CHIMERA_TOOL_ARGS": args_json},
+                stdin_data=args_json,
+                shell=False,
+                tool_name=tool.name,
+                record_evidence=True,
             )
-            result.evidence_id = rec_ev.evidence_id
+        else:
+            result = self._runner.execute_command(
+                [exe, str(tool.handler_path), args_json],
+                timeout=eff_timeout,
+                env={"CHIMERA_TOOL_ARGS": args_json},
+                stdin_data=args_json,
+                shell=False,
+                tool_name=tool.name,
+                record_evidence=True,
+            )
+            raw_stdout_bytes = result.stdout.encode("utf-8") if result.stdout else b""
+            raw_stderr_bytes = result.stderr.encode("utf-8") if result.stderr else b""
+
+        self._record_command_evidence(
+            result=result,
+            raw_stdout_bytes=raw_stdout_bytes,
+            raw_stderr_bytes=raw_stderr_bytes,
+            authority="external-service",
+            operation=tool.name,
+            subject_path=str(tool.handler_path),
+        )
         return result
 
     def tombstone_entry(
@@ -1338,7 +1434,7 @@ class ChimeraSkillAndToolRegistry:
             meta["tombstone_reason"] = str(reason)
             _atomic_write_text(
                 tool.tool_dir / "tool.json",
-                json.dumps(meta, indent=2, ensure_ascii=False),
+                json.dumps(meta, indent=2, ensure_ascii=False, allow_nan=False),
             )
             _atomic_write_text(
                 tool.tool_dir / "TOMBSTONE",
@@ -1428,6 +1524,7 @@ class ChimeraSkillAndToolRegistry:
     def reload(
         self, *, frozen_prefix: Optional[FrozenPrefixBuilder] = None
     ) -> dict[str, Any]:
+        self._assert_safe_managed_root()
         prefix_obj = frozen_prefix if frozen_prefix is not None else FrozenPrefixBuilder()
         sha_before = prefix_obj.sha256
 

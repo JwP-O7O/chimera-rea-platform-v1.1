@@ -135,11 +135,12 @@ _INLINE_CODE_RE: re.Pattern[str] = re.compile(r"`[^`\n]+`")
 
 _EN_ACTION_PROMISE_RE: re.Pattern[str] = re.compile(
     r"(?<!not\s)\b(?:"
-    r"i\s+(?:will|'ll|am\s+going\s+to|'m\s+going\s+to|shall)\s+"
-    r"(?:(?:now|immediately|first|next|then)\s+)*"
+    r"(?:i(?:'ll|\s+will|\s+shall|'m\s+going\s+to|\s+am\s+going\s+to)"
+    r"|we(?:'ll|\s+will|\s+shall|'re\s+going\s+to|\s+are\s+going\s+to))\s+"
+    r"(?:(?:now|immediately|currently|presently|quickly|just|first|next|then|right\s+away)\s+)*"
     r"(?:(?:start\s+by|begin\s+by|proceed\s+to|go\s+ahead\s+and)\s+)?"
-    r"|let\s+(?:me|us)\s+(?:(?:now|first|just|quickly)\s+)*"
-    r"|going\s+to\s+"
+    r"|let(?:'s|\s+me|\s+us)\s+(?:(?:now|first|just|quickly|currently|right\s+away)\s+)*"
+    r"|going\s+to\s+(?:(?:now|first|just|quickly|currently|right\s+away)\s+)*"
     r")"
     r"(?:inspect|analy[sz]e|examine|run|execute|read|edit|write|modify|update|"
     r"check|verify|scan|decompile|open|search|list|probe|audit|extract|test|"
@@ -149,7 +150,9 @@ _EN_ACTION_PROMISE_RE: re.Pattern[str] = re.compile(
 )
 
 _EN_PRESENT_ACTION_RE: re.Pattern[str] = re.compile(
-    r"\b(?:i\s+am|'m)\s+(?:now\s+)?(?:inspecting|analy[sz]ing|examining|running|"
+    r"\b(?:i\s+am|i'm|we\s+are|we're)\s+"
+    r"(?:(?:now|currently|presently|just|first|quickly)\s+)*"
+    r"(?:inspecting|analy[sz]ing|examining|running|"
     r"executing|reading|editing|writing|checking|verifying|scanning|"
     r"decompiling|probing|auditing|extracting|testing)\b",
     re.IGNORECASE,
@@ -158,11 +161,12 @@ _EN_PRESENT_ACTION_RE: re.Pattern[str] = re.compile(
 _NL_ACTION_PROMISE_RE: re.Pattern[str] = re.compile(
     r"\b(?:"
     r"ik\s+(?:ga|zal)\s+(?:(?:nu|direct|meteen|eerst|even|straks)\s+)*"
-    r"|laat\s+(?:me|mij)\s+(?:(?:nu|even|eerst|direct)\s+)*"
-    r"|laten\s+we\s+(?:(?:nu|even|eerst|direct)\s+)*"
+    r"|laat\s+(?:me|mij)\s+(?:(?:nu|even|eerst|direct|meteen)\s+)*"
+    r"|laten\s+we\s+(?:(?:nu|even|eerst|direct|meteen)\s+)*"
     r")"
-    r"(?!niet\b|geen\b)"
-    r"(?:(?:het|de|een|dit|deze|dat|die)\s+\S+\s+)?"
+    r"(?!niet\b|nooit\b|geen\b)"
+    r"(?:(?:het|de|een|dit|deze|dat|die)(?:\s+(?!niet\b|nooit\b|geen\b)[^\s.,!?;:\n]+){1,4}\s+)?"
+    r"(?:(?:nu|direct|meteen|eerst|even|straks)\s+)*"
     r"(?:bekijken|inspecteren|analyseren|uitvoeren|lezen|schrijven|bewerken|"
     r"controleren|verifi[eë]ren|scannen|decompileren|zoeken|testen|draaien|"
     r"kijken|openen|checken|onderzoeken|aanpassen|compileren|extracten|"
@@ -178,6 +182,12 @@ _NL_PRESENT_ACTION_RE: re.Pattern[str] = re.compile(
 
 _NEGATED_WINDOW_RE: re.Pattern[str] = re.compile(
     r"\b(?:not|never|won't|cannot|can't|niet|nooit|geen)\b", re.IGNORECASE
+)
+
+_CLAUSE_NEGATION_RE: re.Pattern[str] = re.compile(
+    r"\b(?:not|never|no|neither|won't|wouldn't|shouldn't|couldn't|can't|"
+    r"cannot|don't|doesn't|didn't|isn't|aren't|niet|nooit|geen)\b",
+    re.IGNORECASE,
 )
 
 _PRIMARY_HOST_PATH_CANDIDATES: tuple[str, ...] = (
@@ -414,9 +424,11 @@ class HermesToolEnforcementInterceptor:
         ):
             for m in pattern.finditer(masked):
                 phrase = m.group(0).strip()
-                prefix_ctx = masked[max(0, m.start() - 16) : m.start()]
-                if _NEGATED_WINDOW_RE.search(phrase) or re.search(
-                    r"\b(?:not|never|niet|nooit)\s+$", prefix_ctx, re.IGNORECASE
+                clause_ctx = re.split(
+                    r"[.!?\n;,]", masked[max(0, m.start() - 32) : m.start()]
+                )[-1]
+                if _NEGATED_WINDOW_RE.search(phrase) or _CLAUSE_NEGATION_RE.search(
+                    clause_ctx
                 ):
                     continue
                 matches.append((m.start(), phrase))
@@ -902,7 +914,7 @@ class ProcessIsolatedToolRunner:
                     rem_err = exc.stderr if isinstance(exc.stderr, bytes) else b""
                     try:
                         proc.wait(timeout=2.0)
-                    except OSError:
+                    except (OSError, subprocess.TimeoutExpired):
                         pass
                 raw_stdout_bytes = rem_out or (
                     exc.stdout if isinstance(exc.stdout, bytes) else b""
@@ -1205,12 +1217,14 @@ class StdioMCPClient:
     def start(self) -> None:
         if self._closed:
             raise MCPTransportError("StdioMCPClient is already closed")
-        if self._proc is not None and self._proc.poll() is None:
-            return
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                return
+            self._kill_process_group()
         merged_env = os.environ.copy()
         if self._env:
             merged_env.update(self._env)
-        self._proc = subprocess.Popen(
+        proc = subprocess.Popen(
             list(self._command),
             cwd=self._cwd,
             env=merged_env,
@@ -1224,36 +1238,37 @@ class StdioMCPClient:
             start_new_session=True,
             close_fds=True,
         )
-        self._pgid = self._proc.pid
+        self._proc = proc
+        self._pgid = proc.pid
         try:
-            self._pgid = os.getpgid(self._proc.pid)
+            self._pgid = os.getpgid(proc.pid)
         except OSError:
-            self._pgid = self._proc.pid
+            self._pgid = proc.pid
         self._stderr_thread = threading.Thread(
-            target=self._drain_stderr_loop, daemon=True
+            target=self._drain_stderr_loop, args=(proc,), daemon=True
         )
         self._stdout_thread = threading.Thread(
-            target=self._read_stdout_loop, daemon=True
+            target=self._read_stdout_loop, args=(proc,), daemon=True
         )
         self._stderr_thread.start()
         self._stdout_thread.start()
 
-    def _drain_stderr_loop(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stderr is None:
+    def _drain_stderr_loop(self, proc: Optional[subprocess.Popen[str]] = None) -> None:
+        target = proc if proc is not None else self._proc
+        if target is None or target.stderr is None:
             return
         try:
-            for line in proc.stderr:
+            for line in target.stderr:
                 self._stderr_ring.append(line.rstrip("\r\n"))
         except (OSError, ValueError):
             pass
 
-    def _read_stdout_loop(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stdout is None:
+    def _read_stdout_loop(self, proc: Optional[subprocess.Popen[str]] = None) -> None:
+        target = proc if proc is not None else self._proc
+        if target is None or target.stdout is None:
             return
         try:
-            for line in proc.stdout:
+            for line in target.stdout:
                 text = line.strip()
                 if not text:
                     continue
@@ -1402,11 +1417,41 @@ class StdioMCPClient:
         )
 
     def _kill_process_group(self) -> None:
-        if self._pgid is not None:
+        proc = self._proc
+        pgid = self._pgid
+        if pgid is not None:
             try:
-                os.killpg(self._pgid, signal.SIGKILL)
+                os.killpg(pgid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError, OSError):
                 pass
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=1.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            for t in (self._stdout_thread, self._stderr_thread):
+                if t is not None and t.is_alive() and t is not threading.current_thread():
+                    t.join(timeout=1.0)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+        self._proc = None
+        self._pgid = None
+        self._stdout_thread = None
+        self._stderr_thread = None
+        self._initialized = False
 
     def close(self) -> None:
         if self._closed:
