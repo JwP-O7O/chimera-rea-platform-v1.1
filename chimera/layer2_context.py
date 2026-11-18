@@ -1305,7 +1305,7 @@ def verify_tool_referential_integrity(
                     errors.append(
                         f"Unanswered assistant tool_calls {sorted(missing)!r} declared at index {idx}."
                     )
-            elif observed_tools < expected_count:
+            if observed_tools < expected_count:
                 errors.append(
                     f"Assistant at index {idx} declared {expected_count} tool_calls but only {observed_tools} tool responses followed."
                 )

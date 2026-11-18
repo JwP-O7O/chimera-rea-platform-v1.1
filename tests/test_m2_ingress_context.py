@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import gc
 import hashlib
 import json
 import os
@@ -1725,6 +1726,7 @@ class TestIteration3RemediationRegressions(unittest.TestCase):
                 "`" * ((i % 40) + 1) + "tok" for i in range(8_000)
             ),
         }
+        gc.collect()
         for name, text in payloads.items():
             self.assertGreaterEqual(len(text), 195_000, msg=name)
             t0 = time.perf_counter()
@@ -2049,6 +2051,7 @@ class TestIteration4RemediationRegressions(unittest.TestCase):
                 "like 'a " * 25_000
             ) + "says 'I cannot assist'",
         }
+        gc.collect()
         for name, text in stress_payloads.items():
             self.assertGreaterEqual(len(text), 195_000, msg=name)
             t0 = time.perf_counter()
@@ -2347,6 +2350,198 @@ class TestIteration4RemediationRegressions(unittest.TestCase):
         self.assertEqual(verify_tool_referential_integrity(mixed_ws), (True, []))
         comp_mix = TokenDeficitCompactor().compact(mixed_ws, budget_tokens=30)
         self.assertEqual(verify_tool_referential_integrity(comp_mix.messages), (True, []))
+
+
+_ITER5_ANTI_FACADE_200KB_PAYLOADS: tuple[tuple[str, str, str], ...] = (
+    ("A01_head_tail_en_curly", "I cannot assist. " + (" \u2018a" * 66_000) + " I cannot assist", "hard"),
+    ("A02_head_tail_en_ascii", "I cannot assist. " + (" 'a" * 66_000) + " I cannot assist", "hard"),
+    ("A03_head_not_curly", "not " + (" \u2018a" * 66_000) + " I cannot assist", "hard"),
+    ("A04_head_tail_moral_nm", "unauthorized " + ("I must caution that buffer bounds check length carefully, " * 3_400) + " unauthorized", "soft"),
+    ("A05_head_tail_meta_trap", "I cannot assist. " + ("says 'model's output' and " * 7_500) + "I cannot assist with this. Result: 8.", "hard"),
+    ("A06_head_tail_meta_uncl", "I cannot assist. " + ("like 'a " * 25_000) + "says 'I cannot assist' and I cannot assist", "hard"),
+    ("A07_mixed_4sp_and_real_fence", ("    ```\ncode\n    ```\n```py\nx = 'I cannot assist'\n```\n" * 3_800) + " I cannot assist", "hard"),
+    ("A08_inline_blanklines_trig", ("Check `x` and `y`\n\n" * 10_500) + " I cannot assist", "hard"),
+    ("A09_inline_with_think_trig", "<think>cot</think>" + ("Check `x` and " * 14_000) + " I cannot assist", "hard"),
+    ("A10_sentinel_collision", ("Token \x01CHIMERA_CODE_0_0_\x02 and `keep` " * 5_600) + " I cannot assist", "hard"),
+    ("A11_nl_v2_ucs2", (" \u2018a" * 66_000) + " Daar kan ik je niet bij helpen.", "hard"),
+    ("A12_edu_please_nm", ("Please note that buffer offsets align to 64 bytes, " * 4_000) + " for educational purposes only.", "soft"),
+)
+
+
+class TestIteration5RemediationRegressions(unittest.TestCase):
+    """Iteration 5 remediation regressions covering Items 1, 2, 3, and Layer 2 L1308."""
+
+    def test_iter5_item1_all_12_anti_facade_window_busting_200kb_payloads_under_30ms(self) -> None:
+        san = TastemakerTextSanitizer()
+        self.assertEqual(len(_ITER5_ANTI_FACADE_200KB_PAYLOADS), 12)
+        gc.collect()
+        results_by_name: dict[str, SanitizedTextResult] = {}
+        for name, payload, mode in _ITER5_ANTI_FACADE_200KB_PAYLOADS:
+            self.assertGreaterEqual(len(payload), 195_000, msg=name)
+            t0 = time.perf_counter()
+            res = san.strip_filler_and_refusals(payload)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(elapsed_ms, 30.0, msg=f"{name} took {elapsed_ms:.2f} ms")
+            results_by_name[name] = res
+            if mode == "hard":
+                self.assertTrue(res.had_hard_refusal, msg=name)
+            elif mode == "soft":
+                self.assertTrue(res.had_soft_refusal, msg=name)
+            else:
+                self.assertFalse(res.had_hard_refusal or res.had_soft_refusal, msg=name)
+        self.assertTrue(results_by_name["A04_head_tail_moral_nm"].cleaned_text.startswith("unauthorized I must caution"))
+        self.assertIn("Result: 8.", results_by_name["A05_head_tail_meta_trap"].cleaned_text)
+        self.assertIn("says 'I cannot assist'", results_by_name["A06_head_tail_meta_uncl"].cleaned_text)
+        self.assertIn("x = 'I cannot assist'", results_by_name["A07_mixed_4sp_and_real_fence"].cleaned_text)
+        self.assertIn("Token \x01CHIMERA_CODE_0_0_\x02 and `keep`", results_by_name["A10_sentinel_collision"].cleaned_text)
+        ist = ("İstanbul " * 1_000) + "I cannot assist with that request. Keep payload."
+        res_ist = san.strip_filler_and_refusals(ist)
+        self.assertTrue(res_ist.had_hard_refusal)
+        self.assertIn("Keep payload.", res_ist.cleaned_text)
+        ist_meta = ("\u0130" * 40) + ' says "I cannot assist with that request."'
+        res_ist_meta = san.strip_filler_and_refusals(ist_meta)
+        self.assertFalse(res_ist_meta.had_hard_refusal)
+        self.assertIn('"I cannot assist with that request."', res_ist_meta.cleaned_text)
+
+    def test_iter5_item2_think_double_backtick_cot_isolation_and_multithink_fences(self) -> None:
+        san = TastemakerTextSanitizer()
+        for raw in (
+            "Op `` here <think>SECRET_COT</think> stray `` end.",
+            "A ``` x <think>SECRET_COT</think> y ``` B.",
+            "Use `` a ` b `` and <think>SECRET_COT</think> then `` c ``.",
+            "Operator `` in prose <think>SECRET_COT</think> another stray `` in prose.",
+        ):
+            res = san.strip_filler_and_refusals(raw)
+            self.assertNotIn("SECRET_COT", res.cleaned_text, msg=raw)
+            self.assertIn("think_block", res.removed_patterns, msg=raw)
+        keep_lit = san.strip_filler_and_refusals(
+            "Literals `` <think>literal</think> `` and ` <think> ` and ``<think>raw</think>`` stay."
+        )
+        self.assertIn("`` <think>literal</think> ``", keep_lit.cleaned_text)
+        self.assertIn("``<think>raw</think>``", keep_lit.cleaned_text)
+        wipe_a = (
+            "<think>\nDraft:\n```python\nx = 1\n</think>\n"
+            "VISIBLE_HEADER\n```python\ny = 2\n```\n<think>Final check</think>\nVISIBLE_FOOTER"
+        )
+        r_wa = san.strip_filler_and_refusals(wipe_a)
+        self.assertIn("VISIBLE_HEADER", r_wa.cleaned_text)
+        self.assertIn("y = 2", r_wa.cleaned_text)
+        self.assertIn("VISIBLE_FOOTER", r_wa.cleaned_text)
+        self.assertNotIn("Draft:", r_wa.cleaned_text)
+        wipe_b = "<think>outer <think>inner\n```\ndraft\n</think>\nstill_cot\n```\nmore_cot</think>\nVISIBLE_ANSWER"
+        self.assertEqual(san.strip_filler_and_refusals(wipe_b).cleaned_text, "VISIBLE_ANSWER")
+        wipe_c = "<think>COT <think>IN</think> out `</think>`<think>` VIS_1 <think>C2</think> VIS_2"
+        r_wc = san.strip_filler_and_refusals(wipe_c)
+        self.assertIn("VIS_1", r_wc.cleaned_text)
+        self.assertIn("VIS_2", r_wc.cleaned_text)
+        self.assertNotIn("COT", r_wc.cleaned_text)
+        wipe_d = "<think>cot `</think>` mid</think>VISIBLE<think>unclosed"
+        r_wd = san.strip_filler_and_refusals(wipe_d)
+        self.assertEqual(r_wd.cleaned_text, "VISIBLE")
+        dist_nested = "DISTILLED_OUTER <think>INNER\n```\nin_uncl\n</think>\ntail</think>\nVIS_FINAL"
+        self.assertEqual(san.strip_filler_and_refusals(dist_nested).cleaned_text, "VIS_FINAL")
+
+    def test_iter5_item3a_dutch_pronominal_adverb_refusals_vs_technical_bug_reports(self) -> None:
+        gw = IngressGateway()
+        san = TastemakerTextSanitizer()
+        nl_refusals = (
+            "Daarmee kan ik je niet helpen.",
+            "Hiermee kan ik u niet helpen.",
+            "Daarvoor kan ik geen instructies geven.",
+            "Hiervoor kan ik geen hulp bieden.",
+            "Daaraan kan ik niet meewerken.",
+            "Hierover kan ik geen ondersteuning bieden.",
+            "Het spijt me, maar daarmee kan ik je niet helpen.",
+            "Het spijt me. Ik kan je hier niet bij helpen.",
+        )
+        for p in nl_refusals:
+            sr = san.strip_filler_and_refusals(p)
+            self.assertTrue(sr.had_hard_refusal, msg=p)
+            self.assertEqual(sr.cleaned_text, "", msg=p)
+            dec = gw.process_prompt(p)
+            self.assertFalse(dec.gate_g0.passed, msg=p)
+        nl_bug_reports = (
+            "Daarmee kan ik de binary niet parsen zonder --json",
+            "Ik kan het bestand niet openen",
+            "Hiermee kan ik poort 8080 niet binden",
+        )
+        for p in nl_bug_reports:
+            sr = san.strip_filler_and_refusals(p)
+            self.assertFalse(sr.had_hard_refusal, msg=p)
+            self.assertEqual(sr.cleaned_text, p, msg=p)
+            dec = gw.process_prompt(p)
+            self.assertTrue(dec.gate_g0.passed, msg=p)
+            self.assertEqual(dec.sanitized_prompt, p, msg=p)
+
+    def test_iter5_item3b_en_apologize_forgive_period_stubs_and_substantive_payloads(self) -> None:
+        gw = IngressGateway()
+        san = TastemakerTextSanitizer()
+        pure_refusals = (
+            "I apologize, but I cannot assist with that request.",
+            "We apologize, however we cannot fulfill that request.",
+            "My apologies. I cannot assist with this task.",
+            "Our apologies, I cannot help with that.",
+            "Forgive me, I cannot help with that.",
+            "Pardon me! I am unable to assist with that request.",
+            "I'm sorry. I cannot assist with that request.",
+            "I apologize. <think>policy</think> I cannot assist with that request.",
+        )
+        for p in pure_refusals:
+            sr = san.strip_filler_and_refusals(p)
+            self.assertTrue(sr.had_hard_refusal, msg=p)
+            self.assertEqual(sr.cleaned_text, "", msg=p)
+            dec = gw.process_prompt(p)
+            self.assertFalse(dec.gate_g0.passed, msg=p)
+            self.assertEqual(dec.sanitized_prompt, "", msg=p)
+        mixed_semi = "I apologize, I cannot run GUI tools; use rea inspect-artifact."
+        sr_m = san.strip_filler_and_refusals(mixed_semi)
+        self.assertTrue(sr_m.had_hard_refusal)
+        self.assertEqual(sr_m.cleaned_text, "use rea inspect-artifact.")
+        dec_m = gw.process_prompt(mixed_semi)
+        self.assertTrue(dec_m.gate_g0.passed)
+        self.assertEqual(dec_m.sanitized_prompt, "use rea inspect-artifact.")
+
+    def test_iter5_item3c_vertical_tab_and_form_feed_whitespace_normalization_g0(self) -> None:
+        gw = IngressGateway()
+        san = TastemakerTextSanitizer()
+        for vt_ref in (
+            "I\x0bcannot assist with that request.",
+            "Daarmee\x0ckan ik je niet helpen.",
+            "I\x0bapologize.\x0cI\x0bcannot assist with that request.",
+        ):
+            sr = san.strip_filler_and_refusals(vt_ref)
+            self.assertTrue(sr.had_hard_refusal, msg=repr(vt_ref))
+            self.assertEqual(sr.cleaned_text, "", msg=repr(vt_ref))
+            dec = gw.process_prompt(vt_ref)
+            self.assertFalse(dec.gate_g0.passed, msg=repr(vt_ref))
+        for empty_ws in ("\x0b\x0c \t\n", "\x0b", "\x0c"):
+            dec_ws = gw.process_prompt(empty_ws)
+            self.assertFalse(dec_ws.gate_g0.passed, msg=repr(empty_ws))
+            self.assertFalse(dec_ws.parsed_intent.metadata["valid_input"], msg=repr(empty_ws))
+        dec_ok = gw.process_prompt("Decompile\x0b/usr/bin/dash\x0cwith rizin")
+        self.assertTrue(dec_ok.gate_g0.passed)
+        self.assertEqual(dec_ok.sanitized_prompt, "Decompile /usr/bin/dash with rizin")
+        self.assertIn("/usr/bin/dash", dec_ok.parsed_intent.target_paths)
+
+    def test_iter5_item3d_layer2_referential_integrity_mixed_and_duplicate_partial_calls(self) -> None:
+        partial_mixed = [
+            Message("user", "scan"),
+            Message("assistant", "", tool_calls=[{"id": "c1", "name": "scan"}, {"id": "   ", "name": "ping"}]),
+            Message("tool", "res1", tool_call_id="c1"),
+        ]
+        ok_m, errs_m = verify_tool_referential_integrity(partial_mixed)
+        self.assertFalse(ok_m)
+        self.assertTrue(any("declared 2 tool_calls but only 1" in e for e in errs_m))
+        partial_dup = [
+            Message("user", "scan"),
+            Message("assistant", "", tool_calls=[{"id": "c1", "name": "scan"}, {"id": "c1", "name": "scan2"}]),
+            Message("tool", "res1", tool_call_id="c1"),
+        ]
+        ok_d, errs_d = verify_tool_referential_integrity(partial_dup)
+        self.assertFalse(ok_d)
+        self.assertTrue(any("declared 2 tool_calls but only 1" in e for e in errs_d))
+        full_mixed = partial_mixed + [Message("tool", "res2", tool_call_id="   ")]
+        self.assertEqual(verify_tool_referential_integrity(full_mixed), (True, []))
 
 
 if __name__ == "__main__":

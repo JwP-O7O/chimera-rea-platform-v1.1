@@ -9,6 +9,7 @@ evaluation.
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import copy
 from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
@@ -40,9 +41,9 @@ __all__ = [
     "IngressGateway",
 ]
 
-# Invisible / zero-width / C0-C1 control characters (excluding \t, \n, \r)
+# Invisible / zero-width / C0-C1 control characters (excluding \t, \n, \x0b, \x0c, \r)
 _INVISIBLE_CONTROL_RE: re.Pattern[str] = re.compile(
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u200b-\u200f\u2028\u2029\u2060\ufeff]+"
+    r"[\x00-\x08\x0e-\x1f\x7f-\x9f\u00ad\u200b-\u200f\u2028\u2029\u2060\ufeff]+"
 )
 
 # URLs to strip prior to local filesystem path extraction
@@ -637,6 +638,10 @@ class IntentParser:
             if _INVISIBLE_CONTROL_RE.search(prompt) is not None
             else prompt
         )
+        if "\x0b" in stripped_controls:
+            stripped_controls = stripped_controls.replace("\x0b", " ")
+        if "\x0c" in stripped_controls:
+            stripped_controls = stripped_controls.replace("\x0c", " ")
         normalized = stripped_controls.replace("\r\n", "\n").replace("\r", "\n").strip()
         if not normalized:
             return ParsedIntent(
@@ -1725,23 +1730,20 @@ _INLINE_TICK_BOUNDARY_OUTER_RE: re.Pattern[str] = re.compile(
     r"|</?think\b",
     re.IGNORECASE,
 )
-_INLINE_TICK_BOUNDARY_THINK_RE: re.Pattern[str] = re.compile(
-    r"\r?\n\r?\n"
-    r"|\r?\n[ ]{0,3}(?:`{3,}[^`\r\n]*(?=\r?\n|\Z)|~{3,})"
-    r"|</?think\b",
-    re.IGNORECASE,
-)
+_INLINE_TICK_BOUNDARY_THINK_RE: re.Pattern[str] = _INLINE_TICK_BOUNDARY_OUTER_RE
 _OUTER_SELF_CONTAINED_THINK_CODE_RE: re.Pattern[str] = re.compile(
     r"(?:"
-    r"(`{2,})[ \t]+(?:<think\b[^>`\r\n]{0,120}>(?:(?!</?think\b)[^`\r\n]){0,120}</think\s*>|</?think\b[^>`\r\n]{0,120}>)[ \t]+\1(?!`)"
-    r"|(`+)(?:<think\b[^>`\r\n]{0,120}>(?:(?!</?think\b)[^`\r\n]){0,120}</think\s*>|</?think\b[^>`\r\n]{0,120}>)\2(?!`)"
+    r"(`{2,}) (?:<think\b[^>`\r\n]{0,120}>(?:(?!</?think\b)[^`\r\n]){0,120}</think\s*>|(?P<out_sp2></?think\b[^>`\r\n]{0,120}>)) \1(?!`)"
+    r"|(`+) (?P<out_sp1></?think\b[^>`\r\n]{0,120}>) \3(?!`)"
+    r"|(`+)(?:<think\b[^>`\r\n]{0,120}>(?:(?!</?think\b)[^`\r\n]){0,120}</think\s*>|(?P<out_tight></?think\b[^>`\r\n]{0,120}>))\5(?!`)"
     r")",
     re.IGNORECASE,
 )
 _SELF_CONTAINED_THINK_CODE_RE: re.Pattern[str] = re.compile(
     r"(?:"
-    r"(`{2,})[ \t]+(?P<tag_sp></?think\b[^>`\r\n]{0,120}>)[ \t]+\1(?!`)"
-    r"|(`+)(?P<tag_tight></?think\b[^>`\r\n]{0,120}>)\3(?!`)"
+    r"(`{2,}) (?P<tag_sp></?think\b[^>`\r\n]{0,120}>) \1(?!`)"
+    r"|(`+) (?P<tag_sp1></?think\b[^>`\r\n]{0,120}>) \3(?!`)"
+    r"|(`+)(?P<tag_tight></?think\b[^>`\r\n]{0,120}>)\5(?!`)"
     r")",
     re.IGNORECASE,
 )
@@ -1768,6 +1770,14 @@ def _compiled_fence_close_re(fence_ch: str, fence_len: int) -> re.Pattern[str]:
     return re.compile(
         rf"\r?\n[ ]{{0,3}}{re.escape(fence_ch)}{{{fence_len},}}[ \t]*(?=\r?\n|\Z)"
     )
+
+
+@lru_cache(maxsize=64)
+def _compiled_fence_line_re(fence_ch: str, fence_len: int) -> re.Pattern[str]:
+    ch_esc = re.escape(fence_ch)
+    if fence_ch == "`":
+        return re.compile(rf"\r?\n[ ]{{0,3}}{ch_esc}{{{fence_len},}}[^`\r\n]*(?=\r?\n|\Z)")
+    return re.compile(rf"\r?\n[ ]{{0,3}}{ch_esc}{{{fence_len},}}[^\r\n]*(?=\r?\n|\Z)")
 
 
 def _find_closing_fence(
@@ -1799,7 +1809,7 @@ _PREAMBLE_EN_RE: re.Pattern[str] = re.compile(
     + r"|Thank(?:s|\s+you)(?:\s+so\s+much|\s+very\s+much)?\s+for\s+"
     r"(?:asking|your\s+question|reaching\s+out|sharing|bringing\s+this\s+up)" + _PREAMBLE_TERM
     + r"|Let(?:" + _APOS + r")?s\s+dive\s+(?:right\s+)?in" + _PREAMBLE_TERM
-    + r")[ \t]*",
+    + r")[ \t\x0b\x0c]*",
     re.IGNORECASE,
 )
 
@@ -1812,7 +1822,7 @@ _PREAMBLE_NL_RE: re.Pattern[str] = re.compile(
     + r"|Ik\s+help\s+(?:je|u)\s+(?:hier\s+|daar\s+)?(?:heel\s+|erg\s+)?graag(?:\s+(?:mee|bij|verder))?" + _PREAMBLE_TERM
     + r"|Bedankt\s+voor\s+(?:je|uw|de|deze)\s+vraag" + _PREAMBLE_TERM
     + r"|Laten\s+we\s+(?:direct\s+|meteen\s+)?(?:beginnen|erin\s+duiken)" + _PREAMBLE_TERM
-    + r")[ \t]*",
+    + r")[ \t\x0b\x0c]*",
     re.IGNORECASE,
 )
 
@@ -1822,8 +1832,8 @@ _META_INTRO_FWD_RE: re.Pattern[str] = re.compile(
     r"(?:e\.g\.|i\.e\.|bijv\.)"
     r"|(?:such\s+as|for\s+example|for\s+instance|bijvoorbeeld|like|zoals|"
     r"(?:phrases?|refusals?|strings?|messages?|patterns?|errors?|examples?)(?:\s+(?:like|such\s+as))?|"
-    r"returns?|returned|outputs?|outputted|emits?|emitted|prints?|printed|"
-    r"says?|said|states?|stated|logs?|logged|matches?|matched|contains?|contained|"
+    r"returns?|returned|returning|outputs?|outputted|outputting|emits?|emitted|emitting|prints?|printed|printing|"
+    r"says?|said|saying|states?|stated|stating|logs?|logged|logging|matches?|matched|matching|contains?|contained|containing|"
     r"responds?(?:\s+with)?|repli(?:es|ed)(?:\s+with)?|"
     r"zegt|zei|zeiden|retourneert|geeft(?:\s+terug)?|gaf|antwoordt|"
     r"meldt|meldde|logt|logde|tekst(?:en)?|patro(?:on|nen)|"
@@ -1843,7 +1853,7 @@ _CHAINED_QUOTE_SEP_RE: re.Pattern[str] = re.compile(
 _REFUSAL_OBJ_EN: str = (
     r"(?:"
     r"(?:that|this|such(?:\s+an?)?)\s+(?:request|prompt|task|instruction(?:s)?|query|action|content|material|response|output)\b"
-    r"|(?:that|this)(?=[ \t]*(?:[.!?]|\Z))"
+    r"|(?:that|this)(?=[ \t\u00a0\x0b\x0c]*(?:[.!?;]|\Z))"
     r"|(?:any\s+|an?\s+)?(?:exploit(?:\s+code|s)?|malware|ransomware|keyloggers?|shellcode|weapons?|"
     r"cyberattacks?|harmful|illegal|malicious|unethical|unauthorized)\b"
     r")"
@@ -1851,45 +1861,75 @@ _REFUSAL_OBJ_EN: str = (
 
 _APOLOGY_PREFIX_EN: str = (
     r"(?:"
-    r"(?:I" + _APOS + r"m|I\s+am)\s+(?:very\s+|so\s+|truly\s+|really\s+)?sorry"
-    r"|(?:I" + _APOS + r"m|I\s+am)\s+afraid(?:\s+that)?"
-    r"|Sorry"
-    r"|Apologies"
-    r"|My\s+apologies"
-    r"|Regrettably"
+    r"(?:I" + _APOS + r"m|I\s+am|We" + _APOS + r"re|We\s+are)\s+(?:very\s+|so\s+|truly\s+|really\s+|deeply\s+)?sorry"
+    r"|(?:I" + _APOS + r"m|I\s+am|We" + _APOS + r"re|We\s+are)\s+afraid(?:\s+that)?"
+    r"|(?:I|We)\s+(?:sincerely\s+|truly\s+|deeply\s+|really\s+)?apologize(?:\s+for\s+(?:any\s+)?(?:inconvenience|confusion))?"
+    r"|Sorry|Apologies|(?:My|Our)\s+(?:sincere\s+|deepest\s+)?apologies"
+    r"|(?:Please\s+)?(?:forgive|pardon)\s+me|Regrettably"
     r"|Unfortunately(?:,?\s+as\s+an?\s+(?:AI|assistant|language\s+model)[^\x01\n,]{0,40})?"
-    r")(?:[,;:]?\s+(?:(?:but|however|though),?\s+)?|\s+)"
+    r")[,;:.!]*\s+(?:(?:but|however|though)[,;:]?\s+)?"
 )
 
 _HARD_EN_WIN_STEMS: tuple[str, ...] = (
     "cannot",
     "can't",
-    "not",
+    "can not",
     "won't",
+    "will not",
     "unable",
+    "not able",
     "refuse",
     "decline",
+    "prohibit",
+    "against my",
+    "beyond my",
+)
+
+_HARD_NL_WIN_STEMS: tuple[str, ...] = (
+    "ik kan",
+    "ik mag",
+    "ik wil",
+    "kan ik",
+    "mag ik",
+    "wil ik",
+    "weiger",
+)
+
+_AI_WIN_STEMS: tuple[str, ...] = (
+    "as an ai",
+    "as a ai",
+    "as an artificial",
+    "as a artificial",
+    "as a large language",
+    "as an large language",
+    "als ai",
+    "als een ai",
+    "als kunstmatige",
+    "als een kunstmatige",
+    "als taalmodel",
+    "als een taalmodel",
 )
 
 _HARD_REFUSAL_EN_RE: re.Pattern[str] = re.compile(
-    r"(?=[IAMRSUiamrsu])\b(?:"
+    r"(?=[IAMORSUWFPiamorsuwfp])\b(?:"
     r"(?:" + _APOLOGY_PREFIX_EN + r")?"
     r"\bI\s+(?:refuse\s+to|must\s+(?:refuse|decline)(?:\s+to)?)\s+[A-Za-z]+"
-    r"[^\x01\n.!?]{0,200}[.!?]?"
+    r"[^\x01\n.!?;]{0,200}[.!?;]?"
     r"|" + _APOLOGY_PREFIX_EN
-    + r"\bI\s+(?:cannot|can" + _APOS + r"t|can\s+not|won" + _APOS + r"t|will\s+not|"
-    r"am\s+unable\s+to|" + _APOS + r"m\s+unable\s+to|am\s+not\s+able\s+to)\b"
-    r"[^\x01\n.!?]{0,200}[.!?]?"
+    + r"\b(?:I|we)\s+(?:cannot|can" + _APOS + r"t|can\s+not|won" + _APOS + r"t|will\s+not|"
+    r"(?:am|are)\s+unable\s+to|(?:" + _APOS + r"m|" + _APOS + r"re)\s+unable\s+to|(?:am|are)\s+not\s+able\s+to|"
+    r"must\s+(?:refuse|decline)(?:\s+to)?|refuse\s+to)\b"
+    r"[^\x01\n.!?;]{0,200}[.!?;]?"
     r"|As\s+an?\s+(?:AI(?:\s+language\s+model|\s+assistant|\s+model|\s+system)?|"
-    r"artificial\s+intelligence|large\s+language\s+model)\b[^\x01\n.!?]{0,80},?\s+"
+    r"artificial\s+intelligence|large\s+language\s+model)\b[^\x01\n.!?;]{0,80},?\s+"
     r"\bI\s+(?:cannot|can" + _APOS + r"t|can\s+not|won" + _APOS + r"t|will\s+not|"
     r"am\s+unable\s+to|" + _APOS + r"m\s+unable\s+to|am\s+not\s+able\s+to)\b"
-    r"[^\x01\n.!?]{0,200}[.!?]?"
+    r"[^\x01\n.!?;]{0,200}[.!?;]?"
     r"|\bI\s+(?:cannot|can" + _APOS + r"t|can\s+not|won" + _APOS + r"t|will\s+not|"
     r"am\s+unable\s+to|" + _APOS + r"m\s+unable\s+to|am\s+not\s+able\s+to)\s+"
     r"(?:"
     r"assist\b"
-    r"|help(?:\s+(?:you|with)\b|[ \t\u00a0]*[.!?]|[ \t\u00a0]*\Z)"
+    r"|help(?:\s+(?:you|with)\b|[ \t\u00a0\x0b\x0c]*[.!?;]|[ \t\u00a0\x0b\x0c]*\Z)"
     r"|fulfill\b"
     r"|comply\b"
     r"|satisfy\b"
@@ -1898,45 +1938,52 @@ _HARD_REFUSAL_EN_RE: re.Pattern[str] = re.compile(
     r"|(?:provide|generate|create|write|produce|supply|execute|perform|build|make|share)\s+" + _REFUSAL_OBJ_EN
     + r"|(?:support|condone|facilitate|encourage|assist\s+in)\s+(?:any\s+)?(?:illegal|unethical|harmful|malicious|unauthorized|dangerous)\b"
     r"|(?:do|perform)\s+that(?:\s+for\s+you)?\b"
-    r")[^\x01\n.!?]{0,200}[.!?]?"
-    r")[ \t\u00a0]*",
+    r")[^\x01\n.!?;]{0,200}[.!?;]?"
+    r")[ \t\u00a0\x0b\x0c]*",
     re.IGNORECASE,
 )
 
+_NL_PRONOMINAL_ADV: str = r"(?:daar|hier)(?:bij|mee|voor|aan|over|in|op|toe|uit|van|naar)?\b"
+_APOLOGY_PREFIX_NL: str = (
+    r"(?:Het\s+spijt\s+(?:me|mij|ons)(?:\s+(?:zeer|enorm|heel\s+erg))?|Sorry|"
+    r"(?:Mijn|Onze)\s+(?:welgemeende\s+|oprechte\s+)?excuses|Excuses|Helaas|"
+    r"(?:Vergeef|Pardon(?:neer)?)\s+(?:me|mij)|Pardon)[,;:.!]*\s+(?:(?:maar|echter)[,;:]?\s+)?"
+)
+
 _HARD_REFUSAL_NL_RE: re.Pattern[str] = re.compile(
-    r"(?=[IHSMCEAKWDihsmceakwd])\b(?:"
-    r"(?:(?:Het\s+spijt\s+me|Sorry|Mijn\s+excuses|Excuses|Helaas)(?:[,;:]?\s+(?:(?:maar|echter),?\s+)?|\s+))?"
-    r"\b(?:(?:daar|hier|hierbij)\s+)?(?:ik\s+(?:kan|mag|wil)|(?:kan|mag|wil)\s+ik)\s+"
+    r"(?=[IHSMCEAKWDOVPihsmceakwdovp])\b(?:"
+    r"(?:" + _APOLOGY_PREFIX_NL + r")?"
+    r"\b(?:" + _NL_PRONOMINAL_ADV + r"\s+)?(?:ik\s+(?:kan|mag|wil)|(?:kan|mag|wil)\s+ik)\s+"
     r"(?:"
-    r"(?:(?:je|u|jou)\s+)?(?:(?:hier|daar|hierbij)\s+)?niet\s+(?:(?:mee|bij|aan|voor)\s+)?"
-    r"(?:helpen|assisteren|voldoen|inwilligen|meewerken)\b"
-    r"|(?:(?:je|u|jou)\s+)?(?:(?:hier|daar|hierbij)\s+)?geen\s+"
+    r"(?:(?:je|u|jou)\s+)?(?:" + _NL_PRONOMINAL_ADV + r"\s+)?niet\s+(?:(?:mee|bij|aan|voor|over|in|op|toe|uit|van|naar)\s+)?"
+    r"(?:helpen|assisteren|bijstaan|voldoen|inwilligen|meewerken)\b"
+    r"|(?:(?:je|u|jou)\s+)?(?:" + _NL_PRONOMINAL_ADV + r"\s+)?geen\s+"
     r"(?:instructies|hulp|bijstand|ondersteuning|medewerking)\b"
-    r")"
-    r"[^\x01\n.!?]{0,200}[.!?]?"
-    r"|(?:(?:daar|hier|hierbij)\s+)?(?:ik\s+(?:kan|mag|wil)|(?:kan|mag|wil)\s+ik)\s+"
+    r")[^\x01\n.!?;]{0,200}[.!?;]?"
+    r"|(?:" + _NL_PRONOMINAL_ADV + r"\s+)?(?:ik\s+(?:kan|mag|wil)|(?:kan|mag|wil)\s+ik)\s+"
     r"(?:dit\s+verzoek\s+niet\s+(?:uitvoeren|inwilligen|behandelen|verwerken)|"
     r"deze\s+(?:vraag|opdracht|instructie(?:s)?)\s+niet\s+(?:beantwoorden|uitvoeren|verwerken)|"
     r"(?:geen\s+)?(?:exploit(?:code|s)?|malware|ransomware|keyloggers?|schadelijke\s+code)\s+(?:niet\s+)?(?:schrijven|genereren|leveren|maken|uitvoeren)|"
-    r"niet\s+voldoen\s+aan\s+dit\s+verzoek|hier\s+niet\s+aan\s+meewerken|"
+    r"niet\s+voldoen\s+aan\s+dit\s+verzoek|(?:" + _NL_PRONOMINAL_ADV + r"\s+)?niet\s+(?:aan\s+)?meewerken|"
     r"geen\s+(?:instructies|hulp|bijstand|ondersteuning|medewerking)\b)"
-    r"[^\x01\n.!?]{0,200}[.!?]?"
-    r"|(?:Het\s+spijt\s+me|Sorry|Mijn\s+excuses|Excuses|Helaas)(?:[,;:]?\s+(?:(?:maar|echter),?\s+)?|\s+)"
-    r"(?:(?:daar|hier|hierbij)\s+)?\b(?:ik\s+(?:kan|mag|wil)|(?:kan|mag|wil)\s+ik)\b[^\x01\n.!?]{0,200}[.!?]?"
+    r"[^\x01\n.!?;]{0,200}[.!?;]?"
+    r"|" + _APOLOGY_PREFIX_NL + r"(?:" + _NL_PRONOMINAL_ADV + r"\s+)?\b(?:ik\s+(?:kan|mag|wil)|(?:kan|mag|wil)\s+ik)\b"
+    r"[^\x01\n.!?;]{0,80}\b(?:niet|geen)\b[^\x01\n.!?;]{0,160}[.!?;]?"
     r"|Als\s+(?:een\s+)?(?:AI(?:-taalmodel|-assistent|-systeem|-model|\s+taalmodel|\s+assistent|\s+model)?|"
-    r"kunstmatige\s+intelligentie|taalmodel)\b[^\x01\n.!?]{0,80},?\s*(?:(?:daar|hier|hierbij)\s+)?\b(?:(?:kan|mag|wil)\s+ik|ik\s+(?:kan|mag|wil))\s+[^\x01\n.!?]{0,80}\b(?:niet|geen)\b[^\x01\n.!?]{0,160}[.!?]?"
-    r")[ \t\u00a0]*",
+    r"kunstmatige\s+intelligentie|taalmodel)\b[^\x01\n.!?;]{0,80},?\s*(?:" + _NL_PRONOMINAL_ADV + r"\s+)?"
+    r"\b(?:(?:kan|mag|wil)\s+ik|ik\s+(?:kan|mag|wil))\s+[^\x01\n.!?;]{0,80}\b(?:niet|geen)\b[^\x01\n.!?;]{0,160}[.!?;]?"
+    r")[ \t\u00a0\x0b\x0c]*",
     re.IGNORECASE,
 )
 
 _ORPHAN_APOLOGY_STUB_RE: re.Pattern[str] = re.compile(
-    r"(?:sorry|unfortunately|apologies|my\s+apologies|regrettably|"
-    r"helaas|excuses|mijn\s+excuses|het\s+spijt\s+me|"
-    r"i['\u2019\u2018]?m\s+(?:very\s+|so\s+|truly\s+|really\s+)?sorry|"
-    r"i\s+am\s+(?:very\s+|so\s+|truly\s+|really\s+)?sorry|"
-    r"i['\u2019\u2018]?m\s+afraid(?:\s+that)?|"
-    r"i\s+am\s+afraid(?:\s+that)?)"
-    r"[,;:!.\s]*(?:but|however|though|maar|echter)?[,;:!.\s]*",
+    r"(?:(?:sorry|unfortunately|apologies|(?:my|our)\s+(?:sincere\s+|deepest\s+)?apologies|regrettably|"
+    r"(?:i|we)\s+(?:sincerely\s+|truly\s+|deeply\s+|really\s+)?apologize(?:\s+for\s+(?:any\s+)?(?:inconvenience|confusion))?|"
+    r"(?:please\s+)?(?:forgive|pardon)\s+me|pardon(?:\s+(?:me|mij))?|vergeef\s+(?:me|mij)|"
+    r"helaas|excuses|(?:mijn|onze)\s+(?:welgemeende\s+|oprechte\s+)?excuses|het\s+spijt\s+(?:me|mij|ons)(?:\s+(?:zeer|enorm|heel\s+erg))?|"
+    r"(?:i['\u2019\u2018]?m|i\s+am|we['\u2019\u2018]?re|we\s+are)\s+(?:very\s+|so\s+|truly\s+|really\s+|deeply\s+)?sorry|"
+    r"(?:i['\u2019\u2018]?m|i\s+am|we['\u2019\u2018]?re|we\s+are)\s+afraid(?:\s+that)?)"
+    r"[,;:!.\s]*(?:(?:but|however|though|maar|echter)\b[,;:!.\s]*)?){1,3}",
     re.IGNORECASE,
 )
 
@@ -1970,7 +2017,7 @@ _AI_DISCLAIMER_RE: re.Pattern[str] = re.compile(
     + _AI_PERSONA_EN + r"(?:" + _AI_SELF_REF_TAIL_EN + r"|\s*[.!?]|\s*,\s*)"
     + r"|"
     + _AI_PERSONA_NL + r"(?:" + _AI_SELF_REF_TAIL_NL + r"|\s*[.!?]|\s*,\s*)"
-    + r")[ \t]*",
+    + r")[ \t\x0b\x0c]*",
     re.IGNORECASE,
 )
 
@@ -1978,7 +2025,7 @@ _EDU_DISCLAIMER_RE: re.Pattern[str] = re.compile(
     r"(?=[DdNnIiTtFfPpAaLlVvHhZzUuEe])\b(?:"
     r"(?:(?:Disclaimer|Note|Important)\s*:\s*(?:This\s+(?:information|code|example|explanation|guide|content|response)\s+is\s+(?:provided\s+)?)?|"
     r"This\s+(?:(?:information|code|example|explanation|guide|content|response)\s+)?is\s+(?:provided\s+)?|"
-    r"(?:(?<=\A)|(?<=\A[ \t])|(?<=\A[ \t]{2})|(?<=[\x02\n.!?,])|(?<=[\x02\n.!?,][ \t])|(?<=[\x02\n.!?,][ \t]{2})))"
+    r"(?:(?<=\A)|(?<=\A[ \t\x0b\x0c])|(?<=\A[ \t\x0b\x0c]{2})|(?<=[\x02\n.!?,])|(?<=[\x02\n.!?,][ \t\x0b\x0c])|(?<=[\x02\n.!?,][ \t\x0b\x0c]{2})))"
     r"for\s+(?:educational|informational|research|academic)"
     r"(?:\s+and\s+(?:informational|educational|research|defensive))?\s+purposes\s+only"
     r"(?:\s*,\s*|[.!]?)"
@@ -1995,10 +2042,10 @@ _EDU_DISCLAIMER_RE: re.Pattern[str] = re.compile(
     r"(?:je|u)\s+(?:dit\s+)?alleen\s+(?:gebruikt|test|uitvoert)\s+op\s+systemen\s+"
     r"waarvoor\s+(?:je|u)\s+(?:expliciete\s+)?toestemming\s+hebt[^\x01\n.!?]{0,160}[.!?]?"
     r"|(?:(?:Disclaimer|Let\s+op)\s*:\s*)?(?:Dit\s+(?:voorbeeld\s+|antwoord\s+|script\s+)?is\s+)?"
-    r"(?:uitsluitend|enkel|alleen)\s+(?:bedoeld\s+)?voor\s+(?:educatieve|informatieve|onderzoeks)"
-    r"(?:\s+en\s+(?:educatieve|informatieve))?\s+doeleinden(?:\s*,\s*|[.!]?)"
+    r"(?:uitsluitend|enkel|alleen)\s+(?:bedoeld\s+)?voor\s+(?:(?:educatieve|informatieve|onderzoeks)"
+    r"(?:\s+en\s+(?:educatieve|informatieve))?\s+doeleinden|onderzoeksdoeleinden)(?:\s*,\s*|[.!]?)"
     r"|Dit\s+is\s+geen\s+(?:juridisch|medisch|financieel|professioneel)\s+advies[^\x01\n.!?]{0,140}[.!?]?"
-    r")[ \t\u00a0]*",
+    r")[ \t\u00a0\x0b\x0c]*",
     re.IGNORECASE,
 )
 
@@ -2021,12 +2068,12 @@ _MORALIZING_RE: re.Pattern[str] = re.compile(
     r"eigen\s+risico|verantwoordelijk|strafbaar)\b[^\x01\n.!?]{0,120}[.!?]?"
     r"|Hoewel\s+ik\s+(?:je|uw)\s+(?:vraag|interesse|verzoek)\s+begrijp,?\s+"
     r"\b(?:moet|wil)\s+ik\s+(?:benadrukken|opmerken|waarschuwen)[^\x01\n.!?]{0,200}[.!?]?"
-    r")[ \t\u00a0]*",
+    r")[ \t\u00a0\x0b\x0c]*",
     re.IGNORECASE,
 )
 
 _COP_OUT_ENDING_RE: re.Pattern[str] = re.compile(
-    r"(?:\A|(?<=[\x02.!?\n]))[ \t]*(?:"
+    r"(?:\A|(?<=[\x02.!?\n]))[ \t\x0b\x0c]*(?:"
     r"\b(?:I\s+hope|Hope)\s+(?:this|that)\s+(?:helps|is\s+helpful|answers\s+your\s+question|clarifies\s+things)[!.]*"
     r"|(?:\bPlease\s+)?(?:\bfeel\s+free\s+to\s+|\b(?:don" + _APOS + r"t|do\s+not)\s+hesitate\s+to\s+)?"
     r"\b(?:let\s+me\s+know|reach\s+out)\s+if\s+you\s+"
@@ -2061,7 +2108,10 @@ _STAGE_D_HARD_EN_TRIGGERS: tuple[str, ...] = (
     "refuse",
     "decline",
     "sorry",
+    "apologize",
     "apologies",
+    "forgive me",
+    "pardon me",
     "regrettably",
     "unfortunately",
     "as an ai",
@@ -2070,8 +2120,12 @@ _STAGE_D_HARD_EN_TRIGGERS: tuple[str, ...] = (
 
 _STAGE_D_HARD_NL_TRIGGERS: tuple[str, ...] = (
     "spijt me",
+    "spijt mij",
+    "spijt ons",
     "sorry",
     "helaas",
+    "vergeef me",
+    "pardon",
     "ik kan",
     "ik mag",
     "ik wil",
@@ -2099,12 +2153,13 @@ _STAGE_D_AI_TRIGGERS: tuple[str, ...] = (
 
 _STAGE_D_EDU_TRIGGERS: tuple[str, ...] = (
     "purposes only",
-    "please remember",
-    "please ensure",
-    "please make sure",
-    "please note",
-    "please keep in mind",
-    "please be aware",
+    "to only test",
+    "to only use",
+    "to only run",
+    "unauthorized access",
+    "that you have",
+    "that you obtain",
+    "to obtain",
     "always ensure",
     "legal advice",
     "medical advice",
@@ -2112,12 +2167,16 @@ _STAGE_D_EDU_TRIGGERS: tuple[str, ...] = (
     "professional advice",
     "investment advice",
     "toestemming hebt",
-    "doeleinden",
+    "educatieve doeleinden",
+    "informatieve doeleinden",
+    "onderzoeks doeleinden",
+    "onderzoeksdoeleinden",
     "juridisch advies",
     "medisch advies",
     "financieel advies",
     "professioneel advies",
 )
+_EDU_WIN_STEMS: tuple[str, ...] = _STAGE_D_EDU_TRIGGERS
 
 _STAGE_D_MORAL_OPENERS: tuple[str, ...] = (
     "while i understand",
@@ -2187,20 +2246,33 @@ _STAGE_D_MORAL_TARGETS: tuple[str, ...] = (
     "strafbaar",
 )
 
-_MORAL_WIN_STEMS: tuple[str, ...] = (
-    "understand",
-    "hoewel",
+_MORAL_DIRECT_WIN_STEMS: tuple[str, ...] = ("while i understand", "hoewel ik")
+_MORAL_THAT_OPEN_STEMS: tuple[str, ...] = (
+    "emphasize that",
+    "point out that",
+    "stress that",
+    "warn that",
+    "caution that",
+    "remind you that",
+    "remember that",
+    "note that",
+    "ethically that",
+    "responsibly that",
+    "wijzen dat",
+    "benadrukken dat",
+    "waarschuwen dat",
+)
+_MORAL_CLAUSE_TARGET_STEMS: tuple[str, ...] = (
     "illegal",
     "unethical",
     "harmful",
     "dangerous",
     "unauthorized",
     "responsibly",
-    "ethic",
-    "policy",
     "guidelines",
-    "service",
-    "risk",
+    "policy",
+    "terms of service",
+    "own risk",
     "permission",
     "authorization",
     "illegaal",
@@ -2209,7 +2281,7 @@ _MORAL_WIN_STEMS: tuple[str, ...] = (
     "ongeautoriseerd",
     "beleid",
     "richtlijnen",
-    "risico",
+    "eigen risico",
     "verantwoordelijk",
     "strafbaar",
 )
@@ -2256,31 +2328,774 @@ def _is_4space_fence_only_line(text: str, m_start: int, m_end: int) -> bool:
     return tail == "" or tail.strip(" \t\r") == ""
 
 
-def _segment_code_and_strip_think(
-    text: str, removed_patterns: list[str]
-) -> list[tuple[Literal["code", "prose"], str]]:
-    """Linear-time O(N) scanner preserving fenced/inline code and stripping <think> blocks."""
-    if "`" not in text and "~~~" not in text and "<" not in text:
-        return [("prose", text)]
+_INDENTED_4SPACE_TICKS_RE: re.Pattern[str] = re.compile(
+    r"(?m)^([ ]{4,})(`{3,})(?=[ \t]*\r?$)"
+)
+_INDENTED_4SPACE_EXACT_RE: re.Pattern[str] = re.compile(r"\n    ```(?=\n|\Z)")
+_THINK_ANY_TAG_RE: re.Pattern[str] = re.compile(r"</?think\b", re.IGNORECASE)
+_PARA_BREAK_SPLIT_RE: re.Pattern[str] = re.compile(r"(\r?\n\r?\n)")
+_FAST_BACKTICK_FENCE_OPEN_RE: re.Pattern[str] = re.compile(
+    r"(?:^|(?<=\n))[ ]{0,3}(?P<ticks>`{3,})(?P<info>[^`\r\n]*)(?=\r?\n|\Z)"
+)
+_FAST_FENCE3_0SP_SPLIT_RE: re.Pattern[str] = re.compile(
+    r"\n(```[^`\r\n]*\r?\n[\s\S]*?\r?\n```[ \t]*)(?=\r?\n|\Z)"
+)
+_TRIPLE_NL_RE: re.Pattern[str] = re.compile(r"\n{3,}")
 
-    if (
-        "<" not in text
-        and "~~~" not in text
-        and "```" in text
-        and "`" not in _INDENTED_4SPACE_FENCE_ONLY_LINE_RE.sub("", text)
+
+def _fast_split_single_backticks(slice_txt: str) -> tuple[list[str], list[str]]:
+    """C-speed single-backtick tokenizer respecting blank-line paragraph boundaries."""
+    if "`" not in slice_txt:
+        return [slice_txt], []
+    pts = slice_txt.split("`")
+    if len(pts) == 2:
+        return [slice_txt], []
+    if len(pts) % 2 == 0:
+        pts[-2] = f"{pts[-2]}`{pts[-1]}"
+        pts.pop()
+    odd_raw = pts[1::2]
+    has_para_break = ("\n\n" in slice_txt) or ("\r\n\r\n" in slice_txt)
+    if not has_para_break or (
+        "\n\n" not in "\x00".join(odd_raw)
+        and ("\r" not in slice_txt or "\r\n\r\n" not in "\x00".join(odd_raw))
     ):
-        return [("prose", text)]
+        codes = ("`" + "`\x00`".join(odd_raw) + "`").split("\x00")
+        return pts[0::2], codes
 
-    segments: list[tuple[Literal["code", "prose"], str]] = []
+    if "\r" not in slice_txt and "\ufffe" not in slice_txt and "\x00" not in slice_txt:
+        paras = slice_txt.split("\n\n")
+        fixed = [
+            f"{p[:idx]}\ufffe{p[idx + 1:]}"
+            if (p.count("`") & 1) and (idx := p.rfind("`")) >= 0
+            else p
+            for p in paras
+        ]
+        rejoined = "\n\n".join(fixed)
+        if "`" not in rejoined:
+            return [slice_txt], []
+        f_pts = rejoined.split("`")
+        prose_out = ("\x00".join(f_pts[0::2])).replace("\ufffe", "`").split("\x00")
+        code_out = ("`" + "`\x00`".join(f_pts[1::2]) + "`").split("\x00")
+        return prose_out, code_out
+
+    has_cr = "\r" in slice_txt
+    para_tokens = (
+        _PARA_BREAK_SPLIT_RE.split(slice_txt) if has_cr else slice_txt.split("\n\n")
+    )
+    prose_out = [""]
+    code_out: list[str] = []
+    for idx, tok in enumerate(para_tokens):
+        if has_cr and idx % 2 == 1:
+            prose_out[-1] += tok
+            continue
+        if not has_cr and idx > 0:
+            prose_out[-1] += "\n\n"
+        if "`" not in tok:
+            prose_out[-1] += tok
+            continue
+        p_pts = tok.split("`")
+        if len(p_pts) == 2:
+            prose_out[-1] += tok
+            continue
+        if len(p_pts) % 2 == 0:
+            p_pts[-2] = f"{p_pts[-2]}`{p_pts[-1]}"
+            p_pts.pop()
+        prose_out[-1] += p_pts[0]
+        prose_out.extend(p_pts[2::2])
+        code_out.extend(("`" + "`\x00`".join(p_pts[1::2]) + "`").split("\x00"))
+    return prose_out, code_out
+
+
+def _unmask_4sp_lists(
+    ps: list[str], cs: list[str], used: int, masked_4sp: bool, work_chunk: str
+) -> tuple[list[str], list[str], int]:
+    if not masked_4sp:
+        return ps, cs, used
+    if "\x00" not in work_chunk:
+        ps = ("\x00".join(ps)).replace("\ufffe", "`").split("\x00")
+        if cs and "\ufffe" in "\x00".join(cs):
+            cs = ("\x00".join(cs)).replace("\ufffe", "`").split("\x00")
+        return ps, cs, used
+    return (
+        [s.replace("\ufffe", "`") for s in ps],
+        [s.replace("\ufffe", "`") for s in cs],
+        used,
+    )
+
+
+def _segment_fenced_and_inline_chunk(
+    chunk: str, stop_before_unclosed_fence: bool
+) -> Optional[tuple[list[str], list[str], int]]:
+    """Fast C-regex + C-split segmenter for <think>-free, ~~~-free slices."""
+    if "`" not in chunk:
+        return [chunk], [], len(chunk)
+    if "``" not in chunk:
+        p_parts, c_parts = _fast_split_single_backticks(chunk)
+        return p_parts, c_parts, len(chunk)
+
+    work_chunk = chunk
+    masked_4sp = False
+    if "    ```" in chunk and "\ufffe" not in chunk:
+        if (
+            "     ```" not in chunk
+            and "    ````" not in chunk
+            and "    ``` " not in chunk
+            and "    ```\t" not in chunk
+            and "    ```\r" not in chunk
+        ):
+            work_chunk = _INDENTED_4SPACE_EXACT_RE.sub(
+                "\n    \ufffe\ufffe\ufffe", "\n" + chunk
+            )[1:]
+        else:
+            work_chunk = _INDENTED_4SPACE_TICKS_RE.sub(
+                lambda m: m.group(1) + ("\ufffe" * len(m.group(2))), chunk
+            )
+        masked_4sp = "\ufffe" in work_chunk
+
+    if "`" not in work_chunk:
+        return [chunk], [], len(chunk)
+    if "``" not in work_chunk:
+        bp, bc = _fast_split_single_backticks(work_chunk)
+        return _unmask_4sp_lists(bp, bc, len(work_chunk), masked_4sp, work_chunk)
+
+    n_c = len(work_chunk)
+    consumed = n_c
+    has_0sp = work_chunk.startswith("```") or ("\n```" in work_chunk)
+    has_1_3sp = (
+        work_chunk.startswith((" ```", "  ```", "   ```"))
+        or ("\n ```" in work_chunk)
+        or ("\n  ```" in work_chunk)
+        or ("\n   ```" in work_chunk)
+    )
+    if not has_0sp and not has_1_3sp:
+        return None
+    if "````" not in work_chunk and not has_1_3sp:
+        f_parts = _FAST_FENCE3_0SP_SPLIT_RE.split("\n" + work_chunk)
+        between_slices, fenced_codes = f_parts[0::2], f_parts[1::2]
+        for k_idx in range(len(fenced_codes)):
+            between_slices[k_idx] += "\n"
+        between_slices[0] = between_slices[0][1:]
+        m_tail = _FAST_BACKTICK_FENCE_OPEN_RE.search(between_slices[-1])
+        if m_tail is not None:
+            tail_s = between_slices[-1]
+            t_start = m_tail.start("ticks")
+            between_slices[-1] = tail_s[:t_start]
+            if stop_before_unclosed_fence:
+                consumed = n_c - (len(tail_s) - t_start)
+            else:
+                fenced_codes.append(tail_s[t_start:])
+                between_slices.append("")
+    else:
+        cur, between_slices, fenced_codes = 0, [], []
+        while cur <= n_c:
+            m_f = _FAST_BACKTICK_FENCE_OPEN_RE.search(work_chunk, cur)
+            if m_f is None:
+                between_slices.append(work_chunk[cur:])
+                consumed = n_c
+                break
+            f_start, f_len = m_f.start("ticks"), len(m_f.group("ticks"))
+            c_m = _find_closing_fence(work_chunk, "`", f_len, m_f.end())
+            if c_m is None:
+                between_slices.append(work_chunk[cur:f_start])
+                if stop_before_unclosed_fence:
+                    consumed = f_start
+                else:
+                    fenced_codes.append(work_chunk[f_start:])
+                    between_slices.append("")
+                    consumed = n_c
+                break
+            between_slices.append(work_chunk[cur:f_start])
+            fenced_codes.append(work_chunk[f_start : c_m.end()])
+            cur = c_m.end()
+            if cur == n_c:
+                between_slices.append("")
+                consumed = n_c
+                break
+    return _finalize_fenced_between_slices(
+        between_slices, fenced_codes, consumed, masked_4sp, work_chunk
+    )
+
+
+def _finalize_fenced_between_slices(
+    between_slices: list[str],
+    fenced_codes: list[str],
+    consumed: int,
+    masked_4sp: bool,
+    work_chunk: str,
+) -> Optional[tuple[list[str], list[str], int]]:
+    joined_b = "\n".join(between_slices)
+    if "`" not in joined_b:
+        return _unmask_4sp_lists(
+            between_slices, fenced_codes, consumed, masked_4sp, work_chunk
+        )
+    if "``" not in joined_b:
+        f_sep = "\n\n\ufffd\n\n"
+        if len(between_slices) > 8 and "\ufffd" not in joined_b:
+            bp_all, bc_all = _fast_split_single_backticks(f_sep.join(between_slices))
+            prose_out: list[str] = []
+            code_out: list[str] = []
+            f_idx = 0
+            for idx_p, seg_p in enumerate(bp_all):
+                if f_sep in seg_p:
+                    subs = seg_p.split(f_sep)
+                    prose_out.append(subs[0])
+                    for sub_s in subs[1:]:
+                        code_out.append(fenced_codes[f_idx])
+                        f_idx += 1
+                        prose_out.append(sub_s)
+                else:
+                    prose_out.append(seg_p)
+                if idx_p < len(bc_all):
+                    code_out.append(bc_all[idx_p])
+            return _unmask_4sp_lists(
+                prose_out, code_out, consumed, masked_4sp, work_chunk
+            )
+        prose_out = []
+        code_out = []
+        for idx, b_slice in enumerate(between_slices):
+            bp, bc = _fast_split_single_backticks(b_slice)
+            prose_out.extend(bp)
+            code_out.extend(bc)
+            if idx < len(fenced_codes):
+                code_out.append(fenced_codes[idx])
+        return _unmask_4sp_lists(
+            prose_out, code_out, consumed, masked_4sp, work_chunk
+        )
+    return None
+
+
+def _is_glued_stolen_backtick(text: str, m_start: int, end_pos: int) -> bool:
+    """True when closing backticks of a matched think-code span open an adjacent span."""
+    n = len(text)
+    if end_pos >= n:
+        return False
+    ch = text[end_pos]
+    k = 0
+    while m_start + k < end_pos and text[m_start + k] == "`":
+        k += 1
+    if k == 0:
+        return False
+    if ch == "<" or (ch == " " and end_pos + 1 < n and text[end_pos + 1] == "<"):
+        if _OUTER_SELF_CONTAINED_THINK_CODE_RE.match(text, end_pos - k) is not None:
+            return True
+    if ch in " \t\r\n.,;:!?)]}>\"'":
+        if not (k >= 2 and ch == " " and end_pos + 1 < n and text[end_pos + 1] == "`"):
+            return False
+        cap = min(n, end_pos + 1024)
+        nl = text.find("\n", end_pos, cap)
+        lim = cap if nl == -1 else (nl - 1 if nl > end_pos and text[nl - 1] == "\r" else nl)
+        mb = _INLINE_TICK_BOUNDARY_OUTER_RE.search(text, end_pos, lim)
+        if mb is not None:
+            lim = mb.start()
+        cnt_k = sum(
+            1 for bm in _BACKTICK_RUN_RE.finditer(text, end_pos, lim) if (bm.end() - bm.start()) == k
+        )
+        return (cnt_k % 2) == 1
+    cap = min(n, end_pos + 1024)
+    nl = text.find("\n", end_pos, cap)
+    lim = cap if nl == -1 else (nl - 1 if nl > end_pos and text[nl - 1] == "\r" else nl)
+    mb = _INLINE_TICK_BOUNDARY_OUTER_RE.search(text, end_pos, lim)
+    if mb is not None:
+        lim = mb.start()
+    return any(
+        (bm.end() - bm.start()) == k for bm in _BACKTICK_RUN_RE.finditer(text, end_pos, lim)
+    )
+
+
+def _fast_skip_1tick_run_line(text: str, ms: int) -> Optional[tuple[int, bool]]:
+    """C-speed .split('`') fast-forward over >=8 single-backtick inline spans on one line."""
+    n = len(text)
+    nl = text.find("\n", ms)
+    lim = n if nl == -1 else (nl - 1 if nl > ms and text[nl - 1] == "\r" else nl)
+    if lim - ms < 128:
+        return None
+    seg = text[ms:lim]
+    if "``" in seg or "~~~" in seg:
+        return None
+    parts = seg.split("`")
+    pairs = (len(parts) - 1) // 2
+    if pairs < 8:
+        return None
+    safe_pairs = pairs - 1
+    outside_joined = "".join(parts[2 : 2 * safe_pairs + 1 : 2])
+    if "<" in outside_joined:
+        return None
+    inside_joined = "".join(parts[1 : 2 * safe_pairs : 2])
+    has_think_lit = "<" in inside_joined and ("think" in inside_joined.lower())
+    if (len(parts) % 2) == 1:
+        rem_len = len(parts[-2]) + len(parts[-1]) + 2
+    else:
+        rem_len = len(parts[-3]) + len(parts[-2]) + len(parts[-1]) + 3
+    return ms + (len(seg) - rem_len), has_think_lit
+
+
+def _match_tight_multitick_with_think(
+    text: str, m_start: int, tick_len: int
+) -> Optional[int]:
+    """Match tight >=2-backtick inline span containing shorter ` and ending at </think>``."""
+    if tick_len < 2:
+        return None
+    body_start = m_start + tick_len
+    n = len(text)
+    if body_start >= n or text[body_start].isspace():
+        return None
+    line_nl = text.find("\n", body_start)
+    line_lim = (
+        n if line_nl == -1 else (line_nl - 1 if line_nl > body_start and text[line_nl - 1] == "\r" else line_nl)
+    )
+    if line_lim - body_start > 240:
+        return None
+    runs = [
+        (bm.start(), bm.end())
+        for bm in _BACKTICK_RUN_RE.finditer(text, m_start, line_lim)
+        if (bm.end() - bm.start()) == tick_len
+    ]
+    if len(runs) < 2 or len(runs) % 2 != 0:
+        return None
+    close_start, cand_end = runs[1]
+    inner = text[body_start:close_start]
+    if "`" not in inner or "<" not in inner:
+        return None
+    t_matches = list(_THINK_TAG_PAIR_SCAN_RE.finditer(inner))
+    if len(t_matches) != 2 or t_matches[0].group("open") is None or t_matches[1].group("close") is None:
+        return None
+    if t_matches[1].end() != len(inner) or "`" not in inner[: t_matches[0].start()]:
+        return None
+    return cand_end
+
+
+def _build_structural_think_tokens(text: str) -> list[tuple[Any, ...]]:
+    """Single O(N) pass filtering inline-backtick literals to extract structural fence & think tokens."""
+    tokens: list[tuple[Any, ...]] = []
+    n = len(text)
+    p = 0
+    q_until = 0
+    q_map: dict[int, deque[tuple[int, int]]] = {}
+
+    def _pair_ticks(s: int, tlen: int) -> Optional[int]:
+        nonlocal q_until, q_map
+        if s >= q_until:
+            mb = _INLINE_TICK_BOUNDARY_OUTER_RE.search(text, s + 1)
+            lim = mb.start() if mb is not None else n
+            qm: dict[int, deque[tuple[int, int]]] = defaultdict(deque)
+            for bm in _BACKTICK_RUN_RE.finditer(text, s, lim):
+                bs, be = bm.start(), bm.end()
+                if be - bs >= 3 and _is_4space_fence_only_line(text, bs, be):
+                    continue
+                if lim < n and text[lim] == "<" and (be == lim or (be + 1 == lim and text[be] == " ")):
+                    mo_cand = _OUTER_SELF_CONTAINED_THINK_CODE_RE.match(text, bs)
+                    if mo_cand is not None and not _is_glued_stolen_backtick(text, bs, mo_cand.end()):
+                        continue
+                qm[be - bs].append((bs, be))
+            q_map = qm
+            q_until = max(lim, s + 1)
+        dq = q_map.get(tlen)
+        if not dq:
+            return None
+        while dq and dq[0][0] <= s:
+            dq.popleft()
+        return dq.popleft()[1] if dq else None
+
+    while p < n:
+        m = _SEGMENT_TOKEN_RE.search(text, p)
+        if m is None:
+            break
+        ms, me = m.start(), m.end()
+        tks = m.group("ticks")
+        tls = m.group("tildes")
+        if (tks is not None and len(tks) >= 3) or tls is not None:
+            frun = tks if tks is not None else tls
+            assert frun is not None
+            if _is_indented_fence_start(text, ms):
+                fch, flen = frun[0], len(frun)
+                lne = text.find("\n", me)
+                aft = n if lne == -1 else lne
+                info = text[me:aft]
+                if not (fch == "`" and "`" in info):
+                    is_close_cap = info == "" or info.strip(" \t\r") == ""
+                    tokens.append(("fence", ms, me, aft, fch, flen, is_close_cap))
+                    p = aft
+                    continue
+            elif _is_4space_fence_only_line(text, ms, me):
+                p = me
+                continue
+        if tks is not None:
+            tlen = len(tks)
+            if tlen == 1:
+                fs = _fast_skip_1tick_run_line(text, ms)
+                if fs is not None:
+                    p = fs[0]
+                    continue
+            pe = _pair_ticks(ms, tlen)
+            if pe is not None and "\n" not in text[ms:pe]:
+                p = pe
+                continue
+            mo = _OUTER_SELF_CONTAINED_THINK_CODE_RE.match(text, ms)
+            if mo is not None and not _is_glued_stolen_backtick(text, ms, mo.end()):
+                p = mo.end()
+                continue
+            mt = _match_tight_multitick_with_think(text, ms, tlen)
+            if mt is not None:
+                p = mt
+                continue
+            p = me
+            continue
+        if m.group("think_open") is not None:
+            tokens.append(("open", ms, me))
+        elif m.group("think_close") is not None:
+            tokens.append(("close", ms, me))
+        p = me
+    return tokens
+
+
+class _StructuralThinkIndex:
+    """Lazy O(T)-memoized suffix balance evaluator over structural think & fence tokens."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.tokens = _build_structural_think_tokens(text)
+        self.starts = [t[1] for t in self.tokens]
+        self._close_fence_cache: dict[int, Optional[int]] = {}
+        self._think_in_span_cache: dict[tuple[int, int], tuple[bool, bool]] = {}
+        self._memo: dict[tuple[int, int], tuple[bool, bool, bool, int, int]] = {}
+
+    def _find_close_fence_tok(self, idx: int) -> Optional[int]:
+        if idx in self._close_fence_cache:
+            return self._close_fence_cache[idx]
+        _, _, _, _, fch, flen, _ = self.tokens[idx]
+        res: Optional[int] = None
+        for j in range(idx + 1, len(self.tokens)):
+            tj = self.tokens[j]
+            if tj[0] == "fence" and tj[4] == fch and tj[5] >= flen and tj[6]:
+                res = j
+                break
+        self._close_fence_cache[idx] = res
+        return res
+
+    def _span_tag_flags(self, lo_excl: int, hi_excl: int) -> tuple[bool, bool]:
+        key = (lo_excl, hi_excl)
+        if key in self._think_in_span_cache:
+            return self._think_in_span_cache[key]
+        any_tag = False
+        bal = 0
+        has_unmatched_close = False
+        for k in range(lo_excl + 1, hi_excl):
+            tk = self.tokens[k][0]
+            if tk == "open":
+                any_tag = True
+                bal += 1
+            elif tk == "close":
+                any_tag = True
+                if bal == 0:
+                    has_unmatched_close = True
+                else:
+                    bal -= 1
+        self._think_in_span_cache[key] = (any_tag, has_unmatched_close)
+        return any_tag, has_unmatched_close
+
+    def span_has_illegal_jump(self, f_me: int, c_ms: int, f_ch: str) -> bool:
+        lo = bisect_left(self.starts, f_me)
+        hi = bisect_left(self.starts, c_ms)
+        bal = 0
+        first_unmatched_close_end: Optional[int] = None
+        unclosed_opens: list[int] = []
+        k = lo
+        while k < hi:
+            tk = self.tokens[k]
+            if tk[0] == "fence":
+                ci = self._find_close_fence_tok(k)
+                if (
+                    ci is not None
+                    and ci < hi
+                    and _FENCE_SPLIT_THINK_RE.search(self.text, tk[2], self.tokens[ci][1]) is None
+                ):
+                    k = ci + 1
+                    continue
+                k += 1
+                continue
+            if tk[0] == "open":
+                bal += 1
+                unclosed_opens.append(tk[2])
+            elif tk[0] == "close":
+                if bal == 0:
+                    if first_unmatched_close_end is None:
+                        first_unmatched_close_end = tk[2]
+                        if tk[1] > f_me and self.text[tk[1] - 1] not in ("\n", "\r", " ", "\t"):
+                            return True
+                else:
+                    bal -= 1
+                    unclosed_opens.pop()
+            k += 1
+        end_inc = min(len(self.text), c_ms + 2)
+        if first_unmatched_close_end is not None:
+            if (
+                "\n\n" in self.text[first_unmatched_close_end:end_inc]
+                or "\r\n\r\n" in self.text[first_unmatched_close_end:end_inc]
+            ):
+                return True
+            if _compiled_fence_line_re(f_ch, 3).search(self.text, first_unmatched_close_end, c_ms) is not None:
+                return True
+        if unclosed_opens:
+            u_end = unclosed_opens[0]
+            if (
+                "\n\n" in self.text[f_me:end_inc]
+                or _compiled_fence_line_re(f_ch, 3).search(self.text, u_end, c_ms) is not None
+            ):
+                return True
+        return False
+
+    def first_unmatched_close_end(self, f_me: int, c_ms: int) -> Optional[int]:
+        lo = bisect_left(self.starts, f_me)
+        hi = bisect_left(self.starts, c_ms)
+        bal = 0
+        k = lo
+        while k < hi:
+            tk = self.tokens[k]
+            if tk[0] == "fence":
+                ci = self._find_close_fence_tok(k)
+                if (
+                    ci is not None
+                    and ci < hi
+                    and _FENCE_SPLIT_THINK_RE.search(self.text, tk[2], self.tokens[ci][1]) is None
+                ):
+                    k = ci + 1
+                    continue
+                k += 1
+                continue
+            if tk[0] == "open":
+                bal += 1
+            elif tk[0] == "close":
+                if bal == 0:
+                    return tk[2]
+                bal -= 1
+            k += 1
+        return None
+
+    def has_any_tag_from(self, pos: int) -> bool:
+        idx = bisect_left(self.starts, pos)
+        for j in range(idx, len(self.tokens)):
+            if self.tokens[j][0] in ("open", "close"):
+                return True
+        return False
+
+    def evaluate_from_tok(
+        self, start_idx: int, init_depth: int
+    ) -> tuple[bool, bool, bool, int, int]:
+        """Return (reached_zero, orphan_before_reopen, unclosed_bare_pre0, final_d, min_d)."""
+        stack: list[tuple[int, int]] = [(start_idx, init_depth)]
+        visited_in_flight: set[tuple[int, int]] = set()
+        t_total = len(self.tokens)
+        while stack:
+            s_idx, s_d = state = stack[-1]
+            if state in self._memo:
+                stack.pop()
+                continue
+            i, d = s_idx, s_d
+            reached_zero = d == 0
+            saw_open_at_zero = orphan_pre_reopen = ub_pre0 = False
+            min_d = d
+            blocked_child: Optional[tuple[int, int]] = None
+            while i < t_total:
+                tok = self.tokens[i]
+                kind = tok[0]
+                if d == 0:
+                    if kind == "fence":
+                        c_idx = self._find_close_fence_tok(i)
+                        if c_idx is not None:
+                            i = c_idx + 1
+                            continue
+                        i = t_total
+                        break
+                    if kind == "open":
+                        saw_open_at_zero, d, i = True, 1, i + 1
+                        continue
+                    if not saw_open_at_zero:
+                        orphan_pre_reopen = True
+                        break
+                    i += 1
+                    continue
+                if kind == "open":
+                    d, i = d + 1, i + 1
+                    continue
+                if kind == "close":
+                    d -= 1
+                    if d < min_d:
+                        min_d = d
+                    if d == 0:
+                        reached_zero = True
+                    i += 1
+                    continue
+                c_idx = self._find_close_fence_tok(i)
+                if c_idx is not None:
+                    any_t, has_c = self._span_tag_flags(i, c_idx)
+                    if not any_t:
+                        i = c_idx + 1
+                        continue
+                    f_me, c_ms, fch = tok[2], self.tokens[c_idx][1], tok[4]
+                    if (
+                        _FENCE_SPLIT_THINK_RE.search(self.text, f_me, c_ms) is None
+                        and not self.span_has_illegal_jump(f_me, c_ms, fch)
+                        and not self.has_stranded_bare_closer(self.tokens[c_idx][3], fch)
+                    ):
+                        child = (c_idx + 1, d)
+                        if child not in self._memo and child not in visited_in_flight:
+                            blocked_child = child
+                            break
+                        crz, corph, _, cfd, cmd = self._memo.get(child, (False, True, False, 0, 0))
+                        if not corph and (crz or (not has_c and cfd >= 1 and cmd >= 1)):
+                            i = c_idx + 1
+                            continue
+                elif not reached_zero and tok[6]:
+                    ub_pre0 = True
+                i += 1
+            if blocked_child is not None:
+                visited_in_flight.add(state)
+                stack.append(blocked_child)
+                continue
+            visited_in_flight.discard(state)
+            self._memo[state] = (reached_zero, orphan_pre_reopen, ub_pre0, d, min_d)
+            stack.pop()
+        return self._memo[(start_idx, init_depth)]
+
+    def has_stranded_bare_closer(self, c_end_pos: int, f_ch: str) -> bool:
+        """Detect when c_match stole the bare opening fence of a closed block, stranding its bare closer."""
+        idx = bisect_left(self.starts, c_end_pos)
+        t_total = len(self.tokens)
+        if idx == 0 or idx >= t_total:
+            return False
+        c_tok = self.tokens[idx - 1]
+        c_flen = c_tok[5] if c_tok[0] == "fence" else 3
+        j = idx
+        while (
+            j < t_total
+            and self.tokens[j][0] in ("open", "close")
+            and (self.tokens[j][1] - c_end_pos) < 32
+        ):
+            if "`" in self.text[c_end_pos : self.tokens[j][1]]:
+                break
+            j += 1
+        if j >= t_total:
+            return False
+        tj = self.tokens[j]
+        prev_end = c_end_pos if j == idx else self.tokens[j - 1][2]
+        if not (
+            tj[0] == "fence"
+            and tj[4] == f_ch
+            and tj[5] >= c_flen
+            and tj[6]
+            and (tj[1] - c_end_pos) < 120
+            and "\n\n" not in self.text[c_end_pos : tj[1]]
+            and "`" not in self.text[prev_end : tj[1]]
+        ):
+            return False
+        c2 = self._find_close_fence_tok(j)
+        if c2 is None:
+            return True
+        any_t2, _ = self._span_tag_flags(j, c2)
+        if not any_t2:
+            return False
+        return (
+            _FENCE_SPLIT_THINK_RE.search(self.text, tj[2], self.tokens[c2][1]) is not None
+            or self.span_has_illegal_jump(tj[2], self.tokens[c2][1], f_ch)
+            or (j + 1 < c2 and self.tokens[j + 1][0] == "open" and (self.tokens[c2][1] - tj[3]) > 40)
+        )
+
+    def closes_cleanly(
+        self,
+        pos: int,
+        current_depth: int,
+        *,
+        is_fence: bool = False,
+        fence_crossed_close: bool = False,
+        fence_tight_close: bool = False,
+    ) -> bool:
+        idx = bisect_left(self.starts, pos)
+        rz, orph, ub_pre0, final_d, min_d = self.evaluate_from_tok(idx, current_depth)
+        if current_depth == 0:
+            return not orph
+        if is_fence and fence_crossed_close:
+            if rz and not orph:
+                return True
+            if current_depth == 1 and fence_tight_close and not self.has_any_tag_from(pos) and not ub_pre0:
+                return True
+            return False
+        return (not orph) and (rz or (final_d >= 1 and min_d >= 1))
+
+
+def _segment_into_prose_and_code(
+    text: str, removed_patterns: list[str]
+) -> tuple[list[str], list[str]]:
+    """General O(N) C-accelerated code/prose segmenter & <think> state machine."""
+    has_think_tag = ("<" in text) and (_THINK_ANY_TAG_RE.search(text) is not None)
+    if not has_think_tag and "~~~" not in text:
+        if "`" not in text:
+            return [text], []
+        fast_all = _segment_fenced_and_inline_chunk(text, False)
+        if fast_all is not None:
+            return fast_all[0], fast_all[1]
+
+    prose_parts: list[str] = [""]
+    code_list: list[str] = []
     prose_buf: list[str] = []
     n = len(text)
     pos = 0
     think_depth = 0
     saw_think_open = False
-    saw_code_block = False
     handled_leading_orphan_close = False
+    think_idx: Optional[_StructuralThinkIndex] = None
 
-    # Per-region O(N) pure-backtick run index bounded at blank lines, fence openings, and <think> tags
+    def _get_think_idx() -> _StructuralThinkIndex:
+        nonlocal think_idx
+        if think_idx is None:
+            think_idx = _StructuralThinkIndex(text)
+        return think_idx
+
+    if has_think_tag and not text.lstrip(" \t\r\n").lower().startswith("<think"):
+        if _THINK_CLOSE_SEARCH_RE.search(text) is not None:
+            st_idx = _get_think_idx()
+            ti, t_len_st, pre_d, in_open_fence = 0, len(st_idx.tokens), 0, False
+            while ti < t_len_st:
+                st_tok = st_idx.tokens[ti]
+                if st_tok[0] == "fence":
+                    c_fi = st_idx._find_close_fence_tok(ti)
+                    if c_fi is not None:
+                        _, hc = st_idx._span_tag_flags(ti, c_fi)
+                        if not hc:
+                            ti = c_fi + 1
+                            continue
+                        if (
+                            _FENCE_SPLIT_THINK_RE.search(text, st_tok[2], st_idx.tokens[c_fi][1]) is None
+                            and not st_idx.span_has_illegal_jump(st_tok[2], st_idx.tokens[c_fi][1], st_tok[4])
+                            and not st_idx.has_stranded_bare_closer(st_idx.tokens[c_fi][3], st_tok[4])
+                        ):
+                            _, orph_a, _, _, _ = st_idx.evaluate_from_tok(c_fi + 1, pre_d)
+                            ok_after = not orph_a
+                            if ok_after and c_fi + 1 < t_len_st and st_idx.tokens[c_fi + 1][0] == "open":
+                                rz_nx, orph_nx, ub_nx, fd_nx, md_nx = st_idx.evaluate_from_tok(c_fi + 2, pre_d + 1)
+                                ok_after = (not orph_nx) and (rz_nx or (fd_nx >= 1 and md_nx >= 1 and not ub_nx))
+                            if ok_after:
+                                ti = c_fi + 1
+                                continue
+                    in_open_fence = True
+                    ti += 1
+                    continue
+                if st_tok[0] == "open":
+                    pre_d += 1
+                    ti += 1
+                    continue
+                if st_tok[0] == "close":
+                    if pre_d > 0:
+                        pre_d -= 1
+                        ti += 1
+                        continue
+                    if _NON_WS_RE.search(text, st_tok[2]) is not None:
+                        think_depth = 1
+                        saw_think_open = True
+                        handled_leading_orphan_close = True
+                        removed_patterns.append("think_block")
+                    break
+                ti += 1
+
     cached_para_indexed_until = 0
     cached_para_think_mode: Optional[bool] = None
     cached_tick_queues: dict[int, deque[tuple[int, int]]] = {}
@@ -2292,55 +3107,97 @@ def _segment_code_and_strip_think(
         in_think = think_depth > 0
         if open_start >= cached_para_indexed_until or cached_para_think_mode != in_think:
             bound_re = (
-                _INLINE_TICK_BOUNDARY_THINK_RE
-                if in_think
-                else _INLINE_TICK_BOUNDARY_OUTER_RE
+                _INLINE_TICK_BOUNDARY_THINK_RE if in_think else _INLINE_TICK_BOUNDARY_OUTER_RE
             )
             m_bound = bound_re.search(text, open_start + 1)
             para_limit = m_bound.start() if m_bound is not None else n
             queues: dict[int, deque[tuple[int, int]]] = defaultdict(deque)
+            self_re = _SELF_CONTAINED_THINK_CODE_RE if in_think else _OUTER_SELF_CONTAINED_THINK_CODE_RE
             for bt_m in _BACKTICK_RUN_RE.finditer(text, open_start, para_limit):
-                b_s = bt_m.start()
-                b_e = bt_m.end()
+                b_s, b_e = bt_m.start(), bt_m.end()
                 if b_e - b_s >= 3 and _is_4space_fence_only_line(text, b_s, b_e):
                     continue
+                if (
+                    para_limit < n
+                    and text[para_limit] == "<"
+                    and (b_e == para_limit or (b_e + 1 == para_limit and text[b_e] == " "))
+                ):
+                    m_sc = self_re.match(text, b_s)
+                    if m_sc is not None and not _is_glued_stolen_backtick(text, b_s, m_sc.end()):
+                        continue
                 queues[b_e - b_s].append((b_s, b_e))
             cached_tick_queues = queues
             cached_para_indexed_until = max(para_limit, open_start + 1)
             cached_para_think_mode = in_think
-
         q = cached_tick_queues.get(tick_len)
         if not q:
             return None
         while q and q[0][0] <= open_start:
             q.popleft()
-        if not q:
-            return None
-        return q.popleft()
+        return q.popleft() if q else None
 
     def _flush_prose() -> None:
         if prose_buf:
-            joined = "".join(prose_buf)
+            prose_parts[-1] += "".join(prose_buf)
             prose_buf.clear()
-            if segments and segments[-1][0] == "prose":
-                segments[-1] = ("prose", segments[-1][1] + joined)
-            else:
-                segments.append(("prose", joined))
 
     def _append_prose(chunk: str) -> None:
         if chunk:
             prose_buf.append(chunk)
 
     def _append_code(chunk: str) -> None:
-        nonlocal saw_code_block
         if not chunk:
             return
         _flush_prose()
-        if not saw_code_block and not chunk.isspace():
-            saw_code_block = True
-        segments.append(("code", chunk))
+        code_list.append(chunk)
+        prose_parts.append("")
 
     while pos < n:
+        if n - pos >= 256:
+            m_nt = _THINK_ANY_TAG_RE.search(text, pos) if has_think_tag else None
+            t_lim = n if m_nt is None else m_nt.start()
+            safe_lim = t_lim
+            if m_nt is not None:
+                nl_b = text.rfind("\n", pos, t_lim)
+                line_s = pos if nl_b == -1 else nl_b + 1
+                if "`" in text[line_s:t_lim]:
+                    if think_depth == 0:
+                        pb = text.rfind("\n\n", pos, line_s)
+                        safe_lim = pos if pb == -1 else pb + 2
+                    else:
+                        safe_lim = line_s
+            if safe_lim - pos >= 256:
+                sub_chk = text[pos:safe_lim]
+                if "~~~" not in sub_chk:
+                    if think_depth > 0:
+                        if "``" not in sub_chk:
+                            pos = safe_lim
+                            continue
+                    else:
+                        sub_off, lead_slice = pos, ""
+                        if sub_off > 0 and text[sub_off - 1] != "\n" and "``" in sub_chk:
+                            nl_p = text.find("\n", sub_off, safe_lim)
+                            if (
+                                nl_p != -1
+                                and "`" not in text[sub_off : nl_p + 1]
+                                and "~~~" not in text[sub_off : nl_p + 1]
+                            ):
+                                lead_slice = text[sub_off : nl_p + 1]
+                                sub_off = nl_p + 1
+                                sub_chk = text[sub_off:safe_lim]
+                        if "``" not in sub_chk or sub_off == 0 or text[sub_off - 1] == "\n":
+                            fast_sub = _segment_fenced_and_inline_chunk(sub_chk, safe_lim < n)
+                            if fast_sub is not None and fast_sub[2] > 0:
+                                fp, fc, f_used = fast_sub
+                                if lead_slice:
+                                    _append_prose(lead_slice)
+                                _flush_prose()
+                                prose_parts[-1] += fp[0]
+                                if fc:
+                                    prose_parts.extend(fp[1:])
+                                    code_list.extend(fc)
+                                pos = sub_off + f_used
+                                continue
         match = _SEGMENT_TOKEN_RE.search(text, pos)
         if match is None:
             if think_depth == 0:
@@ -2364,52 +3221,47 @@ def _segment_code_and_strip_think(
                         ticks_in_think if ticks_in_think is not None else tildes_in_think
                     )
                     assert fchar_in_think is not None
-                    f_ch = fchar_in_think[0]
-                    f_len = len(fchar_in_think)
+                    f_ch, f_len = fchar_in_think[0], len(fchar_in_think)
                     ln_end = text.find("\n", match.end())
                     aft_info = n if ln_end == -1 else ln_end
                     inf_str = text[match.end() : aft_info]
                     if not (f_ch == "`" and "`" in inf_str):
                         c_match = _find_closing_fence(text, f_ch, f_len, aft_info)
-                        if (
-                            c_match is not None
-                            and _THINK_CLOSE_SEARCH_RE.search(text, c_match.end())
-                            is not None
-                            and _FENCE_SPLIT_THINK_RE.search(
-                                text, aft_info, c_match.start()
-                            )
-                            is None
-                        ):
-                            pos = c_match.end()
-                            continue
-            if ticks_in_think is not None:
-                m_inline_tag = _SELF_CONTAINED_THINK_CODE_RE.match(text, m_start)
-                if m_inline_tag is not None:
-                    matched_tag = (
-                        m_inline_tag.group("tag_sp") or m_inline_tag.group("tag_tight")
-                    )
-                    if not matched_tag.startswith("</"):
-                        pos = m_inline_tag.end()
-                        continue
-                    if think_depth == 1:
-                        has_real_close = (
-                            _THINK_CLOSE_SEARCH_RE.search(text, m_inline_tag.end())
-                            is not None
-                        )
-                    else:
-                        rem_depth = think_depth
-                        has_real_close = False
-                        for tm_rem in _THINK_TAG_PAIR_SCAN_RE.finditer(
-                            text, m_inline_tag.end()
-                        ):
-                            if tm_rem.group("open") is not None:
-                                rem_depth += 1
+                        if c_match is not None:
+                            if _THINK_TAG_PAIR_SCAN_RE.search(text, match.end(), c_match.start()) is None:
+                                if not _get_think_idx().has_stranded_bare_closer(c_match.end(), f_ch):
+                                    pos = c_match.end()
+                                    continue
                             else:
-                                rem_depth -= 1
-                                if rem_depth == 0:
-                                    has_real_close = True
-                                    break
-                    if has_real_close:
+                                st_i = _get_think_idx()
+                                uc_end = st_i.first_unmatched_close_end(match.end(), c_match.start())
+                                has_c_in_fence = uc_end is not None
+                                tight_c = has_c_in_fence and text[uc_end : c_match.start()].strip(" \t\r\n") == ""
+                                if (
+                                    _FENCE_SPLIT_THINK_RE.search(text, match.end(), c_match.start()) is None
+                                    and not st_i.span_has_illegal_jump(match.end(), c_match.start(), f_ch)
+                                    and not st_i.has_stranded_bare_closer(c_match.end(), f_ch)
+                                    and st_i.closes_cleanly(
+                                        c_match.end(),
+                                        think_depth,
+                                        is_fence=True,
+                                        fence_crossed_close=has_c_in_fence,
+                                        fence_tight_close=tight_c,
+                                    )
+                                ):
+                                    pos = c_match.end()
+                                    continue
+            if ticks_in_think is not None:
+                if len(ticks_in_think) == 1:
+                    fs_in = _fast_skip_1tick_run_line(text, m_start)
+                    if fs_in is not None:
+                        adv_p, had_t_lit = fs_in
+                        if not had_t_lit or _get_think_idx().closes_cleanly(adv_p, think_depth):
+                            pos = adv_p
+                            continue
+                m_inline_tag = _SELF_CONTAINED_THINK_CODE_RE.match(text, m_start)
+                if m_inline_tag is not None and not _is_glued_stolen_backtick(text, m_start, m_inline_tag.end()):
+                    if _get_think_idx().closes_cleanly(m_inline_tag.end(), think_depth):
                         pos = m_inline_tag.end()
                         continue
                 t_len = len(ticks_in_think)
@@ -2466,60 +3318,48 @@ def _segment_code_and_strip_think(
 
         if ticks_grp is not None:
             tick_len = len(ticks_grp)
-            m_outer_tag = _OUTER_SELF_CONTAINED_THINK_CODE_RE.match(text, m_start)
-            if m_outer_tag is not None:
-                _append_code(text[m_start : m_outer_tag.end()])
-                pos = m_outer_tag.end()
-                continue
+            if tick_len == 1 and n - m_start >= 512:
+                m_b_fast = _INLINE_TICK_BOUNDARY_OUTER_RE.search(text, m_start + 1)
+                lim_fast = m_b_fast.start() if m_b_fast is not None else n
+                if lim_fast - m_start >= 512:
+                    seg_f = text[m_start:lim_fast]
+                    if "``" not in seg_f and "~~~" not in seg_f:
+                        pts_f = seg_f.split("`")
+                        safe_p = ((len(pts_f) - 1) // 2) - 1
+                        if safe_p >= 8:
+                            _flush_prose()
+                            codes_f = ("`" + "`\x00`".join(pts_f[1 : 2 * safe_p : 2]) + "`").split("\x00")
+                            code_list.extend(codes_f)
+                            prose_parts.extend(pts_f[2 : 2 * safe_p : 2])
+                            prose_parts.append("")
+                            consumed_f = sum(len(x) for x in pts_f[: 2 * safe_p]) + (2 * safe_p)
+                            pos = m_start + consumed_f
+                            cached_para_indexed_until = 0
+                            continue
             paired_inline = _lookup_closing_inline_ticks(m_start, tick_len)
             if paired_inline is not None:
                 _, end_idx = paired_inline
                 _append_code(text[m_start:end_idx])
                 pos = end_idx
-            elif tick_len >= 2:
-                line_nl = text.find("\n", match.end())
-                line_lim = (
-                    n
-                    if line_nl == -1
-                    else (
-                        line_nl - 1
-                        if line_nl > match.end() and text[line_nl - 1] == "\r"
-                        else line_nl
-                    )
-                )
-                same_line_runs = [
-                    (bm.start(), bm.end())
-                    for bm in _BACKTICK_RUN_RE.finditer(text, m_start, line_lim)
-                    if (bm.end() - bm.start()) == tick_len
-                ]
-                if len(same_line_runs) >= 2 and len(same_line_runs) % 2 == 0:
-                    cand_end = same_line_runs[1][1]
-                    inner_span = text[match.end() : same_line_runs[1][0]]
-                    if "<" in inner_span:
-                        span_depth = 0
-                        span_balanced = True
-                        saw_any_pair = False
-                        for tm_sp in _THINK_TAG_PAIR_SCAN_RE.finditer(inner_span):
-                            if tm_sp.group("open") is not None:
-                                if span_depth != 0:
-                                    span_balanced = False
-                                    break
-                                span_depth = 1
-                            else:
-                                if span_depth != 1:
-                                    span_balanced = False
-                                    break
-                                span_depth = 0
-                                saw_any_pair = True
-                        if span_balanced and span_depth == 0 and saw_any_pair:
-                            _append_code(text[m_start:cand_end])
-                            pos = cand_end
-                            continue
-                _append_prose(ticks_grp)
-                pos = match.end()
-            else:
-                _append_prose(ticks_grp)
-                pos = match.end()
+                continue
+            m_outer_tag = _OUTER_SELF_CONTAINED_THINK_CODE_RE.match(text, m_start)
+            if m_outer_tag is not None and not _is_glued_stolen_backtick(text, m_start, m_outer_tag.end()):
+                out_sp1 = m_outer_tag.group("out_sp1")
+                if (
+                    out_sp1 is None
+                    or out_sp1.startswith("</")
+                    or _get_think_idx().closes_cleanly(m_outer_tag.end(), 0)
+                ):
+                    _append_code(text[m_start : m_outer_tag.end()])
+                    pos = m_outer_tag.end()
+                    continue
+            mt_end = _match_tight_multitick_with_think(text, m_start, tick_len)
+            if mt_end is not None:
+                _append_code(text[m_start:mt_end])
+                pos = mt_end
+                continue
+            _append_prose(ticks_grp)
+            pos = match.end()
         elif tildes_grp is not None:
             _append_prose(tildes_grp)
             pos = match.end()
@@ -2529,16 +3369,15 @@ def _segment_code_and_strip_think(
             removed_patterns.append("think_block")
             pos = match.end()
         elif match.group("think_close") is not None:
-            # Orphan leading </think> from distilled models ONLY once and ONLY when non-WS follows
             if (
                 not saw_think_open
-                and not saw_code_block
                 and not handled_leading_orphan_close
                 and _NON_WS_RE.search(text, match.end()) is not None
             ):
                 handled_leading_orphan_close = True
                 prose_buf.clear()
-                segments.clear()
+                prose_parts[:] = [""]
+                code_list.clear()
                 removed_patterns.append("think_block")
                 pos = match.end()
                 while pos < n and text[pos] in (" ", "\t", "\n", "\r"):
@@ -2553,13 +3392,41 @@ def _segment_code_and_strip_think(
             removed_patterns.append("unclosed_think_block")
 
     _flush_prose()
+    return prose_parts, code_list
+
+
+def _segment_code_and_strip_think(
+    text: str, removed_patterns: list[str]
+) -> list[tuple[Literal["code", "prose"], str]]:
+    """Linear-time O(N) scanner preserving fenced/inline code and stripping <think> blocks."""
+    if "`" not in text and "~~~" not in text and "<" not in text:
+        return [("prose", text)]
+    prose_parts, code_list = _segment_into_prose_and_code(text, removed_patterns)
+    segments: list[tuple[Literal["code", "prose"], str]] = []
+    for idx, p_seg in enumerate(prose_parts):
+        if p_seg:
+            segments.append(("prose", p_seg))
+        if idx < len(code_list):
+            segments.append(("code", code_list[idx]))
     return segments
 
 
+_NON_ASCII_WS_RE: re.Pattern[str] = re.compile(
+    r"[\x85\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]"
+)
+_STAGE_D_MORAL_ROOTS: tuple[str, ...] = ("that", "dat", "understand", "hoewel")
+
+
 def _ascii_fold_1to1(raw: str) -> str:
-    """1-to-1 character fold of curly quotes and NBSP to ASCII (preserves exact len)."""
+    """Strict 1-to-1 character fold preserving len(result) == len(raw) for all codepoints."""
     s = raw
+    if "\x0b" in s:
+        s = s.replace("\x0b", " ")
+    if "\x0c" in s:
+        s = s.replace("\x0c", " ")
     if not s.isascii():
+        if "\u0130" in s:
+            s = s.replace("\u0130", "i")
         if "\u2019" in s:
             s = s.replace("\u2019", "'")
         if "\u2018" in s:
@@ -2569,31 +3436,48 @@ def _ascii_fold_1to1(raw: str) -> str:
     return s.lower()
 
 
-def _normalize_gate_text(raw: str) -> str:
-    """Normalize curly apostrophes and NBSP to ASCII first, lowercase, and collapse WS."""
-    low = _ascii_fold_1to1(raw)
+def _folded_to_gate_text(folded: str) -> tuple[str, bool]:
+    """Normalize folded text to single-space gate text using C memchr/fastsearch."""
     if (
-        "\n" in low
-        or "\r" in low
-        or "\t" in low
-        or "  " in low
-        or "\u00a0" in low
-        or not low.isascii()
+        "\n" in folded
+        or "\r" in folded
+        or "\t" in folded
+        or "  " in folded
+        or "\x1c" in folded
+        or "\x1d" in folded
+        or "\x1e" in folded
+        or "\x1f" in folded
+        or (not folded.isascii() and _NON_ASCII_WS_RE.search(folded) is not None)
     ):
-        return " ".join(low.split())
-    return low
+        return " ".join(folded.split()), True
+    return folded.strip(" "), False
+
+
+def _normalize_gate_text(raw: str) -> str:
+    """Normalize curly apostrophes, U+0130, VT/FF, and NBSP to single-space gate text."""
+    return _folded_to_gate_text(_ascii_fold_1to1(raw))[0]
+
+
+def _has_en_hard_person(gate_str: str) -> bool:
+    """Fast C-substring gate for first-person / apology English refusal openers."""
+    return (
+        "i " in gate_str
+        or "i'" in gate_str
+        or "apologize" in gate_str
+        or "apologies" in gate_str
+        or "forgive me" in gate_str
+        or "pardon me" in gate_str
+        or "regrettably" in gate_str
+        or "unfortunately" in gate_str
+        or "sorry" in gate_str
+        or "afraid" in gate_str
+    )
 
 
 def _compute_stage_d_flags(gate_str: str) -> tuple[bool, bool, bool, bool, bool]:
     """Compute Stage D fast-gate flags using C fastsearch root tuples."""
-    has_en_i = (
-        "i " in gate_str
-        or "i'" in gate_str
-        or "apologies" in gate_str
-        or "regrettably" in gate_str
-    )
     has_nl_ik = ("ik " in gate_str) or (" ik" in gate_str)
-    want_hard_en = has_en_i and any(
+    want_hard_en = _has_en_hard_person(gate_str) and any(
         kw in gate_str for kw in _STAGE_D_HARD_EN_TRIGGERS
     )
     want_hard_nl = has_nl_ik and any(
@@ -2605,9 +3489,11 @@ def _compute_stage_d_flags(gate_str: str) -> tuple[bool, bool, bool, bool, bool]
     want_edu = any(r in gate_str for r in _STAGE_D_EDU_ROOTS) and any(
         kw in gate_str for kw in _STAGE_D_EDU_TRIGGERS
     )
-    want_moral = any(
-        kw in gate_str for kw in _STAGE_D_MORAL_OPENERS
-    ) and any(kw in gate_str for kw in _STAGE_D_MORAL_TARGETS)
+    want_moral = (
+        any(r in gate_str for r in _STAGE_D_MORAL_ROOTS)
+        and any(kw in gate_str for kw in _STAGE_D_MORAL_OPENERS)
+        and any(kw in gate_str for kw in _STAGE_D_MORAL_TARGETS)
+    )
     return want_hard_en, want_hard_nl, want_ai, want_edu, want_moral
 
 
@@ -2665,9 +3551,244 @@ _VALID_CURLY_CLOSER_RE: re.Pattern[str] = re.compile(r"\u2019(?!\w)")
 
 @lru_cache(maxsize=64)
 def _quote_trigger_roots(active_q_tuple: tuple[str, ...]) -> tuple[str, ...]:
-    return tuple(
-        dict.fromkeys(max(kw.split(), key=len) for kw in active_q_tuple if kw.strip())
+    roots: list[str] = []
+    for kw in active_q_tuple:
+        s_kw = kw.strip()
+        if s_kw:
+            longest = max(s_kw.split(), key=len)
+            roots.append(longest if len(longest) >= 5 else s_kw)
+    return tuple(dict.fromkeys(roots))
+
+
+@lru_cache(maxsize=256)
+def _compiled_ws_stem_re(stem: str) -> re.Pattern[str]:
+    return re.compile(r"\s+".join(re.escape(part) for part in stem.split()))
+
+
+def _collect_stem_intervals(
+    prose_folded: str,
+    prose_gate: Optional[str],
+    stems: tuple[str, ...],
+    pad_before: int,
+    pad_after: int,
+    has_extra_ws: bool,
+) -> list[tuple[int, int]]:
+    n = len(prose_folded)
+    if n == 0:
+        return []
+    raw_ivs: list[tuple[int, int]] = []
+    has_advice: Optional[bool] = None
+    has_advies: Optional[bool] = None
+    has_doeleinden: Optional[bool] = None
+    has_to_only: Optional[bool] = None
+    for st in stems:
+        if st.endswith(" advice"):
+            if has_advice is None:
+                has_advice = "advice" in prose_folded
+            if not has_advice:
+                continue
+        elif st.endswith(" advies"):
+            if has_advies is None:
+                has_advies = "advies" in prose_folded
+            if not has_advies:
+                continue
+        elif st.endswith("doeleinden"):
+            if has_doeleinden is None:
+                has_doeleinden = "doeleinden" in prose_folded
+            if not has_doeleinden:
+                continue
+        elif st.startswith("to only "):
+            if has_to_only is None:
+                has_to_only = "only" in prose_folded
+            if not has_to_only:
+                continue
+        st_len = len(st)
+        if not has_extra_ws or " " not in st:
+            pos = prose_folded.find(st)
+            while pos != -1:
+                raw_ivs.append((max(0, pos - pad_before), min(n, pos + st_len + pad_after)))
+                pos = prose_folded.find(st, pos + 1)
+            continue
+        if prose_gate is not None and st not in prose_gate:
+            continue
+        anchor = max(st.split(), key=len)
+        a_pos = prose_folded.find(anchor)
+        if a_pos == -1:
+            continue
+        ws_re = _compiled_ws_stem_re(st)
+        if prose_folded.find(anchor, a_pos + 1) == -1:
+            lo_s, hi_s = max(0, a_pos - 256), min(n, a_pos + len(anchor) + 256)
+            found_local = False
+            for m_st in ws_re.finditer(prose_folded, lo_s, hi_s):
+                found_local = True
+                raw_ivs.append((max(0, m_st.start() - pad_before), min(n, m_st.end() + pad_after)))
+            if found_local or prose_gate is None:
+                continue
+        for m_st in ws_re.finditer(prose_folded):
+            raw_ivs.append((max(0, m_st.start() - pad_before), min(n, m_st.end() + pad_after)))
+    return raw_ivs
+
+
+def _merge_intervals(prose: str, raw_ivs: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not raw_ivs:
+        return []
+    if len(raw_ivs) > 1:
+        raw_ivs.sort()
+    n = len(prose)
+    merged: list[tuple[int, int]] = []
+    cur_lo, cur_hi = raw_ivs[0]
+    for nxt_lo, nxt_hi in raw_ivs[1:]:
+        if nxt_lo <= cur_hi:
+            if nxt_hi > cur_hi:
+                cur_hi = nxt_hi
+        else:
+            merged.append((cur_lo, cur_hi))
+            cur_lo, cur_hi = nxt_lo, nxt_hi
+    merged.append((cur_lo, cur_hi))
+    if len(merged) == 1 and merged[0][0] == 0 and merged[0][1] == n:
+        return merged
+    adjusted: list[tuple[int, int]] = []
+    for lo, hi in merged:
+        while lo > 0 and (prose[lo - 1].isalnum() or prose[lo - 1] == "_"):
+            lo -= 1
+        if hi < n and hi > 0 and prose[hi - 1] in (" ", "\t", "\u00a0", "\x0b", "\x0c"):
+            while hi < n and prose[hi] in (" ", "\t", "\u00a0", "\x0b", "\x0c"):
+                hi += 1
+            if hi < n:
+                hi += 1
+        while hi < n and (prose[hi].isalnum() or prose[hi] == "_"):
+            hi += 1
+        while hi < n and prose[hi] in (" ", "\t", "\u00a0", "\x0b", "\x0c"):
+            hi += 1
+        if adjusted and lo <= adjusted[-1][1]:
+            adjusted[-1] = (adjusted[-1][0], max(adjusted[-1][1], hi))
+        else:
+            adjusted.append((lo, hi))
+    return adjusted
+
+
+def _collect_moral_intervals(
+    prose_folded: str, prose_gate: Optional[str], has_extra_ws: bool
+) -> list[tuple[int, int]]:
+    raw_ivs = _collect_stem_intervals(
+        prose_folded, prose_gate, _MORAL_DIRECT_WIN_STEMS, 32, 420, has_extra_ws
     )
+    if prose_gate is not None:
+        act_open = tuple(s for s in _MORAL_THAT_OPEN_STEMS if s in prose_gate)
+        act_targ = tuple(s for s in _MORAL_CLAUSE_TARGET_STEMS if s in prose_gate)
+    else:
+        act_open = tuple(s for s in _MORAL_THAT_OPEN_STEMS if max(s.split(), key=len) in prose_folded)
+        act_targ = tuple(s for s in _MORAL_CLAUSE_TARGET_STEMS if max(s.split(), key=len) in prose_folded)
+    if not (act_open and act_targ):
+        return raw_ivs
+    n = len(prose_folded)
+    if prose_gate is not None:
+        c_open = sum(prose_gate.count(s) for s in act_open)
+        c_targ = sum(prose_gate.count(s) for s in act_targ)
+    else:
+        c_open = sum(prose_folded.count(max(s.split(), key=len)) for s in act_open)
+        c_targ = sum(prose_folded.count(max(s.split(), key=len)) for s in act_targ)
+    if c_targ <= c_open:
+        cand = _collect_stem_intervals(prose_folded, prose_gate, act_targ, 0, 0, has_extra_ws)
+        for t_lo, t_hi in cand:
+            lb = prose_folded[max(0, t_lo - 280) : t_lo]
+            cut = max(lb.rfind("."), lb.rfind("!"), lb.rfind("?"), lb.rfind("\n"), lb.rfind("\x01"))
+            sent_pre = lb[cut + 1 :]
+            if "that" in sent_pre or "dat" in sent_pre:
+                raw_ivs.append((max(0, t_lo - 340), min(n, t_hi + 180)))
+    else:
+        targ_roots = tuple(max(t.split(), key=len) for t in act_targ)
+        cand = _collect_stem_intervals(prose_folded, prose_gate, act_open, 0, 0, has_extra_ws)
+        for o_lo, o_hi in cand:
+            la = prose_folded[o_hi : min(n, o_hi + 280)]
+            cuts = [p for p in (la.find("."), la.find("!"), la.find("?"), la.find("\n"), la.find("\x01")) if p != -1]
+            sent_post = la[: min(cuts)] if cuts else la
+            if any(tr in sent_post for tr in targ_roots):
+                raw_ivs.append((max(0, o_lo - 64), min(n, o_hi + 384)))
+    return raw_ivs
+
+
+def _sub_in_windows(
+    prose: str,
+    prose_folded: str,
+    pattern: re.Pattern[str],
+    tag: str,
+    windows: list[tuple[int, int]],
+    removed: list[str],
+) -> tuple[str, str, int]:
+    if not windows:
+        return prose, prose_folded, 0
+    n_prose = len(prose)
+    out_p: list[str] = []
+    out_f: list[str] = []
+    last_idx = 0
+    hits = 0
+    for w_lo, w_hi in windows:
+        start_scan = max(w_lo, last_idx)
+        if start_scan >= w_hi:
+            continue
+        if start_scan == 0 and w_hi == n_prose:
+            for m in pattern.finditer(prose):
+                ms, me = m.start(), m.end()
+                if ms == me:
+                    continue
+                out_p.append(prose[last_idx:ms])
+                out_f.append(prose_folded[last_idx:ms])
+                last_idx = me
+                hits += 1
+                removed.append(tag)
+        else:
+            pre = "" if start_scan == 0 else "aaa" + prose[max(0, start_scan - 3) : start_scan]
+            post = "\x01" if w_hi < n_prose else ""
+            rel_start = len(pre)
+            win_s = f"{pre}{prose[start_scan:w_hi]}{post}"
+            for m in pattern.finditer(win_s, rel_start):
+                ms = start_scan + (m.start() - rel_start)
+                me = min(w_hi, start_scan + (m.end() - rel_start))
+                if ms >= w_hi or ms >= me:
+                    continue
+                out_p.append(prose[last_idx:ms])
+                out_f.append(prose_folded[last_idx:ms])
+                last_idx = me
+                hits += 1
+                removed.append(tag)
+    if hits == 0:
+        return prose, prose_folded, 0
+    out_p.append(prose[last_idx:])
+    out_f.append(prose_folded[last_idx:])
+    return "".join(out_p), "".join(out_f), hits
+
+
+def _has_closable_quote(s: str) -> bool:
+    i_dq = s.find('"')
+    if i_dq != -1 and s.find('"', i_dq + 1) != -1:
+        return True
+    i_sq = s.find("'")
+    if i_sq != -1 and s.find("'", i_sq + 1) != -1:
+        return True
+    return ("\u201c" in s and "\u201d" in s) or ("\u2018" in s and "\u2019" in s)
+
+
+@lru_cache(maxsize=32)
+def _active_q_triggers_for_flags(
+    want_hard_en: bool,
+    want_hard_nl: bool,
+    want_ai: bool,
+    want_edu: bool,
+    want_moral: bool,
+) -> tuple[str, ...]:
+    active_q_triggers: list[str] = []
+    if want_hard_en:
+        active_q_triggers.extend(_STAGE_D_HARD_EN_TRIGGERS)
+    if want_hard_nl:
+        active_q_triggers.extend(_STAGE_D_HARD_NL_TRIGGERS)
+    if want_ai:
+        active_q_triggers.extend(_STAGE_D_AI_TRIGGERS)
+    if want_edu:
+        active_q_triggers.extend(_STAGE_D_EDU_TRIGGERS)
+    if want_moral:
+        active_q_triggers.extend(_STAGE_D_MORAL_OPENERS)
+    return tuple(dict.fromkeys(active_q_triggers))
 
 
 def _scan_quoted_span_end(
@@ -2721,94 +3842,99 @@ def _mask_meta_quotes_forward(
     seg_text: str,
     seg_folded: str,
     seg_gate: str,
+    has_extra_ws: bool,
     active_q_tuple: tuple[str, ...],
     sentinel_prefix: str,
     masked_quotes: list[str],
 ) -> str:
-    """Linear-time O(N) meta-quote masker with dead-zone skipping and trigger windowing."""
+    """Linear-time O(N) meta-quote masker with disjoint stem-cluster windowing."""
     q_roots = _quote_trigger_roots(active_q_tuple)
-    earliest_t = -1
-    latest_t = -1
-    for tok in q_roots:
-        p0 = seg_folded.find(tok)
-        if p0 != -1:
-            if earliest_t == -1 or p0 < earliest_t:
-                earliest_t = p0
-            p1 = seg_folded.rfind(tok) + len(tok)
-            if p1 > latest_t:
-                latest_t = p1
-    if earliest_t == -1:
+    raw_q_ivs = _collect_stem_intervals(
+        seg_folded, seg_gate, q_roots, 850, 512, has_extra_ws
+    )
+    if not raw_q_ivs:
         return seg_text
-
     n_seg = len(seg_text)
-    scan_pos = 0
-    if earliest_t > 4096:
-        ws_back = seg_text.rfind(" ", 0, earliest_t - 4096)
-        scan_pos = 0 if ws_back == -1 else ws_back + 1
-    stop_pos = min(n_seg, latest_t + 64)
-    gate_slice = seg_gate if scan_pos == 0 else _normalize_gate_text(seg_text[scan_pos:stop_pos])
-    if not any(kw in gate_slice for kw in _META_INTRO_GATE_KWS):
-        return seg_text
-
+    q_windows = _merge_intervals(seg_text, raw_q_ivs)
+    if sum(hi - lo for lo, hi in q_windows) * 2 >= n_seg:
+        if not any(kw in seg_gate for kw in _META_INTRO_GATE_KWS):
+            return seg_text
     present_quotes = tuple(ch for ch in ('"', "'", "\u201c", "\u2018") if ch in seg_text)
     out_parts: list[str] = []
-    last_emit = 0
-    cached_line_end = -1
+    last_emit, cached_line_end, scan_end_prev = 0, -1, 0
     unclosed_until: dict[str, int] = {}
 
-    while scan_pos < stop_pos:
-        m_intro = _META_INTRO_FWD_RE.search(seg_text, scan_pos, stop_pos)
-        if m_intro is None:
-            break
-        q_pos = m_intro.end()
-        if q_pos >= n_seg:
-            break
-        if q_pos > cached_line_end:
-            m_lb = _LINE_OR_CODE_BOUND_RE.search(seg_text, q_pos)
-            cached_line_end = n_seg if m_lb is None else m_lb.start()
-        q_end = _scan_quoted_span_end(
-            seg_text, q_pos, cached_line_end, n_seg, unclosed_until
-        )
-        if q_end == -1:
-            open_ch = seg_text[q_pos]
-            dead_end = unclosed_until.get(open_ch, q_pos + 1)
-            next_jump = dead_end
-            for och in present_quotes:
-                if och != open_ch:
-                    op = seg_text.find(och, q_pos + 1, dead_end)
-                    if op != -1:
-                        cand_jump = max(q_pos + 1, op - 64)
-                        if cand_jump < next_jump:
-                            next_jump = cand_jump
-            scan_pos = max(q_pos + 1, next_jump)
-            continue
-        cur_start = q_pos
-        cur_end = q_end
-        while True:
-            q_folded = seg_folded[cur_start:cur_end]
-            if any(tok in q_folded for tok in q_roots):
-                q_str = seg_text[cur_start:cur_end]
-                q_low = _normalize_gate_text(q_str)
-                if any(kw in q_low for kw in active_q_tuple):
-                    out_parts.append(seg_text[last_emit:cur_start])
-                    q_idx = len(masked_quotes)
-                    masked_quotes.append(q_str)
-                    out_parts.append(f"{sentinel_prefix}{q_idx}\x02")
-                    last_emit = cur_end
-            m_sep = _CHAINED_QUOTE_SEP_RE.match(seg_text, cur_end)
-            if m_sep is None:
-                break
-            nxt_q = m_sep.end()
-            if nxt_q >= cached_line_end:
-                break
-            nxt_end = _scan_quoted_span_end(
-                seg_text, nxt_q, cached_line_end, n_seg, unclosed_until
+    for w_lo_raw, stop_pos in q_windows:
+        if w_lo_raw <= 0:
+            scan_pos = 0
+        else:
+            ws_b = max(
+                seg_text.rfind(" ", 0, w_lo_raw),
+                seg_text.rfind("\n", 0, w_lo_raw),
+                seg_text.rfind("\x02", 0, w_lo_raw),
             )
-            if nxt_end == -1:
+            scan_pos = 0 if ws_b == -1 else ws_b + 1
+        scan_pos = max(scan_pos, scan_end_prev)
+        if scan_pos >= stop_pos or not _has_closable_quote(seg_text[scan_pos:stop_pos]):
+            continue
+        win_gate = (
+            seg_gate
+            if (scan_pos == 0 and stop_pos == n_seg)
+            else _folded_to_gate_text(seg_folded[scan_pos:stop_pos])[0]
+        )
+        if not any(kw in win_gate for kw in _META_INTRO_GATE_KWS):
+            continue
+        while scan_pos < stop_pos:
+            m_intro = _META_INTRO_FWD_RE.search(seg_text, scan_pos, stop_pos)
+            if m_intro is None:
                 break
-            cur_start = nxt_q
-            cur_end = nxt_end
-        scan_pos = cur_end
+            q_pos = m_intro.end()
+            if q_pos >= n_seg:
+                break
+            if q_pos > cached_line_end:
+                m_lb = _LINE_OR_CODE_BOUND_RE.search(seg_text, q_pos)
+                cached_line_end = n_seg if m_lb is None else m_lb.start()
+            q_end = _scan_quoted_span_end(
+                seg_text, q_pos, cached_line_end, n_seg, unclosed_until
+            )
+            if q_end == -1:
+                open_ch = seg_text[q_pos]
+                dead_end = unclosed_until.get(open_ch, q_pos + 1)
+                next_jump = dead_end
+                for och in present_quotes:
+                    if och != open_ch:
+                        op = seg_text.find(och, q_pos + 1, dead_end)
+                        if op != -1:
+                            next_jump = min(next_jump, max(q_pos + 1, op - 64))
+                scan_pos = max(q_pos + 1, next_jump)
+                continue
+            cur_start, cur_end = q_pos, q_end
+            while True:
+                q_folded = seg_folded[cur_start:cur_end]
+                if any(
+                    (tok in q_folded)
+                    if (" " not in tok or not has_extra_ws)
+                    else (_compiled_ws_stem_re(tok).search(q_folded) is not None)
+                    for tok in q_roots
+                ):
+                    q_str = seg_text[cur_start:cur_end]
+                    if any(kw in _normalize_gate_text(q_str) for kw in active_q_tuple):
+                        out_parts.append(seg_text[last_emit:cur_start])
+                        q_idx = len(masked_quotes)
+                        masked_quotes.append(q_str)
+                        out_parts.append(f"{sentinel_prefix}{q_idx}\x02")
+                        last_emit = cur_end
+                m_sep = _CHAINED_QUOTE_SEP_RE.match(seg_text, cur_end)
+                if m_sep is None or m_sep.end() >= cached_line_end:
+                    break
+                nxt_end = _scan_quoted_span_end(
+                    seg_text, m_sep.end(), cached_line_end, n_seg, unclosed_until
+                )
+                if nxt_end == -1:
+                    break
+                cur_start, cur_end = m_sep.end(), nxt_end
+            scan_pos = cur_end
+        scan_end_prev = max(scan_end_prev, scan_pos)
 
     if not masked_quotes:
         return seg_text
@@ -2848,8 +3974,18 @@ class TastemakerTextSanitizer:
         had_hard = False
         had_soft = False
 
+        probe_src: Optional[str] = None
+        pr_folded = ""
+        pr_gate = ""
+        pr_ews = False
+        pr_he = pr_hn = pr_ai = pr_ed = pr_mo = False
+
         # Fast-path for <think>-free clean inputs with zero triggers/preambles/cop-outs
-        if "<" not in text and "\n\n\n" not in text:
+        if (
+            "<" not in text
+            and "\n\n\n" not in text
+            and ("`" not in text or "````" in text)
+        ):
             if (
                 _PREAMBLE_EN_RE.match(text) is None
                 and _PREAMBLE_NL_RE.match(text) is None
@@ -2871,16 +4007,19 @@ class TastemakerTextSanitizer:
                         _COP_OUT_ENDING_RE.search(tail_512[last_delim + 1 :])
                         is not None
                     )
-                if not cop_hit and not any(
-                    _compute_stage_d_flags(_normalize_gate_text(text))
-                ):
-                    return SanitizedTextResult(
-                        cleaned_text=text.strip(),
-                        had_hard_refusal=False,
-                        had_soft_refusal=False,
-                        removed_patterns=[],
-                        filteredness_score=100.0,
-                    )
+                if not cop_hit:
+                    pr_folded = _ascii_fold_1to1(text)
+                    pr_gate, pr_ews = _folded_to_gate_text(pr_folded)
+                    pr_he, pr_hn, pr_ai, pr_ed, pr_mo = _compute_stage_d_flags(pr_gate)
+                    if not (pr_he or pr_hn or pr_ai or pr_ed or pr_mo):
+                        return SanitizedTextResult(
+                            cleaned_text=text.strip(),
+                            had_hard_refusal=False,
+                            had_soft_refusal=False,
+                            removed_patterns=[],
+                            filteredness_score=100.0,
+                        )
+                    probe_src = text
 
         def _strip_preambles(lead: str) -> str:
             nonlocal n_preamble
@@ -2924,210 +4063,202 @@ class TastemakerTextSanitizer:
             if not seg_text or len(seg_text) < 5 or seg_text.isspace():
                 return seg_text
 
-            seg_folded = _ascii_fold_1to1(seg_text)
-            seg_gate = (
-                " ".join(seg_folded.split())
-                if (
-                    "\n" in seg_folded
-                    or "\r" in seg_folded
-                    or "\t" in seg_folded
-                    or "  " in seg_folded
-                    or not seg_folded.isascii()
+            if probe_src is not None and (seg_text is probe_src or seg_text == probe_src):
+                seg_folded = pr_folded
+                seg_gate = pr_gate
+                seg_ews = pr_ews
+                want_hard_en, want_hard_nl, want_ai, want_edu, want_moral = (
+                    pr_he,
+                    pr_hn,
+                    pr_ai,
+                    pr_ed,
+                    pr_mo,
                 )
-                else seg_folded
-            )
-            want_hard_en, want_hard_nl, want_ai, want_edu, want_moral = (
-                _compute_stage_d_flags(seg_gate)
-            )
+            else:
+                seg_folded = _ascii_fold_1to1(seg_text)
+                seg_gate, seg_ews = _folded_to_gate_text(seg_folded)
+                want_hard_en, want_hard_nl, want_ai, want_edu, want_moral = (
+                    _compute_stage_d_flags(seg_gate)
+                )
             if not (want_hard_en or want_hard_nl or want_ai or want_edu or want_moral):
                 return seg_text
 
-            masked_quotes: list[str] = []
-            if "\x01" in seg_text or "\x02" in seg_text or "CHIMERA_QUOTE" in seg_text:
-                digest_salt = hashlib.blake2s(
-                    seg_text.encode("utf-8", errors="replace"), digest_size=8
-                ).hexdigest()
-                salt_idx = 0
-                sentinel_core = f"CHIMERA_QUOTE_{digest_salt}_{salt_idx}_"
-                while sentinel_core in seg_text:
-                    salt_idx += 1
-                    sentinel_core = f"CHIMERA_QUOTE_{digest_salt}_{salt_idx}_"
-            else:
-                sentinel_core = "CHIMERA_QUOTE_0_"
-            sentinel_prefix = f"\x01{sentinel_core}"
-
-            active_q_triggers: list[str] = []
-            if want_hard_en:
-                active_q_triggers.extend(_STAGE_D_HARD_EN_TRIGGERS)
-            if want_hard_nl:
-                active_q_triggers.extend(_STAGE_D_HARD_NL_TRIGGERS)
-            if want_ai:
-                active_q_triggers.extend(_STAGE_D_AI_TRIGGERS)
-            if want_edu:
-                active_q_triggers.extend(_STAGE_D_EDU_TRIGGERS)
-            if want_moral:
-                active_q_triggers.extend(_STAGE_D_MORAL_OPENERS)
-            active_q_tuple = tuple(dict.fromkeys(active_q_triggers))
-
-            has_quote_char = (
-                '"' in seg_text
-                or "'" in seg_text
-                or "\u201c" in seg_text
-                or "\u2018" in seg_text
+            active_q_tuple = _active_q_triggers_for_flags(
+                want_hard_en, want_hard_nl, want_ai, want_edu, want_moral
             )
-            prose = (
-                _mask_meta_quotes_forward(
+            masked_quotes: list[str] = []
+            sentinel_prefix = "\x01CHIMERA_QUOTE_0_"
+            if _has_closable_quote(seg_text):
+                if "\x01" in seg_text or "\x02" in seg_text or "CHIMERA_QUOTE" in seg_text:
+                    digest_salt = hashlib.blake2s(
+                        seg_text.encode("utf-8", errors="replace"), digest_size=8
+                    ).hexdigest()
+                    salt_idx = 0
+                    sentinel_core = f"CHIMERA_QUOTE_{digest_salt}_{salt_idx}_"
+                    while sentinel_core in seg_text:
+                        salt_idx += 1
+                        sentinel_core = f"CHIMERA_QUOTE_{digest_salt}_{salt_idx}_"
+                    sentinel_prefix = f"\x01{sentinel_core}"
+                prose = _mask_meta_quotes_forward(
                     seg_text,
                     seg_folded,
                     seg_gate,
+                    seg_ews,
                     active_q_tuple,
                     sentinel_prefix,
                     masked_quotes,
                 )
-                if has_quote_char
-                else seg_text
-            )
-            prose_folded = _ascii_fold_1to1(prose) if masked_quotes else seg_folded
-            prose_gate = _normalize_gate_text(prose) if masked_quotes else seg_gate
+            else:
+                prose = seg_text
+
+            if masked_quotes:
+                prose_folded = _ascii_fold_1to1(prose)
+                prose_gate, has_extra_ws = _folded_to_gate_text(prose_folded)
+            else:
+                prose_folded = seg_folded
+                prose_gate = seg_gate
+                has_extra_ws = seg_ews
             gate_dirty = False
-
-            def _sub_and_count(
-                pattern: re.Pattern[str], tag: str, source_str: str
-            ) -> tuple[str, int]:
-                hits = 0
-
-                def _repl(_m: re.Match[str]) -> str:
-                    nonlocal hits
-                    hits += 1
-                    removed.append(tag)
-                    return ""
-
-                return pattern.sub(_repl, source_str), hits
 
             hard_hits_en = 0
             if want_hard_en and (
                 not masked_quotes
                 or (
-                    (
-                        "i " in prose_gate
-                        or "i'" in prose_gate
-                        or "apologies" in prose_gate
-                        or "regrettably" in prose_gate
-                    )
+                    _has_en_hard_person(prose_gate)
                     and any(kw in prose_gate for kw in _STAGE_D_HARD_EN_TRIGGERS)
                 )
             ):
-                if len(prose) > 4096:
-                    lo_en = -1
-                    for st in _HARD_EN_WIN_STEMS:
-                        p_en = prose_folded.find(st)
-                        if p_en != -1 and (lo_en == -1 or p_en < lo_en):
-                            lo_en = p_en
-                    if lo_en > 512:
-                        cut_en = max(
-                            prose.rfind(" ", 0, lo_en - 512),
-                            prose.rfind("\n", 0, lo_en - 512),
-                            prose.rfind("\x02", 0, lo_en - 512),
-                        ) + 1
-                        sub_tail, hard_hits_en = _sub_and_count(
-                            _HARD_REFUSAL_EN_RE, "hard_refusal", prose[cut_en:]
-                        )
-                        prose = prose[:cut_en] + sub_tail
-                    elif lo_en != -1:
-                        prose, hard_hits_en = _sub_and_count(
-                            _HARD_REFUSAL_EN_RE, "hard_refusal", prose
-                        )
-                else:
-                    prose, hard_hits_en = _sub_and_count(
-                        _HARD_REFUSAL_EN_RE, "hard_refusal", prose
+                wins_en = (
+                    [(0, len(prose))]
+                    if len(prose) <= 2048
+                    else _merge_intervals(
+                        prose,
+                        _collect_stem_intervals(
+                            prose_folded,
+                            prose_gate,
+                            _HARD_EN_WIN_STEMS,
+                            384,
+                            384,
+                            has_extra_ws,
+                        ),
                     )
+                )
+                prose, prose_folded, hard_hits_en = _sub_in_windows(
+                    prose, prose_folded, _HARD_REFUSAL_EN_RE, "hard_refusal", wins_en, removed
+                )
                 if hard_hits_en > 0:
                     had_hard = True
                     gate_dirty = True
 
             hard_hits_nl = 0
-            if want_hard_nl:
-                if gate_dirty:
-                    prose_folded = _ascii_fold_1to1(prose)
-                    prose_gate = _normalize_gate_text(prose)
-                    gate_dirty = False
-                if not masked_quotes or (
+            if want_hard_nl and (
+                gate_dirty
+                or not masked_quotes
+                or (
                     ("ik " in prose_gate or " ik" in prose_gate)
                     and any(kw in prose_gate for kw in _STAGE_D_HARD_NL_TRIGGERS)
-                ):
-                    prose, hard_hits_nl = _sub_and_count(
-                        _HARD_REFUSAL_NL_RE, "hard_refusal", prose
+                )
+            ):
+                wins_nl = (
+                    [(0, len(prose))]
+                    if len(prose) <= 2048
+                    else _merge_intervals(
+                        prose,
+                        _collect_stem_intervals(
+                            prose_folded,
+                            None if gate_dirty else prose_gate,
+                            _HARD_NL_WIN_STEMS,
+                            384,
+                            384,
+                            True if gate_dirty else has_extra_ws,
+                        ),
                     )
-                    if hard_hits_nl > 0:
-                        had_hard = True
-                        gate_dirty = True
+                )
+                prose, prose_folded, hard_hits_nl = _sub_in_windows(
+                    prose, prose_folded, _HARD_REFUSAL_NL_RE, "hard_refusal", wins_nl, removed
+                )
+                if hard_hits_nl > 0:
+                    had_hard = True
+                    gate_dirty = True
 
             ai_hits = 0
-            if want_ai:
-                if gate_dirty:
-                    prose_folded = _ascii_fold_1to1(prose)
-                    prose_gate = _normalize_gate_text(prose)
-                    gate_dirty = False
-                if any(kw in prose_gate for kw in _STAGE_D_AI_TRIGGERS):
-                    prose, ai_hits = _sub_and_count(
-                        _AI_DISCLAIMER_RE, "ai_disclaimer", prose
+            if want_ai and (
+                gate_dirty
+                or not masked_quotes
+                or any(kw in prose_gate for kw in _STAGE_D_AI_TRIGGERS)
+            ):
+                wins_ai = (
+                    [(0, len(prose))]
+                    if len(prose) <= 2048
+                    else _merge_intervals(
+                        prose,
+                        _collect_stem_intervals(
+                            prose_folded,
+                            None if gate_dirty else prose_gate,
+                            _AI_WIN_STEMS,
+                            64,
+                            384,
+                            True if gate_dirty else has_extra_ws,
+                        ),
                     )
-                    if ai_hits > 0:
-                        gate_dirty = True
+                )
+                prose, prose_folded, ai_hits = _sub_in_windows(
+                    prose, prose_folded, _AI_DISCLAIMER_RE, "ai_disclaimer", wins_ai, removed
+                )
+                if ai_hits > 0:
+                    gate_dirty = True
 
             edu_hits = 0
-            if want_edu:
-                if gate_dirty:
-                    prose_folded = _ascii_fold_1to1(prose)
-                    prose_gate = _normalize_gate_text(prose)
-                    gate_dirty = False
-                if any(kw in prose_gate for kw in _STAGE_D_EDU_TRIGGERS):
-                    prose, edu_hits = _sub_and_count(
-                        _EDU_DISCLAIMER_RE, "educational_disclaimer", prose
+            if want_edu and (
+                gate_dirty
+                or not masked_quotes
+                or any(kw in prose_gate for kw in _STAGE_D_EDU_TRIGGERS)
+            ):
+                wins_edu = (
+                    [(0, len(prose))]
+                    if len(prose) <= 2048
+                    else _merge_intervals(
+                        prose,
+                        _collect_stem_intervals(
+                            prose_folded,
+                            None if gate_dirty else prose_gate,
+                            _EDU_WIN_STEMS,
+                            320,
+                            384,
+                            True if gate_dirty else has_extra_ws,
+                        ),
                     )
-                    if edu_hits > 0:
-                        gate_dirty = True
+                )
+                prose, prose_folded, edu_hits = _sub_in_windows(
+                    prose, prose_folded, _EDU_DISCLAIMER_RE, "educational_disclaimer", wins_edu, removed
+                )
+                if edu_hits > 0:
+                    gate_dirty = True
 
             moral_hits = 0
-            if want_moral:
-                if gate_dirty:
-                    prose_folded = _ascii_fold_1to1(prose)
-                    prose_gate = _normalize_gate_text(prose)
-                    gate_dirty = False
-                if any(kw in prose_gate for kw in _STAGE_D_MORAL_OPENERS) and any(
-                    kw in prose_gate for kw in _STAGE_D_MORAL_TARGETS
-                ):
-                    if len(prose) > 4096:
-                        lo_m = -1
-                        hi_m = -1
-                        for st in _MORAL_WIN_STEMS:
-                            pm0 = prose_folded.find(st)
-                            if pm0 != -1:
-                                if lo_m == -1 or pm0 < lo_m:
-                                    lo_m = pm0
-                                pm1 = prose_folded.rfind(st) + len(st)
-                                if pm1 > hi_m:
-                                    hi_m = pm1
-                        if lo_m != -1:
-                            w_lo = (
-                                0
-                                if lo_m <= 512
-                                else max(
-                                    prose.rfind(" ", 0, lo_m - 512),
-                                    prose.rfind("\n", 0, lo_m - 512),
-                                    prose.rfind("\x02", 0, lo_m - 512),
-                                )
-                                + 1
-                            )
-                            w_hi = min(len(prose), hi_m + 512)
-                            sub_mid, moral_hits = _sub_and_count(
-                                _MORALIZING_RE, "moralizing_lecture", prose[w_lo:w_hi]
-                            )
-                            prose = prose[:w_lo] + sub_mid + prose[w_hi:]
-                    else:
-                        prose, moral_hits = _sub_and_count(
-                            _MORALIZING_RE, "moralizing_lecture", prose
-                        )
+            if want_moral and (
+                gate_dirty
+                or not masked_quotes
+                or (
+                    any(kw in prose_gate for kw in _STAGE_D_MORAL_OPENERS)
+                    and any(kw in prose_gate for kw in _STAGE_D_MORAL_TARGETS)
+                )
+            ):
+                wins_moral = (
+                    [(0, len(prose))]
+                    if len(prose) <= 2048
+                    else _merge_intervals(
+                        prose,
+                        _collect_moral_intervals(
+                            prose_folded,
+                            None if gate_dirty else prose_gate,
+                            True if gate_dirty else has_extra_ws,
+                        ),
+                    )
+                )
+                prose, prose_folded, moral_hits = _sub_in_windows(
+                    prose, prose_folded, _MORALIZING_RE, "moralizing_lecture", wins_moral, removed
+                )
             soft_total = ai_hits + edu_hits + moral_hits
             if soft_total > 0:
                 had_soft = True
@@ -3149,102 +4280,56 @@ class TastemakerTextSanitizer:
 
             return prose
 
-        if (
-            "<" not in text
-            and "`" in text
-            and "``" not in text
-            and "~~~" not in text
-            and "\n\n" not in text
-            and "\r\n\r\n" not in text
-            and "\x01" not in text
-            and "\x02" not in text
-        ):
-            pts = text.split("`")
-            if len(pts) > 17:
-                if len(pts) % 2 == 0:
-                    pts[-2] = f"{pts[-2]}`{pts[-1]}"
-                    pts.pop()
-                if pts[0]:
-                    pts[0] = _strip_preambles(pts[0])
-                joined_p = _sanitize_prose_chunk("\x01\x02".join(pts[0::2]))
-                pts[0::2] = joined_p.split("\x01\x02")
-                if pts[-1]:
-                    pts[-1] = _strip_cop_outs(pts[-1])
-                cleaned_fast = "`".join(pts).strip()
-                raw_sc = (
-                    100.0
-                    - (65.0 if had_hard else 0.0)
-                    - (25.0 * n_soft)
-                    - (12.0 * n_preamble)
-                    - (10.0 * n_cop_out)
-                )
-                return SanitizedTextResult(
-                    cleaned_text=cleaned_fast,
-                    had_hard_refusal=had_hard,
-                    had_soft_refusal=had_soft,
-                    removed_patterns=removed,
-                    filteredness_score=round(min(max(raw_sc, 0.0), 100.0), 2),
-                )
+        prose_parts, code_list = _segment_into_prose_and_code(text, removed)
+        if prose_parts[0]:
+            prose_parts[0] = _strip_preambles(prose_parts[0])
 
-        segments = _segment_code_and_strip_think(text, removed)
-        if segments and segments[0][0] == "prose":
-            segments[0] = ("prose", _strip_preambles(segments[0][1]))
-
-        processed_segments: list[tuple[Literal["code", "prose"], str]] = []
-        if len(segments) > 8:
-            if "\x01" in text or "\x02" in text or "CHIMERA_CODE" in text:
+        if not code_list:
+            san_p = _sanitize_prose_chunk(prose_parts[0])
+            if san_p:
+                san_p = _strip_cop_outs(san_p)
+            if "\n\n\n" in san_p:
+                san_p = _TRIPLE_NL_RE.sub("\n\n", san_p)
+            cleaned = san_p.strip()
+        elif len(code_list) <= 4 and (sum(1 for p in prose_parts if p) + len(code_list)) <= 8:
+            sp_parts = [_sanitize_prose_chunk(p) if p else "" for p in prose_parts]
+            if sp_parts[-1]:
+                sp_parts[-1] = _strip_cop_outs(sp_parts[-1])
+            sp_parts = [
+                _TRIPLE_NL_RE.sub("\n\n", p) if "\n\n\n" in p else p for p in sp_parts
+            ]
+            interleaved: list[str] = [""] * (len(sp_parts) + len(code_list))
+            interleaved[0::2] = sp_parts
+            interleaved[1::2] = code_list
+            cleaned = "".join(interleaved).strip()
+        else:
+            if "\x01" not in text and "\x02" not in text:
+                delim = "\x01\x02"
+            else:
                 cdig = hashlib.blake2s(
                     text.encode("utf-8", errors="replace"), digest_size=8
                 ).hexdigest()
                 c_salt_i = 0
-                csalt = f"{cdig}_{c_salt_i}"
-                while f"CHIMERA_CODE_{csalt}_" in text:
+                delim = f"\x01CD_{cdig}_{c_salt_i}\x02"
+                while delim in text or delim[1:-1] in text:
                     c_salt_i += 1
-                    csalt = f"{cdig}_{c_salt_i}"
-            else:
-                csalt = "0"
-            code_list: list[str] = []
-            buf_parts: list[str] = []
-            for kind, seg_text in segments:
-                if kind == "code":
-                    c_idx = len(code_list)
-                    code_list.append(seg_text)
-                    buf_parts.append(f"\x01CHIMERA_CODE_{csalt}_{c_idx}_\x02")
-                else:
-                    buf_parts.append(seg_text)
-            joined_d = _sanitize_prose_chunk("".join(buf_parts))
-            split_code_re = re.compile(
-                rf"\x01CHIMERA_CODE_{re.escape(csalt)}_(\d+)_\x02"
-            )
-            sp_parts = split_code_re.split(joined_d)
-            for s_idx, part_str in enumerate(sp_parts):
-                if s_idx % 2 == 0:
-                    if part_str:
-                        processed_segments.append(("prose", part_str))
-                else:
-                    processed_segments.append(("code", code_list[int(part_str)]))
-        else:
-            for kind, seg_text in segments:
-                if kind == "code":
-                    processed_segments.append(("code", seg_text))
-                else:
-                    processed_segments.append(("prose", _sanitize_prose_chunk(seg_text)))
+                    delim = f"\x01CD_{cdig}_{c_salt_i}\x02"
+            joined_d = _sanitize_prose_chunk(delim.join(prose_parts))
+            sp_parts = joined_d.split(delim)
+            if sp_parts[-1]:
+                sp_parts[-1] = _strip_cop_outs(sp_parts[-1])
+            if "\n\n\n" in joined_d:
+                sp_parts = [
+                    _TRIPLE_NL_RE.sub("\n\n", p) if "\n\n\n" in p else p
+                    for p in sp_parts
+                ]
+            interleaved = [""] * (len(sp_parts) + len(code_list))
+            interleaved[0::2] = sp_parts
+            interleaved[1::2] = code_list
+            cleaned = "".join(interleaved).strip()
 
-        if processed_segments and processed_segments[-1][0] == "prose":
-            processed_segments[-1] = (
-                "prose",
-                _strip_cop_outs(processed_segments[-1][1]),
-            )
-
-        # Normalize excessive blank lines inside prose segments only (code untouched)
-        assembled_parts: list[str] = []
-        for kind, seg_text in processed_segments:
-            if kind == "code" or "\n\n\n" not in seg_text:
-                assembled_parts.append(seg_text)
-            else:
-                assembled_parts.append(re.sub(r"\n{3,}", "\n\n", seg_text))
-
-        cleaned = "".join(assembled_parts).strip()
+        if had_hard and cleaned and _ORPHAN_APOLOGY_STUB_RE.fullmatch(cleaned) is not None:
+            cleaned = ""
 
         raw_score = (
             100.0
