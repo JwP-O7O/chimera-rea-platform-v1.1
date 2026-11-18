@@ -1,5 +1,5 @@
 {
-  "revision_id": 31,
+  "revision_id": 37,
   "active_epic": "Custom AI Harness Architecture & Autonomous Development",
   "baseline_milestones": [
     {
@@ -207,9 +207,9 @@
       "task_type": "EXECUTION",
       "target": "AI Harness Core",
       "tier": "Tier 2: Executie",
-      "assigned_agent": "antigravity-builder",
+      "assigned_agent": "sub_orch_m4",
       "assigned_model": "gemini-3.6-flash",
-      "status": "READY",
+      "status": "DONE",
       "priority": "HIGH",
       "depends_on": [
         "TASK-CHIMERA-M2",
@@ -218,12 +218,14 @@
       "subtasks": [],
       "parent_task_id": null,
       "created_at": "2026-11-16T21:06:20Z",
-      "started_at": null,
-      "completed_at": null,
+      "started_at": "2026-11-18T21:19:43Z",
+      "completed_at": "2026-11-18T21:19:43Z",
       "output_artifact": "/data/data/com.termux/files/home/teamwork_projects/chimera_harness_design/chimera/layer5_tools.py",
-      "findings_count": 0,
-      "findings_summary": "",
-      "cumulative_knowledge": [],
+      "findings_count": 6,
+      "findings_summary": "Implemented Layer 5 ProcessIsolatedToolRunner (os.setsid + killpg SIGKILL + reaping), Hermes NL/EN interceptor, allowlist realpath canonicalizer, 255-schema REA loader, StdioMCPClient, MCPRouter, and live REAToolBridge with EvidenceStore + ObligationLedger verification.",
+      "cumulative_knowledge": [
+        "rea analyze-javascript-application emits NDJSON progress on stderr and >16KB JSON on stdout; inspect_artifact MCP requires prior open_binary/open_bundle_resources while CLI accepts positional path; act_on_build_computer.path is a coordinate array skipped by allowlist realpath."
+      ],
       "retry_count": 0,
       "deduction_rule": null,
       "audit_trail": [
@@ -232,6 +234,19 @@
           "event": "CREATED",
           "actor": "chimera-m1",
           "status": "BLOCKED"
+        },
+        {
+          "timestamp": "2026-11-18T21:19:43Z",
+          "event": "CLAIMED",
+          "actor": "sub_orch_m4",
+          "node_id": "local_s26u"
+        },
+        {
+          "timestamp": "2026-11-18T21:19:43Z",
+          "event": "COMPLETED",
+          "actor": "sub_orch_m4",
+          "node_id": "local_s26u",
+          "summary": "Implemented Layer 5 ProcessIsolatedToolRunner (os.setsid + killpg SIGKILL + reaping), Hermes NL/EN interceptor, allowlist realpath canonicalizer, 255-schema REA loader, StdioMCPClient, MCPRouter, and live REAToolBridge with EvidenceStore + ObligationLedger verification."
         }
       ]
     },
@@ -242,9 +257,9 @@
       "task_type": "EXECUTION",
       "target": "AI Harness Core",
       "tier": "Tier 2: Executie",
-      "assigned_agent": "antigravity-builder",
+      "assigned_agent": "sub_orch_m4",
       "assigned_model": "gemini-3.6-flash",
-      "status": "BLOCKED",
+      "status": "DONE",
       "priority": "HIGH",
       "depends_on": [
         "TASK-CHIMERA-M4"
@@ -252,12 +267,14 @@
       "subtasks": [],
       "parent_task_id": null,
       "created_at": "2026-11-16T21:06:20Z",
-      "started_at": null,
-      "completed_at": null,
+      "started_at": "2026-11-18T21:19:43Z",
+      "completed_at": "2026-11-18T21:19:43Z",
       "output_artifact": "/data/data/com.termux/files/home/teamwork_projects/chimera_harness_design/chimera/skills_registry.py",
-      "findings_count": 0,
-      "findings_summary": "",
-      "cumulative_knowledge": [],
+      "findings_count": 5,
+      "findings_summary": "Implemented ChimeraSkillAndToolRegistry with 4-tier 24-skill discovery (9 custom/REA + 15 builtin), alias & slash metadata indexing, corrupt extra-root isolation, jailed progressive disclosure & script exec, and Hermes CoW <managed_root>/{skills,tools}/ lifecycle preserving FrozenPrefixBuilder SHA-256 invariance.",
+      "cumulative_knowledge": [
+        "41 host SKILL.md entries deduplicate to 24 unique skills with 3 dir_name/canonical_name mismatches (chimera/chimera-core, native_swarm/swarm, antigravity_guide/antigravity-guide) and 4 disable-slash-command skills; CoW preserves origin_tier counts and delivers tool JSON args simultaneously on stdin, sys.argv[1], and CHIMERA_TOOL_ARGS."
+      ],
       "retry_count": 0,
       "deduction_rule": null,
       "audit_trail": [
@@ -266,6 +283,19 @@
           "event": "CREATED",
           "actor": "chimera-m1",
           "status": "BLOCKED"
+        },
+        {
+          "timestamp": "2026-11-18T21:19:43Z",
+          "event": "CLAIMED",
+          "actor": "sub_orch_m4",
+          "node_id": "local_s26u"
+        },
+        {
+          "timestamp": "2026-11-18T21:19:43Z",
+          "event": "COMPLETED",
+          "actor": "sub_orch_m4",
+          "node_id": "local_s26u",
+          "summary": "Implemented ChimeraSkillAndToolRegistry with 4-tier 24-skill discovery (9 custom/REA + 15 builtin), alias & slash metadata indexing, corrupt extra-root isolation, jailed progressive disclosure & script exec, and Hermes CoW <managed_root>/{skills,tools}/ lifecycle preserving FrozenPrefixBuilder SHA-256 invariance."
         }
       ]
     },
@@ -278,7 +308,7 @@
       "tier": "Tier 2: Executie",
       "assigned_agent": "antigravity-builder",
       "assigned_model": "gemini-3.6-flash",
-      "status": "BLOCKED",
+      "status": "READY",
       "priority": "HIGH",
       "depends_on": [
         "TASK-CHIMERA-M4B"
@@ -376,10 +406,10 @@
     "holder_node": "unlocked",
     "acquired_at": null,
     "expires_at": null,
-    "lease_epoch": 8
+    "lease_epoch": 9
   },
   "nodes_telemetry": {
-    "local_s26u_heartbeat": "2026-11-17T09:12:55Z",
+    "local_s26u_heartbeat": "2026-11-18T21:19:43Z",
     "hetzner_vps_heartbeat": "2026-11-16T06:28:00Z",
     "active_primary_node": "local_s26u",
     "inactivity_watchdog_status": "HEALTHY"
@@ -389,6 +419,8 @@
     "M0 Blueprint verified: 7 layers, G0-G4 gates, Section 6 JSON contracts, Python 3.14 stdlib + SQLite FTS5 + rea@6.9.0",
     "M1 verified: 255 REA MCP schemas and 24 SKILL.md frontmatters validated in 100% Python 3.14 stdlib; G0-G4 & Termux <=1.5B/<250MB guards active; TASK-CHIMERA-M2 and M3 unblocked to READY",
     "M2 verified: 20-domain EN/NL AutoTune (3x/1x weighting), Turn-0 prefill & Tastemaker zero-filler sanitizer (G0), SHA-256 FrozenPrefixBuilder (24 skills, 255 REA tools), UTF-8 16KB truncator, reachable 4-stage TokenDeficitCompactor, L0-L2 pyramid, and 100:1 recon distiller (G1)",
-    "Layer 4 enforces Two-Pass O(V+E) DAG-safe and >4300-digit-int-safe canonical JSON, FTS5 double-quote escaping, decoupled REA envelope evidence_id vs blob sha256 verification, strict os.path.realpath(..., strict=True) + tracked_abspath symlink retargeting/stale-hash invalidation, dual-anchored sqlite_sequence + audit_chain_meta Merkle tail/wipe detection, and ProvenanceLevel.UNTRUSTED_TAINTED memory quarantine."
+    "Layer 4 enforces Two-Pass O(V+E) DAG-safe and >4300-digit-int-safe canonical JSON, FTS5 double-quote escaping, decoupled REA envelope evidence_id vs blob sha256 verification, strict os.path.realpath(..., strict=True) + tracked_abspath symlink retargeting/stale-hash invalidation, dual-anchored sqlite_sequence + audit_chain_meta Merkle tail/wipe detection, and ProvenanceLevel.UNTRUSTED_TAINTED memory quarantine.",
+    "rea analyze-javascript-application emits NDJSON progress on stderr and >16KB JSON on stdout; inspect_artifact MCP requires prior open_binary/open_bundle_resources while CLI accepts positional path; act_on_build_computer.path is a coordinate array skipped by allowlist realpath.",
+    "41 host SKILL.md entries deduplicate to 24 unique skills with 3 dir_name/canonical_name mismatches (chimera/chimera-core, native_swarm/swarm, antigravity_guide/antigravity-guide) and 4 disable-slash-command skills; CoW preserves origin_tier counts and delivers tool JSON args simultaneously on stdin, sys.argv[1], and CHIMERA_TOOL_ARGS."
   ]
 }
