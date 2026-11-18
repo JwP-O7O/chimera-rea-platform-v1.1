@@ -173,17 +173,37 @@ def _os_error_label(exc: OSError) -> str:
     return type(exc).__name__
 
 
+def _is_clean_bound_path_str(val: Any, *, require_abs: bool = True) -> bool:
+    """Return True iff val is a genuine NUL-free, non-blank UTF-8 str (and absolute when required)."""
+    if type(val) is not str:
+        return False
+    if not val.strip() or "\x00" in val:
+        return False
+    try:
+        val.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    if require_abs and not os.path.isabs(val):
+        return False
+    return True
+
+
 def _parse_id_list_json(
     raw_json: Any, id_regex: Any
 ) -> tuple[list[str], bool]:
     """Safely decode a SQLite JSON array of regex-validated ID strings without crashing on OOB corruption."""
-    if not isinstance(raw_json, str):
+    if type(raw_json) is not str or "\x00" in raw_json:
         return [], True
     try:
+        raw_json.encode("utf-8")
+        _enforce_raw_json_depth(raw_json, _MAX_JSON_DEPTH)
         parsed = json.loads(raw_json)
-    except (ValueError, TypeError):
+        _enforce_json_depth(parsed, _MAX_JSON_DEPTH)
+    except TimeoutError:
+        raise
+    except (ValueError, TypeError, RecursionError, EvidenceIntegrityError):
         return [], True
-    if not isinstance(parsed, list):
+    if type(parsed) is not list:
         return [], True
     clean_ids: list[str] = []
     corrupt = False
@@ -388,6 +408,36 @@ def _parse_canonical_int(num_str: str) -> int:
     return result
 
 
+def _enforce_raw_json_depth(
+    raw_json: str, max_depth: int = _MAX_JSON_DEPTH
+) -> None:
+    """Iteratively scan raw JSON text nesting depth before json.loads to prevent C-stack RecursionError."""
+    limit = max_depth + 1
+    depth = 0
+    in_str = False
+    escaped = False
+    for ch in raw_json:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "[" or ch == "{":
+                depth += 1
+                if depth > limit:
+                    raise ValueError(
+                        f"Maximum JSON nesting depth ({max_depth}) exceeded"
+                    )
+            elif ch == "]" or ch == "}":
+                if depth > 0:
+                    depth -= 1
+
+
 def _enforce_json_depth(root: Any, max_depth: int = _MAX_JSON_DEPTH) -> None:
     """Iteratively enforce canonical JSON nesting depth without Python call-stack recursion."""
     stack: list[tuple[Any, int]] = [(root, 0)]
@@ -419,6 +469,7 @@ def _enforce_json_depth(root: Any, max_depth: int = _MAX_JSON_DEPTH) -> None:
 
 def _loads_canonical_json(raw_json: str) -> Any:
     """Deserialize JSON text while enforcing bounded nesting depth and >4300-digit canonical integers."""
+    _enforce_raw_json_depth(raw_json, _MAX_JSON_DEPTH)
     parsed = json.loads(raw_json, parse_int=_parse_canonical_int)
     _enforce_json_depth(parsed, _MAX_JSON_DEPTH)
     return parsed
@@ -1572,31 +1623,78 @@ class ResidualUnknownMachine:
     @classmethod
     def _validate_unknown_row(cls, row: sqlite3.Row) -> dict[str, Any]:
         unk_preview = _safe_value_preview(row["unknown_id"])
-        for ts_col in ("created_at", "updated_at"):
-            ts_val = row[ts_col]
+        for str_col in (
+            "unknown_id",
+            "obligation_id",
+            "boundary",
+            "reason",
+            "recommended_probe",
+            "status",
+            "created_at",
+            "updated_at",
+        ):
+            col_val = row[str_col]
             if (
-                not isinstance(ts_val, str)
-                or not ts_val.strip()
-                or "\x00" in ts_val
+                type(col_val) is not str
+                or not col_val.strip()
+                or "\x00" in col_val
             ):
                 raise EvidenceIntegrityError(
-                    f"Corrupted {ts_col} in residual_unknowns for {unk_preview}"
+                    f"Corrupted {str_col} in residual_unknowns for {unk_preview}"
                 )
             try:
-                _raw_str(ts_val).encode("utf-8")
+                col_val.encode("utf-8")
             except UnicodeEncodeError as exc:
                 raise EvidenceIntegrityError(
-                    f"Invalid UTF-8 in {ts_col} for {unk_preview}"
+                    f"Invalid UTF-8 in {str_col} for {unk_preview}"
                 ) from exc
+
+        uid_val = row["unknown_id"]
+        if not UNKNOWN_ID_RE.match(uid_val):
+            raise EvidenceIntegrityError(
+                f"Corrupted unknown_id {unk_preview} in residual_unknowns"
+            )
+        oid_val = row["obligation_id"]
+        if not OBLIGATION_ID_RE.match(oid_val):
+            raise EvidenceIntegrityError(
+                f"Corrupted obligation_id {_safe_value_preview(oid_val)} for {unk_preview}"
+            )
+        st_val = row["status"]
+        if st_val not in VALID_UNKNOWN_STATUSES:
+            raise EvidenceIntegrityError(
+                f"Corrupted status {_safe_value_preview(st_val)} for {unk_preview}"
+            )
+        rbe_val = row["resolved_by_evidence"]
+        if st_val != "RESOLVED":
+            if rbe_val is not None:
+                raise EvidenceIntegrityError(
+                    f"Unexpected resolved_by_evidence on {st_val} unknown {unk_preview}"
+                )
+        else:
+            if (
+                type(rbe_val) is not str
+                or "\x00" in rbe_val
+                or not EVIDENCE_ID_RE.match(rbe_val)
+            ):
+                raise EvidenceIntegrityError(
+                    f"Corrupted resolved_by_evidence {_safe_value_preview(rbe_val)} for {unk_preview}"
+                )
+            try:
+                rbe_val.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise EvidenceIntegrityError(
+                    f"Invalid UTF-8 in resolved_by_evidence for {unk_preview}"
+                ) from exc
+
         try:
             unk = ResidualUnknown(
-                unknown_id=row["unknown_id"],
-                obligation_id=row["obligation_id"],
+                unknown_id=uid_val,
+                obligation_id=oid_val,
                 boundary=row["boundary"],
                 reason=row["reason"],
                 recommended_probe=row["recommended_probe"],
-                status=row["status"],
-                resolved_by_evidence=row["resolved_by_evidence"],
+                status=st_val,
+                resolved_by_evidence=rbe_val,
             )
             return cls._emit_verified_dict(unk)
         except TimeoutError:
@@ -1818,7 +1916,7 @@ class ResidualUnknownMachine:
         now = utc_now_iso()
         with self._db.write_tx() as conn:
             rows = conn.execute(
-                "SELECT * FROM residual_unknowns WHERE obligation_id = ? AND status != 'RESOLVED'",
+                "SELECT * FROM residual_unknowns WHERE obligation_id = ?",
                 (obligation_id,),
             ).fetchall()
             for row in rows:
@@ -1830,24 +1928,47 @@ class ResidualUnknownMachine:
                     if (preferred_unknown_id == uid and preferred_ev_id is not None)
                     else evidence_id
                 )
-                unk = ResidualUnknown(
-                    unknown_id=uid,
-                    obligation_id=row["obligation_id"],
-                    boundary=row["boundary"],
-                    reason=row["reason"],
-                    recommended_probe=row["recommended_probe"],
-                    status="RESOLVED",
-                    resolved_by_evidence=ev_used,
-                )
-                self._emit_verified_dict(unk)
-                conn.execute(
-                    """
-                    UPDATE residual_unknowns
-                    SET status = 'RESOLVED', resolved_by_evidence = ?, updated_at = ?
-                    WHERE unknown_id = ?
-                    """,
-                    (ev_used, now, uid),
-                )
+                if row["status"] != "RESOLVED":
+                    unk = ResidualUnknown(
+                        unknown_id=uid,
+                        obligation_id=row["obligation_id"],
+                        boundary=row["boundary"],
+                        reason=row["reason"],
+                        recommended_probe=row["recommended_probe"],
+                        status="RESOLVED",
+                        resolved_by_evidence=ev_used,
+                    )
+                    self._emit_verified_dict(unk)
+                    conn.execute(
+                        """
+                        UPDATE residual_unknowns
+                        SET status = 'RESOLVED', resolved_by_evidence = ?, updated_at = ?
+                        WHERE unknown_id = ?
+                        """,
+                        (ev_used, now, uid),
+                    )
+                elif (
+                    row["reason"] == "contradiction"
+                    and row["resolved_by_evidence"] != ev_used
+                ):
+                    unk_refresh = ResidualUnknown(
+                        unknown_id=uid,
+                        obligation_id=row["obligation_id"],
+                        boundary=row["boundary"],
+                        reason=row["reason"],
+                        recommended_probe=row["recommended_probe"],
+                        status="RESOLVED",
+                        resolved_by_evidence=ev_used,
+                    )
+                    self._emit_verified_dict(unk_refresh)
+                    conn.execute(
+                        """
+                        UPDATE residual_unknowns
+                        SET resolved_by_evidence = ?, updated_at = ?
+                        WHERE unknown_id = ?
+                        """,
+                        (ev_used, now, uid),
+                    )
 
     def resolve_unknown(
         self, unknown_id: str, evidence_id: str
@@ -1996,11 +2117,32 @@ class ObligationLedger:
                     tracked_abspath TEXT,
                     baseline_realpath TEXT,
                     empirical INTEGER NOT NULL DEFAULT 1,
+                    attach_epoch INTEGER NOT NULL DEFAULT 0,
+                    slot_epochs_json TEXT NOT NULL DEFAULT '{}',
+                    last_verified_epoch INTEGER NOT NULL DEFAULT -1,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
                 """
             )
+            existing_cols = {
+                str(col_row["name"])
+                for col_row in conn.execute(
+                    "PRAGMA table_info(obligations)"
+                ).fetchall()
+            }
+            if "attach_epoch" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE obligations ADD COLUMN attach_epoch INTEGER NOT NULL DEFAULT 0"
+                )
+            if "slot_epochs_json" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE obligations ADD COLUMN slot_epochs_json TEXT NOT NULL DEFAULT '{}'"
+                )
+            if "last_verified_epoch" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE obligations ADD COLUMN last_verified_epoch INTEGER NOT NULL DEFAULT -1"
+                )
 
     def close(self) -> None:
         if not self._closed:
@@ -2033,11 +2175,24 @@ class ObligationLedger:
     @staticmethod
     def _validate_obligation_row_columns(
         row: sqlite3.Row,
-    ) -> tuple[str, str, str, str, str, Optional[str], Optional[str], bool]:
-        """Validate core obligations SQLite columns and sanitize bound artifact columns."""
+    ) -> tuple[
+        str,
+        str,
+        str,
+        str,
+        str,
+        Optional[str],
+        Optional[str],
+        bool,
+        int,
+        dict[str, int],
+        int,
+        bool,
+    ]:
+        """Validate core obligations SQLite columns and sanitize bound artifact & epoch columns."""
         obl_id = row["obligation_id"]
         obl_preview = _safe_value_preview(obl_id)
-        if not isinstance(obl_id, str) or not OBLIGATION_ID_RE.match(obl_id):
+        if type(obl_id) is not str or not OBLIGATION_ID_RE.match(obl_id):
             raise EvidenceIntegrityError(
                 f"Corrupted obligation_id {obl_preview} in obligations table"
             )
@@ -2045,7 +2200,7 @@ class ObligationLedger:
         claim = row["claim"]
         for col_name, col_val in (("boundary", boundary), ("claim", claim)):
             if (
-                not isinstance(col_val, str)
+                type(col_val) is not str
                 or not col_val.strip()
                 or "\x00" in col_val
             ):
@@ -2053,38 +2208,34 @@ class ObligationLedger:
                     f"Corrupted {col_name} in obligations for {obl_preview}"
                 )
             try:
-                _raw_str(col_val).encode("utf-8")
+                col_val.encode("utf-8")
             except UnicodeEncodeError as exc:
                 raise EvidenceIntegrityError(
                     f"Invalid UTF-8 in {col_name} for {obl_preview}"
                 ) from exc
 
         req_auth = row["required_authority"]
-        if not isinstance(req_auth, str) or req_auth not in AUTHORITY_RANK:
+        if type(req_auth) is not str or req_auth not in AUTHORITY_RANK:
             raise EvidenceIntegrityError(
                 f"Corrupted required_authority {_safe_value_preview(req_auth)} for {obl_preview}"
             )
         raw_status = row["status"]
         if (
-            not isinstance(raw_status, str)
+            type(raw_status) is not str
             or raw_status not in VALID_OBLIGATION_STATUSES
         ):
             raise EvidenceIntegrityError(
                 f"Corrupted status {_safe_value_preview(raw_status)} for {obl_preview}"
             )
         raw_emp = row["empirical"]
-        if (
-            isinstance(raw_emp, bool)
-            or not isinstance(raw_emp, int)
-            or raw_emp not in (0, 1)
-        ):
+        if type(raw_emp) is not int or raw_emp not in (0, 1):
             raise EvidenceIntegrityError(
                 f"Corrupted empirical flag {_safe_value_preview(raw_emp)} for {obl_preview}"
             )
         for ts_col in ("created_at", "updated_at"):
             ts_val = row[ts_col]
             if (
-                not isinstance(ts_val, str)
+                type(ts_val) is not str
                 or not ts_val.strip()
                 or "\x00" in ts_val
             ):
@@ -2092,7 +2243,7 @@ class ObligationLedger:
                     f"Corrupted {ts_col} in obligations for {obl_preview}"
                 )
             try:
-                _raw_str(ts_val).encode("utf-8")
+                ts_val.encode("utf-8")
             except UnicodeEncodeError as exc:
                 raise EvidenceIntegrityError(
                     f"Invalid UTF-8 in {ts_col} for {obl_preview}"
@@ -2100,41 +2251,30 @@ class ObligationLedger:
 
         art_path = row["artifact_path"]
         if art_path is not None:
-            if (
-                not isinstance(art_path, str)
-                or not art_path.strip()
-                or "\x00" in art_path
-            ):
+            if not _is_clean_bound_path_str(art_path, require_abs=False):
                 raise EvidenceIntegrityError(
                     f"Corrupted artifact_path in obligations for {obl_preview}"
                 )
-            try:
-                _raw_str(art_path).encode("utf-8")
-            except UnicodeEncodeError as exc:
-                raise EvidenceIntegrityError(
-                    f"Invalid UTF-8 in artifact_path for {obl_preview}"
-                ) from exc
 
         raw_tracked = row["tracked_abspath"]
         raw_base = row["baseline_realpath"]
         raw_sha = row["artifact_sha256"]
 
+        art_abs_valid = art_path is None or _is_clean_bound_path_str(
+            art_path, require_abs=True
+        )
         sha_valid = raw_sha is None or (
-            isinstance(raw_sha, str) and bool(SHA256_HEX_RE.match(raw_sha))
+            type(raw_sha) is str and bool(SHA256_HEX_RE.match(raw_sha))
         )
-        tracked_valid = raw_tracked is None or (
-            isinstance(raw_tracked, str)
-            and bool(raw_tracked)
-            and "\x00" not in raw_tracked
+        tracked_valid = raw_tracked is None or _is_clean_bound_path_str(
+            raw_tracked, require_abs=True
         )
-        base_valid = raw_base is None or (
-            isinstance(raw_base, str)
-            and bool(raw_base)
-            and "\x00" not in raw_base
+        base_valid = raw_base is None or _is_clean_bound_path_str(
+            raw_base, require_abs=True
         )
 
         bound_cols_tampered = False
-        if not (sha_valid and tracked_valid and base_valid):
+        if not (art_abs_valid and sha_valid and tracked_valid and base_valid):
             bound_cols_tampered = True
         elif art_path is None:
             if (
@@ -2151,20 +2291,120 @@ class ObligationLedger:
             elif raw_sha is not None and raw_base is None:
                 bound_cols_tampered = True
 
+        raw_attach_epoch = row["attach_epoch"]
+        raw_slot_epochs_json = row["slot_epochs_json"]
+        raw_last_ver_epoch = row["last_verified_epoch"]
+
+        epoch_cols_tampered = False
+        parsed_slot_epochs: dict[str, int] = {}
+        if (
+            type(raw_attach_epoch) is not int
+            or raw_attach_epoch < 0
+            or raw_attach_epoch.bit_length() > 63
+        ):
+            epoch_cols_tampered = True
+        elif (
+            type(raw_last_ver_epoch) is not int
+            or raw_last_ver_epoch < -1
+            or raw_last_ver_epoch > raw_attach_epoch
+            or (raw_status == "PENDING" and raw_last_ver_epoch != -1)
+        ):
+            epoch_cols_tampered = True
+        elif (
+            type(raw_slot_epochs_json) is not str
+            or "\x00" in raw_slot_epochs_json
+        ):
+            epoch_cols_tampered = True
+        else:
+            try:
+                raw_slot_epochs_json.encode("utf-8")
+                _enforce_raw_json_depth(raw_slot_epochs_json, _MAX_JSON_DEPTH)
+                loaded_epochs = json.loads(
+                    raw_slot_epochs_json, parse_int=_parse_canonical_int
+                )
+                _enforce_json_depth(loaded_epochs, _MAX_JSON_DEPTH)
+            except TimeoutError:
+                raise
+            except (
+                ValueError,
+                TypeError,
+                RecursionError,
+                EvidenceIntegrityError,
+            ):
+                epoch_cols_tampered = True
+                loaded_epochs = None
+            if not epoch_cols_tampered:
+                if type(loaded_epochs) is not dict:
+                    epoch_cols_tampered = True
+                else:
+                    for ek, ev_ep in loaded_epochs.items():
+                        if (
+                            type(ek) is not str
+                            or not EVIDENCE_ID_RE.match(ek)
+                            or type(ev_ep) is not int
+                            or ev_ep < 1
+                            or ev_ep > raw_attach_epoch
+                        ):
+                            epoch_cols_tampered = True
+                            break
+                        parsed_slot_epochs[ek] = ev_ep
+
+        if not epoch_cols_tampered:
+            if (
+                raw_status == "VERIFIED"
+                and raw_last_ver_epoch < 0
+                and not (raw_attach_epoch == 0 and not parsed_slot_epochs)
+            ):
+                epoch_cols_tampered = True
+            else:
+                sup_for_ep, sup_bad_for_ep = _parse_id_list_json(
+                    row["supporting_evidence_json"], EVIDENCE_ID_RE
+                )
+                if not sup_bad_for_ep:
+                    sup_set = set(sup_for_ep)
+                    if not set(parsed_slot_epochs.keys()).issubset(sup_set):
+                        epoch_cols_tampered = True
+                    elif raw_attach_epoch > 0 and set(
+                        parsed_slot_epochs.keys()
+                    ) != sup_set:
+                        epoch_cols_tampered = True
+
+        if epoch_cols_tampered:
+            bound_cols_tampered = True
+            sanitized_attach_epoch = (
+                raw_attach_epoch
+                if (
+                    type(raw_attach_epoch) is int
+                    and 0 <= raw_attach_epoch
+                    and raw_attach_epoch.bit_length() <= 63
+                )
+                else 0
+            )
+            sanitized_slot_epochs: dict[str, int] = {}
+            sanitized_last_verified_epoch = -1
+        else:
+            sanitized_attach_epoch = raw_attach_epoch
+            sanitized_slot_epochs = parsed_slot_epochs
+            sanitized_last_verified_epoch = raw_last_ver_epoch
+
         sanitized_sha: Optional[str] = (
-            _raw_str(raw_sha)
-            if (isinstance(raw_sha, str) and bool(SHA256_HEX_RE.match(raw_sha)))
+            raw_sha
+            if (type(raw_sha) is str and bool(SHA256_HEX_RE.match(raw_sha)))
             else None
         )
         return (
-            _raw_str(obl_id),
-            _raw_str(boundary),
-            _raw_str(claim),
-            _raw_str(req_auth),
-            _raw_str(raw_status),
-            _raw_str(art_path) if isinstance(art_path, str) else None,
+            obl_id,
+            boundary,
+            claim,
+            req_auth,
+            raw_status,
+            art_path if type(art_path) is str else None,
             sanitized_sha,
             bound_cols_tampered,
+            sanitized_attach_epoch,
+            sanitized_slot_epochs,
+            sanitized_last_verified_epoch,
+            epoch_cols_tampered,
         )
 
     @staticmethod
@@ -2181,15 +2421,11 @@ class ObligationLedger:
         ):
             return True
         return (
-            isinstance(art_path, str)
-            and bool(art_path)
-            and "\x00" not in art_path
-            and isinstance(raw_tracked, str)
-            and bool(raw_tracked)
-            and "\x00" not in raw_tracked
-            and isinstance(baseline_real, str)
+            _is_clean_bound_path_str(art_path, require_abs=True)
+            and _is_clean_bound_path_str(raw_tracked, require_abs=True)
+            and _is_clean_bound_path_str(baseline_real, require_abs=True)
             and baseline_real == art_path
-            and isinstance(expected_sha, str)
+            and type(expected_sha) is str
             and bool(SHA256_HEX_RE.match(expected_sha))
         )
 
@@ -2204,6 +2440,10 @@ class ObligationLedger:
             art_path,
             sanitized_sha,
             bound_cols_tampered,
+            _,
+            _,
+            _,
+            _,
         ) = cls._validate_obligation_row_columns(row)
         sup_ev, sup_bad = _parse_id_list_json(
             row["supporting_evidence_json"], EVIDENCE_ID_RE
@@ -2355,8 +2595,9 @@ class ObligationLedger:
                     obligation_id, boundary, claim, required_authority,
                     supporting_evidence_json, residual_unknowns_json, status,
                     artifact_path, artifact_sha256, tracked_abspath,
-                    baseline_realpath, empirical, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, '[]', '[]', 'PENDING', ?, ?, ?, ?, ?, ?, ?)
+                    baseline_realpath, empirical, attach_epoch,
+                    slot_epochs_json, last_verified_epoch, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, '[]', '[]', 'PENDING', ?, ?, ?, ?, ?, 0, '{}', -1, ?, ?)
                 """,
                 (
                     obl_id,
@@ -2454,7 +2695,20 @@ class ObligationLedger:
                 raise ValueError(
                     f"Unknown obligation_id {_safe_value_preview(obligation_id)}"
                 )
-            self._validate_obligation_row_columns(row)
+            (
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                sanitized_attach_epoch,
+                sanitized_slot_epochs,
+                sanitized_last_verified_epoch,
+                epoch_cols_tampered,
+            ) = self._validate_obligation_row_columns(row)
             existing_ids, _ = _parse_id_list_json(
                 row["supporting_evidence_json"], EVIDENCE_ID_RE
             )
@@ -2466,14 +2720,49 @@ class ObligationLedger:
                     dedup_existing.append(eid)
             dedup_existing.reverse()
             merged = dedup_existing + dedup_new
+
+            cur_epoch = sanitized_attach_epoch
+            next_slot_epochs: dict[str, int] = {
+                eid: sanitized_slot_epochs[eid]
+                for eid in dedup_existing
+                if eid in sanitized_slot_epochs
+            }
+            if (
+                dedup_new
+                or epoch_cols_tampered
+                or (
+                    cur_epoch > 0
+                    and len(next_slot_epochs) < len(dedup_existing)
+                )
+            ):
+                for eid in dedup_existing:
+                    if eid not in next_slot_epochs:
+                        cur_epoch += 1
+                        next_slot_epochs[eid] = cur_epoch
+                for eid in dedup_new:
+                    cur_epoch += 1
+                    next_slot_epochs[eid] = cur_epoch
+            slot_epochs_json = canonical_json_bytes(next_slot_epochs).decode(
+                "utf-8"
+            )
+            next_last_ver_epoch = (
+                -1 if epoch_cols_tampered else sanitized_last_verified_epoch
+            )
             conn.execute(
                 """
                 UPDATE obligations
-                SET supporting_evidence_json = ?, updated_at = ?
+                SET supporting_evidence_json = ?,
+                    attach_epoch = ?,
+                    slot_epochs_json = ?,
+                    last_verified_epoch = ?,
+                    updated_at = ?
                 WHERE obligation_id = ?
                 """,
                 (
                     canonical_json_bytes(merged).decode("utf-8"),
+                    cur_epoch,
+                    slot_epochs_json,
+                    next_last_ver_epoch,
                     now,
                     obligation_id,
                 ),
@@ -2532,10 +2821,14 @@ class ObligationLedger:
             boundary,
             claim,
             req_auth,
-            raw_status,
+            _,
             art_path,
             sanitized_art_sha,
             _,
+            cur_attach_epoch,
+            sanitized_slot_epochs,
+            sanitized_last_verified_epoch,
+            epoch_cols_tampered,
         ) = self._validate_obligation_row_columns(row)
         pre_linked_unks = self.unknown_machine.list_unknowns(
             obligation_id=obligation_id
@@ -2617,6 +2910,7 @@ class ObligationLedger:
         )
 
         latest_contra_pos = -1
+        contra_positions: list[int] = []
         had_tool_failure = False
         had_stale_subject = False
         slot_freshness: list[bool] = []
@@ -2630,6 +2924,7 @@ class ObligationLedger:
                 had_stale_subject = True
             if r.metadata.get("contradiction") is True:
                 latest_contra_pos = pos
+                contra_positions.append(pos)
             if r.metadata.get("tool_failure") is True:
                 had_tool_failure = True
 
@@ -2680,23 +2975,25 @@ class ObligationLedger:
                     or req_auth == "analyst-inference"
                 ):
                     continue
-                if has_any_subject_bound and r.subject_path is None:
-                    continue
-                if (
-                    has_bound_obl_cols
-                    and r.subject_path is not None
-                    and r.subject_path != baseline_real
-                ):
-                    had_stale_subject = True
-                    post_contra_stale = True
+                if has_bound_obl_cols:
+                    if (
+                        r.subject_path is None
+                        or r.subject_path != baseline_real
+                        or r.metadata.get("subject_kind") != "file"
+                    ):
+                        if (
+                            r.subject_path is not None
+                            and r.subject_path != baseline_real
+                        ):
+                            had_stale_subject = True
+                            post_contra_stale = True
+                        continue
+                elif has_any_subject_bound and r.subject_path is None:
                     continue
                 qualifying_records.append(r)
 
             if not qualifying_records:
                 if latest_contra_pos >= 0:
-                    pos_by_ev_id = {
-                        eid: idx for idx, eid in enumerate(clean_sup_ev_ids)
-                    }
                     contra_unks = [
                         u
                         for u in pre_linked_unks
@@ -2705,28 +3002,27 @@ class ObligationLedger:
                     has_unresolved_contra = any(
                         u["status"] != "RESOLVED" for u in contra_unks
                     )
-                    resolved_contra = [
-                        u for u in contra_unks if u["status"] == "RESOLVED"
-                    ]
-                    if post_contra_count == 0 or has_unresolved_contra:
-                        contra_superseded = False
-                    elif resolved_contra:
-                        contra_superseded = any(
-                            isinstance(u.get("resolved_by_evidence"), str)
-                            and pos_by_ev_id.get(
-                                str(u["resolved_by_evidence"]), -1
-                            )
-                            > latest_contra_pos
-                            for u in resolved_contra
-                        )
+                    if cur_attach_epoch == 0 and not sanitized_slot_epochs:
+                        contra_epoch = 0
                     else:
-                        contra_superseded = bool(
-                            raw_status == "VERIFIED"
-                            and (
-                                post_contra_stale
-                                or post_contra_missing_or_corrupt
+                        contra_epoch = max(
+                            sanitized_slot_epochs.get(
+                                clean_sup_ev_ids[p], cur_attach_epoch + 1
                             )
+                            for p in contra_positions
                         )
+                    contra_superseded = (
+                        (post_contra_count > 0)
+                        and (not has_unresolved_contra)
+                        and (not epoch_cols_tampered)
+                        and (sanitized_last_verified_epoch >= 0)
+                        and (contra_epoch <= sanitized_last_verified_epoch)
+                        and (
+                            post_contra_stale
+                            or post_contra_missing_or_corrupt
+                            or post_contra_tool_failure
+                        )
+                    )
 
                     if not contra_superseded:
                         failure_reason = "contradiction"
@@ -2761,6 +3057,35 @@ class ObligationLedger:
 
         now = utc_now_iso()
         sup_json_out = canonical_json_bytes(clean_sup_ev_ids).decode("utf-8")
+        out_attach_epoch = cur_attach_epoch
+        out_slot_epochs: dict[str, int] = {
+            eid: sanitized_slot_epochs[eid]
+            for eid in clean_sup_ev_ids
+            if eid in sanitized_slot_epochs
+        }
+        if (
+            epoch_cols_tampered
+            or (
+                out_attach_epoch > 0
+                and len(out_slot_epochs) < len(clean_sup_ev_ids)
+            )
+            or (
+                failure_reason is None
+                and out_attach_epoch == 0
+                and bool(clean_sup_ev_ids)
+            )
+        ):
+            for eid in clean_sup_ev_ids:
+                if eid not in out_slot_epochs:
+                    out_attach_epoch += 1
+                    out_slot_epochs[eid] = out_attach_epoch
+        out_slot_epochs_json = canonical_json_bytes(out_slot_epochs).decode(
+            "utf-8"
+        )
+        preserved_last_ver_epoch = (
+            -1 if epoch_cols_tampered else sanitized_last_verified_epoch
+        )
+
         if failure_reason is not None:
             unk_dict = self.unknown_machine.record_unknown(
                 obligation_id=obligation_id,
@@ -2807,12 +3132,18 @@ class ObligationLedger:
                     SET status = 'UNKNOWN',
                         supporting_evidence_json = ?,
                         residual_unknowns_json = ?,
+                        attach_epoch = ?,
+                        slot_epochs_json = ?,
+                        last_verified_epoch = ?,
                         updated_at = ?
                     WHERE obligation_id = ?
                     """,
                     (
                         sup_json_out,
                         canonical_json_bytes(active_unk_ids).decode("utf-8"),
+                        out_attach_epoch,
+                        out_slot_epochs_json,
+                        preserved_last_ver_epoch,
                         now,
                         obligation_id,
                     ),
@@ -2884,12 +3215,18 @@ class ObligationLedger:
                     SET status = 'UNKNOWN',
                         supporting_evidence_json = ?,
                         residual_unknowns_json = ?,
+                        attach_epoch = ?,
+                        slot_epochs_json = ?,
+                        last_verified_epoch = ?,
                         updated_at = ?
                     WHERE obligation_id = ?
                     """,
                     (
                         sup_json_out,
                         canonical_json_bytes(active_unk_ids).decode("utf-8"),
+                        out_attach_epoch,
+                        out_slot_epochs_json,
+                        preserved_last_ver_epoch,
                         now,
                         obligation_id,
                     ),
@@ -2910,10 +3247,20 @@ class ObligationLedger:
                 SET status = 'VERIFIED',
                     supporting_evidence_json = ?,
                     residual_unknowns_json = '[]',
+                    attach_epoch = ?,
+                    slot_epochs_json = ?,
+                    last_verified_epoch = ?,
                     updated_at = ?
                 WHERE obligation_id = ?
                 """,
-                (sup_json_out, now, obligation_id),
+                (
+                    sup_json_out,
+                    out_attach_epoch,
+                    out_slot_epochs_json,
+                    out_attach_epoch,
+                    now,
+                    obligation_id,
+                ),
             )
         return obl_dict, None, verdict
 
@@ -2973,14 +3320,51 @@ class ObligationLedger:
                 raise ValueError(
                     f"Linked obligation {_safe_value_preview(obl_id)} not found in ObligationLedger"
                 )
-            self._validate_obligation_row_columns(obl_row)
+            (
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                bound_cols_tampered,
+                sanitized_attach_epoch,
+                sanitized_slot_epochs,
+                sanitized_last_verified_epoch,
+                epoch_cols_tampered,
+            ) = self._validate_obligation_row_columns(obl_row)
             existing_sup, _ = _parse_id_list_json(
                 obl_row["supporting_evidence_json"], EVIDENCE_ID_RE
             )
-            tail_sup = [
-                eid for eid in existing_sup if eid != evidence_id
-            ] + [evidence_id]
+            dedup_prefix: list[str] = []
+            seen_prefix: set[str] = set()
+            for eid in reversed(existing_sup):
+                if eid != evidence_id and eid not in seen_prefix:
+                    seen_prefix.add(eid)
+                    dedup_prefix.append(eid)
+            dedup_prefix.reverse()
+            tail_sup = dedup_prefix + [evidence_id]
             sup_json = canonical_json_bytes(tail_sup).decode("utf-8")
+
+            cur_epoch = sanitized_attach_epoch
+            next_slot_epochs: dict[str, int] = {
+                eid: sanitized_slot_epochs[eid]
+                for eid in dedup_prefix
+                if eid in sanitized_slot_epochs
+            }
+            for eid in dedup_prefix:
+                if eid not in next_slot_epochs:
+                    cur_epoch += 1
+                    next_slot_epochs[eid] = cur_epoch
+            cur_epoch += 1
+            next_slot_epochs[evidence_id] = cur_epoch
+            slot_epochs_json = canonical_json_bytes(next_slot_epochs).decode(
+                "utf-8"
+            )
+            next_last_ver_epoch = (
+                -1 if epoch_cols_tampered else sanitized_last_verified_epoch
+            )
 
             rebaseline_real: Optional[str] = None
             rebaseline_sha: Optional[str] = None
@@ -2988,10 +3372,9 @@ class ObligationLedger:
             raw_tracked = obl_row["tracked_abspath"]
             req_auth = obl_row["required_authority"]
             if (
-                isinstance(raw_art, str)
-                and bool(raw_art)
-                and isinstance(raw_tracked, str)
-                and bool(raw_tracked)
+                not bound_cols_tampered
+                and _is_clean_bound_path_str(raw_art, require_abs=True)
+                and _is_clean_bound_path_str(raw_tracked, require_abs=True)
                 and req_auth in AUTHORITY_RANK
                 and req_auth != "analyst-inference"
                 and AUTHORITY_RANK[rec.authority] >= AUTHORITY_RANK[req_auth]
@@ -3004,6 +3387,7 @@ class ObligationLedger:
             ):
                 rec_sha = rec.metadata.get("subject_sha256")
                 if isinstance(rec_sha, str) and SHA256_HEX_RE.match(rec_sha):
+                    assert isinstance(raw_tracked, str)
                     try:
                         cur_real = os.path.realpath(raw_tracked, strict=True)
                         st_cur = os.stat(cur_real)
@@ -3026,6 +3410,9 @@ class ObligationLedger:
                         artifact_path = ?,
                         baseline_realpath = ?,
                         artifact_sha256 = ?,
+                        attach_epoch = ?,
+                        slot_epochs_json = ?,
+                        last_verified_epoch = ?,
                         updated_at = ?
                     WHERE obligation_id = ?
                     """,
@@ -3034,6 +3421,9 @@ class ObligationLedger:
                         rebaseline_real,
                         rebaseline_real,
                         rebaseline_sha,
+                        cur_epoch,
+                        slot_epochs_json,
+                        next_last_ver_epoch,
                         now,
                         obl_id,
                     ),
@@ -3042,10 +3432,21 @@ class ObligationLedger:
                 conn.execute(
                     """
                     UPDATE obligations
-                    SET supporting_evidence_json = ?, updated_at = ?
+                    SET supporting_evidence_json = ?,
+                        attach_epoch = ?,
+                        slot_epochs_json = ?,
+                        last_verified_epoch = ?,
+                        updated_at = ?
                     WHERE obligation_id = ?
                     """,
-                    (sup_json, now, obl_id),
+                    (
+                        sup_json,
+                        cur_epoch,
+                        slot_epochs_json,
+                        next_last_ver_epoch,
+                        now,
+                        obl_id,
+                    ),
                 )
 
         self.verify_reconstruction(
@@ -3584,6 +3985,12 @@ class AuditChainLogger:
                 )
             limit_sql = "LIMIT ?"
             params.append(clean_lim)
+
+        ok, _, reason = self.verify_chain()
+        if not ok:
+            raise EvidenceIntegrityError(
+                f"Audit chain integrity check failed: {reason}"
+            )
 
         with self._db.connect() as conn:
             rows = conn.execute(

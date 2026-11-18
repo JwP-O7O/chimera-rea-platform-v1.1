@@ -4648,6 +4648,597 @@ class TestM3Layer4Verification(unittest.TestCase):
             assert saved_ver is not None
             self.assertEqual(saved_ver["evidence_id"], ev_ship.evidence_id)
 
+    # =========================================================================
+    # Group 10: Iteration 7 Adversarial Remediation Regression Tests (I7-1..I7-6)
+    # =========================================================================
+
+    def test_iter7_i7_1_causal_attachment_epochs_contradiction_supersession_and_idempotency(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_p = root / "i7_1.db"
+            f_stale = root / "stale_bin.elf"
+            f_r1 = root / "r1_bin.elf"
+            f_r2 = root / "r2_bin.elf"
+            f_direct = root / "direct_bin.elf"
+            for fp in (f_stale, f_r1, f_r2, f_direct):
+                fp.write_bytes(b"\x7fELF_INIT_V1")
+
+            with EvidenceStore(db_p) as st, ObligationLedger(st) as ld:
+                er0 = st.record_evidence("er0_ok", authority="shipped-artifact")
+                ec_new = st.record_evidence(
+                    "ec_new_contra",
+                    authority="shipped-artifact",
+                    metadata={"contradiction": True},
+                )
+                ev_stale = st.record_evidence(
+                    "ev_stale_v1",
+                    authority="shipped-artifact",
+                    subject_path=f_stale,
+                )
+                f_stale.write_bytes(b"\x7fELF_DRIFTED_V2")
+
+                # Trace3 / C1A: VERIFIED [er0] (or bound er0) + attach [ec_new, ev_stale] -> contradiction!
+                f_er0 = root / "er0_bin.elf"
+                f_er0.write_bytes(b"\x7fELF_ER0_V1")
+                er0_bound = st.record_evidence(
+                    "er0_bound_v1",
+                    authority="shipped-artifact",
+                    subject_path=f_er0,
+                )
+                oid_c1a = ld.build_obligation("c1a.b", "c1a.c")[
+                    "obligation_id"
+                ]
+                ld.attach_evidence(oid_c1a, [er0_bound.evidence_id])
+                self.assertEqual(
+                    ld.verify_reconstruction(oid_c1a)[0]["status"], "VERIFIED"
+                )
+                f_er0.write_bytes(b"\x7fELF_ER0_DRIFTED")
+                ld.attach_evidence(
+                    oid_c1a, [ec_new.evidence_id, ev_stale.evidence_id]
+                )
+                for _ in range(2):
+                    d_a, u_a, v_a = ld.verify_reconstruction(oid_c1a)
+                    self.assertEqual(d_a["status"], "UNKNOWN")
+                    assert u_a is not None
+                    self.assertEqual(u_a["reason"], "contradiction")
+                    self.assertEqual(
+                        u_a["recommended_probe"], "AuditorSubagent"
+                    )
+                    self.assertTrue(v_a.details["contradiction_detected"])
+
+                # C1B: ec1 resolved by er1 -> er1 drifts -> attach [ec2, er1] -> contradiction!
+                ec1 = st.record_evidence(
+                    "ec1_contra",
+                    authority="shipped-artifact",
+                    metadata={"contradiction": True},
+                )
+                ec2 = st.record_evidence(
+                    "ec2_contra",
+                    authority="shipped-artifact",
+                    metadata={"contradiction": True},
+                )
+                er1 = st.record_evidence(
+                    "er1_v1", authority="shipped-artifact", subject_path=f_r1
+                )
+                oid_c1b = ld.build_obligation("c1b.b", "c1b.c")[
+                    "obligation_id"
+                ]
+                ld.attach_evidence(oid_c1b, [ec1.evidence_id])
+                _, uc_b, _ = ld.verify_reconstruction(oid_c1b)
+                assert uc_b is not None
+                ld.resolve_unknown(uc_b["unknown_id"], er1.evidence_id)
+                f_r1.write_bytes(b"\x7fELF_R1_DRIFTED")
+                ld.attach_evidence(oid_c1b, [ec2.evidence_id, er1.evidence_id])
+                for _ in range(2):
+                    d_b, u_b, v_b = ld.verify_reconstruction(oid_c1b)
+                    self.assertEqual(d_b["status"], "UNKNOWN")
+                    assert u_b is not None
+                    self.assertEqual(u_b["reason"], "contradiction")
+                    self.assertEqual(
+                        u_b["recommended_probe"], "AuditorSubagent"
+                    )
+                    self.assertTrue(v_b.details["contradiction_detected"])
+
+                # Trace1 / 1A / I7-C2A / C1C: [ec, er] verified directly (contra_unks==[]) -> er drifts -> Call 1 & Call 2 idempotent stale_artifact
+                er_dir = st.record_evidence(
+                    "er_direct_v1",
+                    authority="shipped-artifact",
+                    subject_path=f_direct,
+                )
+                oid_c1c = ld.build_obligation("c1c.b", "c1c.c")[
+                    "obligation_id"
+                ]
+                ld.attach_evidence(
+                    oid_c1c, [ec1.evidence_id, er_dir.evidence_id]
+                )
+                self.assertEqual(
+                    ld.verify_reconstruction(oid_c1c)[0]["status"], "VERIFIED"
+                )
+                f_direct.write_bytes(b"\x7fELF_DIRECT_DRIFTED")
+                for _ in range(2):
+                    d_c, u_c, v_c = ld.verify_reconstruction(oid_c1c)
+                    self.assertEqual(d_c["status"], "UNKNOWN")
+                    assert u_c is not None
+                    self.assertEqual(u_c["reason"], "stale_artifact")
+                    self.assertEqual(u_c["recommended_probe"], "REAToolBridge")
+                    self.assertFalse(v_c.details["contradiction_detected"])
+                    open_c1c = [
+                        u
+                        for u in ld.list_unknowns(obligation_id=oid_c1c)
+                        if u["status"] != "RESOLVED"
+                    ]
+                    self.assertEqual(len(open_c1c), 1)
+
+                # Trace2A / 1B / I7-C2B / C1D: 2nd contradiction cycle refreshes resolved_by_evidence on RESOLVED contradiction unknown
+                f_r1_clean = root / "r1_cycle.elf"
+                f_r1_clean.write_bytes(b"\x7fELF_R1_CYCLE_V1")
+                er1_cyc = st.record_evidence(
+                    "er1_cyc_v1",
+                    authority="shipped-artifact",
+                    subject_path=f_r1_clean,
+                )
+                er2_cyc = st.record_evidence(
+                    "er2_cyc_v1",
+                    authority="shipped-artifact",
+                    subject_path=f_r2,
+                )
+                oid_c1d = ld.build_obligation("c1d.b", "c1d.c")[
+                    "obligation_id"
+                ]
+                ld.attach_evidence(oid_c1d, [ec1.evidence_id])
+                _, uc_d, _ = ld.verify_reconstruction(oid_c1d)
+                assert uc_d is not None
+                ld.resolve_unknown(uc_d["unknown_id"], er1_cyc.evidence_id)
+                f_r1_clean.write_bytes(b"\x7fELF_R1_CYCLE_DRIFTED")
+                ld.attach_evidence(
+                    oid_c1d, [ec2.evidence_id, er2_cyc.evidence_id]
+                )
+                d_d_ver, u_d_ver, v_d_ver = ld.verify_reconstruction(oid_c1d)
+                self.assertEqual(d_d_ver["status"], "VERIFIED")
+                self.assertIsNone(u_d_ver)
+                self.assertTrue(v_d_ver.passed)
+                uc_d_refreshed = ld.get_unknown(uc_d["unknown_id"])
+                assert uc_d_refreshed is not None
+                self.assertEqual(uc_d_refreshed["status"], "RESOLVED")
+                self.assertEqual(
+                    uc_d_refreshed["resolved_by_evidence"], er2_cyc.evidence_id
+                )
+
+                f_r2.write_bytes(b"\x7fELF_R2_DRIFTED")
+                for _ in range(2):
+                    d_d2, u_d2, v_d2 = ld.verify_reconstruction(oid_c1d)
+                    self.assertEqual(d_d2["status"], "UNKNOWN")
+                    assert u_d2 is not None
+                    self.assertEqual(u_d2["reason"], "stale_artifact")
+                    self.assertEqual(u_d2["recommended_probe"], "REAToolBridge")
+                    self.assertFalse(v_d2.details["contradiction_detected"])
+                    uc_d_after = ld.get_unknown(uc_d["unknown_id"])
+                    assert uc_d_after is not None
+                    self.assertEqual(uc_d_after["status"], "RESOLVED")
+
+                # OOB epoch column tamper demotes VERIFIED/PENDING -> UNKNOWN
+                oid_ep_ver = ld.build_obligation("ep.v", "ep.vc")[
+                    "obligation_id"
+                ]
+                ld.attach_evidence(oid_ep_ver, [er0.evidence_id])
+                ld.verify_reconstruction(oid_ep_ver)
+                oid_ep_pend = ld.build_obligation("ep.p", "ep.pc")[
+                    "obligation_id"
+                ]
+
+            with contextlib.closing(sqlite3.connect(str(db_p))) as conn, conn:
+                conn.execute(
+                    "UPDATE obligations SET last_verified_epoch = 999 WHERE obligation_id = ?",
+                    (oid_ep_ver,),
+                )
+                conn.execute(
+                    "UPDATE obligations SET last_verified_epoch = 0 WHERE obligation_id = ?",
+                    (oid_ep_pend,),
+                )
+            with EvidenceStore(db_p) as st2, ObligationLedger(st2) as ld2:
+                got_ep_ver = ld2.get_obligation(oid_ep_ver)
+                got_ep_pend = ld2.get_obligation(oid_ep_pend)
+                assert got_ep_ver is not None and got_ep_pend is not None
+                self.assertEqual(got_ep_ver["status"], "UNKNOWN")
+                self.assertEqual(got_ep_pend["status"], "UNKNOWN")
+                self.assertEqual(ld2.list_obligations(status="VERIFIED"), [])
+                self.assertEqual(ld2.list_obligations(status="PENDING"), [])
+                self.assertFalse(
+                    ld2.evaluate_reconstruction_coverage()["complete"]
+                )
+
+    def test_iter7_i7_2_strict_subject_binding_on_artifact_bound_obligations(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            elf_a = root / "elf_a.so"
+            elf_b = root / "elf_b.so"
+            sub_dir = root / "subdir"
+            sub_dir.mkdir()
+            elf_a.write_bytes(b"\x7fELF_TARGET_A")
+            elf_b.write_bytes(b"\x7fELF_OTHER_B")
+
+            with (
+                EvidenceStore(":memory:") as st,
+                ObligationLedger(st) as ld,
+            ):
+                ev_unbound = st.record_evidence(
+                    "unbound shipped note", authority="shipped-artifact"
+                )
+                ev_dir = st.record_evidence(
+                    "directory inventory",
+                    authority="shipped-artifact",
+                    subject_path=sub_dir,
+                )
+                ev_b = st.record_evidence(
+                    "elf_b headers",
+                    authority="shipped-artifact",
+                    subject_path=elf_b,
+                )
+                ev_a = st.record_evidence(
+                    "elf_a headers",
+                    authority="shipped-artifact",
+                    subject_path=elf_a,
+                )
+
+                oid = ld.build_obligation(
+                    "elf.bound",
+                    "ELF A hardening verified",
+                    required_authority="shipped-artifact",
+                    artifact_path=elf_a,
+                )["obligation_id"]
+
+                # I7-C1A: Unbound and dir-bound evidence MUST NOT verify file-bound obligation or resolve its unknown
+                ld.attach_evidence(oid, [ev_unbound.evidence_id, ev_dir.evidence_id])
+                d_unb, u_unb, v_unb = ld.verify_reconstruction(oid)
+                self.assertEqual(d_unb["status"], "UNKNOWN")
+                assert u_unb is not None
+                self.assertEqual(u_unb["status"], "OPEN")
+                self.assertFalse(v_unb.passed)
+                self.assertFalse(
+                    ld.evaluate_reconstruction_coverage()["complete"]
+                )
+
+                res_unb = ld.resolve_unknown(
+                    u_unb["unknown_id"], ev_unbound.evidence_id
+                )
+                self.assertEqual(res_unb["status"], "OPEN")
+                after_unb = ld.get_obligation(oid)
+                assert after_unb is not None
+                self.assertEqual(after_unb["status"], "UNKNOWN")
+                self.assertFalse(
+                    ld.evaluate_reconstruction_coverage()["complete"]
+                )
+
+                # Adding wrong-subject ev_b still keeps obligation UNKNOWN monotonically
+                ld.attach_evidence(oid, [ev_b.evidence_id])
+                d_wrong, _, v_wrong = ld.verify_reconstruction(oid)
+                self.assertEqual(d_wrong["status"], "UNKNOWN")
+                self.assertFalse(v_wrong.passed)
+
+                # Resolving with matching file-bound ev_a promotes to VERIFIED
+                res_ok = ld.resolve_unknown(
+                    u_unb["unknown_id"], ev_a.evidence_id
+                )
+                self.assertEqual(res_ok["status"], "RESOLVED")
+                self.assertEqual(res_ok["resolved_by_evidence"], ev_a.evidence_id)
+                self.assertTrue(
+                    ld.evaluate_reconstruction_coverage()["complete"]
+                )
+
+                # I7-C1B: Attaching unrelated subject_path=elf_b evidence NEVER demotes genuinely VERIFIED obligation
+                ev_b2 = st.record_evidence(
+                    "elf_b extra symbols",
+                    authority="shipped-artifact",
+                    subject_path=elf_b,
+                )
+                ld.attach_evidence(oid, [ev_b2.evidence_id])
+                d_mon, u_mon, v_mon = ld.verify_reconstruction(oid)
+                self.assertEqual(d_mon["status"], "VERIFIED")
+                self.assertIsNone(u_mon)
+                self.assertTrue(v_mon.passed)
+                self.assertTrue(
+                    ld.evaluate_reconstruction_coverage()["complete"]
+                )
+
+    def test_iter7_i7_3_bound_path_hygiene_and_resolve_unknown_nul_guard(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_p = root / "i7_3.db"
+            elf_p = root / "target.elf"
+            elf_p.write_bytes(b"\x7fELF_CLEAN_V1")
+
+            with EvidenceStore(db_p) as st, ObligationLedger(st) as ld:
+                ev_v1 = st.record_evidence(
+                    "v1", authority="shipped-artifact", subject_path=elf_p
+                )
+                oid_ws = ld.build_obligation(
+                    "b.ws", "c.ws", artifact_path=elf_p
+                )["obligation_id"]
+                oid_rel = ld.build_obligation(
+                    "b.rel", "c.rel", artifact_path=elf_p
+                )["obligation_id"]
+                oid_nul = ld.build_obligation(
+                    "b.nul", "c.nul", artifact_path=elf_p
+                )["obligation_id"]
+                for oid in (oid_ws, oid_rel, oid_nul):
+                    ld.attach_evidence(oid, [ev_v1.evidence_id])
+                    self.assertEqual(
+                        ld.verify_reconstruction(oid)[0]["status"], "VERIFIED"
+                    )
+
+                elf_p.write_bytes(b"\x7fELF_DRIFTED_V2")
+                _, u_nul, _ = ld.verify_reconstruction(oid_nul)
+                assert u_nul is not None
+                self.assertEqual(u_nul["status"], "OPEN")
+                ev_v2 = st.record_evidence(
+                    "v2", authority="shipped-artifact", subject_path=elf_p
+                )
+
+            with contextlib.closing(sqlite3.connect(str(db_p))) as conn, conn:
+                conn.execute(
+                    "UPDATE obligations SET tracked_abspath = '   ' WHERE obligation_id = ?",
+                    (oid_ws,),
+                )
+                conn.execute(
+                    "UPDATE obligations SET tracked_abspath = '999' WHERE obligation_id = ?",
+                    (oid_rel,),
+                )
+                conn.execute(
+                    "UPDATE obligations SET tracked_abspath = ? WHERE obligation_id = ?",
+                    (str(elf_p) + "\x00evil", oid_nul),
+                )
+
+            with EvidenceStore(db_p) as st2, ObligationLedger(st2) as ld2:
+                for oid in (oid_ws, oid_rel, oid_nul):
+                    got = ld2.get_obligation(oid)
+                    assert got is not None
+                    self.assertEqual(got["status"], "UNKNOWN")
+                self.assertEqual(ld2.list_obligations(status="VERIFIED"), [])
+                cov = ld2.evaluate_reconstruction_coverage()
+                self.assertFalse(cov["complete"])
+                self.assertEqual(cov["verified"], 0)
+
+                # resolve_unknown on NUL-corrupted tracked_abspath MUST NOT raise ValueError('embedded null character')
+                res_nul = ld2.resolve_unknown(
+                    u_nul["unknown_id"], ev_v2.evidence_id
+                )
+                self.assertEqual(res_nul["status"], "OPEN")
+
+    def test_iter7_i7_4_audit_chain_list_events_enforces_full_merkle_verification(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty_db = root / "empty_audit.db"
+            with AuditChainLogger(empty_db) as al_empty:
+                self.assertEqual(al_empty.list_events(), [])
+
+            # C2A: Single-row / seq=1 forged entry_hash (with valid recomputed row hash) caught even when filtered out
+            c2a_db = root / "c2a_audit.db"
+            with AuditChainLogger(c2a_db) as al_a:
+                al_a.log_event("EVT_ALPHA", {"n": 1}, "p1", "ALLOW")
+                al_a.log_event("EVT_BETA", {"n": 2}, "p2", "QUARANTINE")
+                forged_h1 = al_a._compute_entry_hash(
+                    seq=1,
+                    timestamp="2026-11-18T00:00:00Z",
+                    event_type="EVT_ALPHA",
+                    findings_json='{"n":999}',
+                    content_preview="forged",
+                    action_taken="ALLOW",
+                    prev_hash="0" * 64,
+                )
+            with contextlib.closing(sqlite3.connect(str(c2a_db))) as conn, conn:
+                conn.execute(
+                    """
+                    UPDATE security_events
+                    SET timestamp = '2026-11-18T00:00:00Z',
+                        findings_json = '{"n":999}',
+                        content_preview = 'forged',
+                        entry_hash = ?
+                    WHERE seq = 1
+                    """,
+                    (forged_h1,),
+                )
+            with AuditChainLogger(c2a_db) as al_a_chk:
+                with self.assertRaises(EvidenceIntegrityError):
+                    al_a_chk.list_events()
+                with self.assertRaises(EvidenceIntegrityError):
+                    al_a_chk.list_events(limit=1)
+                with self.assertRaises(EvidenceIntegrityError):
+                    al_a_chk.list_events(event_type="UNMATCHED_TYPE")
+
+            # C2B: Head, middle, tail deletion and full table wipe all caught by list_events()
+            for idx, sql_del in enumerate(
+                (
+                    "DELETE FROM security_events WHERE seq = 1",
+                    "DELETE FROM security_events WHERE seq = 2",
+                    "DELETE FROM security_events WHERE seq = 3",
+                    "DELETE FROM security_events",
+                )
+            ):
+                del_db = root / f"c2b_{idx}.db"
+                with AuditChainLogger(del_db) as al_b:
+                    al_b.log_event("E1", {"i": 1}, "p1", "ALLOW")
+                    al_b.log_event("E2", {"i": 2}, "p2", "ALLOW")
+                    al_b.log_event("E3", {"i": 3}, "p3", "ALLOW")
+                with contextlib.closing(
+                    sqlite3.connect(str(del_db))
+                ) as conn, conn:
+                    conn.execute(sql_del)
+                with AuditChainLogger(del_db) as al_b_chk:
+                    with self.assertRaises(EvidenceIntegrityError):
+                        al_b_chk.list_events()
+
+    def test_iter7_i7_5_residual_unknown_strict_read_side_column_hygiene(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            valid_ev_id = "ev_" + ("a" * 64)
+            cases: list[tuple[str, tuple[Any, ...]]] = [
+                (
+                    "UPDATE residual_unknowns SET reason = ? WHERE unknown_id = ?",
+                    (sqlite3.Binary(b"binary_reason"),),
+                ),
+                (
+                    "UPDATE residual_unknowns SET reason = ? WHERE unknown_id = ?",
+                    ("st\x00le",),
+                ),
+                (
+                    "UPDATE residual_unknowns SET recommended_probe = ? WHERE unknown_id = ?",
+                    ("   ",),
+                ),
+                (
+                    "UPDATE residual_unknowns SET resolved_by_evidence = ? WHERE unknown_id = ?",
+                    (valid_ev_id,),
+                ),
+                (
+                    "UPDATE residual_unknowns SET status = 'RESOLVED', resolved_by_evidence = NULL WHERE unknown_id = ?",
+                    (),
+                ),
+                (
+                    "UPDATE residual_unknowns SET status = 'RESOLVED', resolved_by_evidence = ? WHERE unknown_id = ?",
+                    ("ev_not_hex",),
+                ),
+            ]
+            for idx, (sql_stmt, prefix_args) in enumerate(cases):
+                db_p = root / f"i7_5_{idx}.db"
+                with ResidualUnknownMachine(db_p) as um:
+                    u = um.record_unknown(
+                        "obl_bbbbbbbbbbbbbbbb", "elf.plt", "stale_artifact"
+                    )
+                    self.assertEqual(u["status"], "OPEN")
+                    uid = u["unknown_id"]
+                with contextlib.closing(
+                    sqlite3.connect(str(db_p))
+                ) as conn, conn:
+                    conn.execute(sql_stmt, (*prefix_args, uid))
+                with ResidualUnknownMachine(db_p) as um_chk:
+                    with self.assertRaises(EvidenceIntegrityError):
+                        um_chk.get_unknown(uid)
+                    with self.assertRaises(EvidenceIntegrityError):
+                        um_chk.list_unknowns()
+                    with self.assertRaises(EvidenceIntegrityError):
+                        um_chk.mark_probing(uid)
+
+    def test_iter7_i7_6_parse_id_list_json_deep_nesting_and_differential_epoch_oracle(
+        self,
+    ) -> None:
+        deep_brackets = ("[" * 100_000) + ("]" * 100_000)
+        deep_epochs = ('{"a":' * 5_000) + "1" + ("}" * 5_000)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_p = root / "i7_6.db"
+            with EvidenceStore(db_p) as st, ObligationLedger(st) as ld:
+                ev = st.record_evidence("ok", authority="shipped-artifact")
+                oid_sup = ld.build_obligation("b.sup", "c.sup")[
+                    "obligation_id"
+                ]
+                oid_unk = ld.build_obligation("b.unk", "c.unk")[
+                    "obligation_id"
+                ]
+                oid_ep = ld.build_obligation("b.ep", "c.ep")["obligation_id"]
+                for oid in (oid_sup, oid_unk, oid_ep):
+                    ld.attach_evidence(oid, [ev.evidence_id])
+                    self.assertEqual(
+                        ld.verify_reconstruction(oid)[0]["status"], "VERIFIED"
+                    )
+
+            with contextlib.closing(sqlite3.connect(str(db_p))) as conn, conn:
+                conn.execute(
+                    "UPDATE obligations SET supporting_evidence_json = ? WHERE obligation_id = ?",
+                    (deep_brackets, oid_sup),
+                )
+                conn.execute(
+                    "UPDATE obligations SET residual_unknowns_json = ? WHERE obligation_id = ?",
+                    (deep_brackets, oid_unk),
+                )
+                conn.execute(
+                    "UPDATE obligations SET slot_epochs_json = ? WHERE obligation_id = ?",
+                    (deep_epochs, oid_ep),
+                )
+
+            with EvidenceStore(db_p) as st2, ObligationLedger(st2) as ld2:
+                for oid in (oid_sup, oid_unk, oid_ep):
+                    got = ld2.get_obligation(oid)
+                    assert got is not None
+                    self.assertEqual(got["status"], "UNKNOWN")
+                self.assertEqual(ld2.list_obligations(status="VERIFIED"), [])
+                d_s, u_s, v_s = ld2.verify_reconstruction(oid_sup)
+                self.assertEqual(d_s["status"], "UNKNOWN")
+                assert u_s is not None
+                self.assertEqual(u_s["reason"], "missing_evidence")
+                self.assertFalse(v_s.passed)
+
+            # Multi-step randomized double-call idempotency & epoch supersession check
+            rng = random.Random(20261118)
+            art_a = root / "ora_a.bin"
+            art_b = root / "ora_b.bin"
+            art_a.write_bytes(b"ora-a-0")
+            art_b.write_bytes(b"ora-b-0")
+            with EvidenceStore(":memory:") as st_o, ObligationLedger(st_o) as ld_o:
+                oid_u = ld_o.build_obligation("ora.u", "unbound claim")[
+                    "obligation_id"
+                ]
+                oid_b = ld_o.build_obligation(
+                    "ora.b", "bound claim", artifact_path=art_a
+                )["obligation_id"]
+                pool_ev: list[str] = []
+                for step in range(80):
+                    target_oid = oid_u if step % 2 == 0 else oid_b
+                    act = rng.randrange(5)
+                    if act == 0:
+                        art_a.write_bytes(f"ora-a-{step}".encode("utf-8"))
+                    elif act == 1:
+                        ev_c = st_o.record_evidence(
+                            f"contra-{step}",
+                            authority="shipped-artifact",
+                            metadata={"contradiction": True},
+                        )
+                        pool_ev.append(ev_c.evidence_id)
+                        ld_o.attach_evidence(target_oid, [ev_c.evidence_id])
+                    elif act == 2:
+                        sub_p = rng.choice([None, art_a, art_b])
+                        ev_g = st_o.record_evidence(
+                            f"good-{step}",
+                            authority="shipped-artifact",
+                            subject_path=sub_p,
+                        )
+                        pool_ev.append(ev_g.evidence_id)
+                        open_unks = [
+                            u
+                            for u in ld_o.list_unknowns(
+                                obligation_id=target_oid
+                            )
+                            if u["status"] != "RESOLVED"
+                        ]
+                        if open_unks and step % 3 == 0:
+                            ld_o.resolve_unknown(
+                                open_unks[0]["unknown_id"], ev_g.evidence_id
+                            )
+                        else:
+                            ld_o.attach_evidence(
+                                target_oid, [ev_g.evidence_id]
+                            )
+                    elif act == 3 and pool_ev:
+                        ld_o.attach_evidence(
+                            target_oid, [rng.choice(pool_ev)]
+                        )
+                    d1, u1, v1 = ld_o.verify_reconstruction(target_oid)
+                    d2, u2, v2 = ld_o.verify_reconstruction(target_oid)
+                    self.assertEqual(d1["status"], d2["status"])
+                    self.assertEqual(v1.passed, v2.passed)
+                    self.assertEqual(
+                        u1["reason"] if u1 is not None else None,
+                        u2["reason"] if u2 is not None else None,
+                    )
+
     def test_suite_self_audit_45_plus_tests_no_bypasses_no_except_handlers(
         self,
     ) -> None:
