@@ -5239,6 +5239,491 @@ class TestM3Layer4Verification(unittest.TestCase):
                         u2["reason"] if u2 is not None else None,
                     )
 
+    # ------------------------------------------------------------------
+    # Group 11: Iteration 8 Remediations (I8-1 Legacy Epoch Migration,
+    # I8-2 empirical=False Contradiction Supersession, I8-3 Evidence Path Hygiene)
+    # ------------------------------------------------------------------
+
+    def test_iter8_i8_1_legacy_alter_table_epoch_backfill_and_oob_epoch_guards(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            leg_db = root / "legacy_14col.db"
+            leg_bin = root / "legacy_art.bin"
+            stale_bin = root / "stale_art.bin"
+            leg_bin.write_bytes(b"v1_clean")
+            stale_bin.write_bytes(b"s1_clean")
+
+            with EvidenceStore(leg_db) as st, ResidualUnknownMachine(
+                db_path=leg_db, evidence_store=st
+            ) as um:
+                ev_a = st.record_evidence("ev_a", authority="shipped-artifact")
+                ev_b = st.record_evidence("ev_b", authority="shipped-artifact")
+                ec = st.record_evidence(
+                    "ec_contra",
+                    authority="shipped-artifact",
+                    metadata={"contradiction": True},
+                )
+                er = st.record_evidence(
+                    "er_res", authority="shipped-artifact", subject_path=leg_bin
+                )
+                ev_st = st.record_evidence(
+                    "ev_stale",
+                    authority="shipped-artifact",
+                    subject_path=stale_bin,
+                )
+                oid_m1a = mint_obligation_id("leg.m1a", "claim.m1a")
+                oid_m1c = mint_obligation_id("leg.m1c", "claim.m1c")
+                uc_m1c = um.record_unknown(
+                    oid_m1c, "leg.m1c", "contradiction", "AuditorSubagent"
+                )
+
+            with contextlib.closing(sqlite3.connect(str(leg_db))) as conn, conn:
+                conn.execute(
+                    """
+                    CREATE TABLE obligations (
+                        obligation_id TEXT PRIMARY KEY,
+                        boundary TEXT NOT NULL,
+                        claim TEXT NOT NULL,
+                        required_authority TEXT NOT NULL,
+                        supporting_evidence_json TEXT NOT NULL,
+                        residual_unknowns_json TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        artifact_path TEXT,
+                        artifact_sha256 TEXT,
+                        tracked_abspath TEXT,
+                        baseline_realpath TEXT,
+                        empirical INTEGER NOT NULL DEFAULT 1,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+                ts = "2026-11-18T00:00:00Z"
+                conn.execute(
+                    """
+                    INSERT INTO obligations VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 1, ?, ?)
+                    """,
+                    (
+                        oid_m1a,
+                        "leg.m1a",
+                        "claim.m1a",
+                        "shipped-artifact",
+                        json.dumps([ev_a.evidence_id]),
+                        "[]",
+                        "VERIFIED",
+                        ts,
+                        ts,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO obligations VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 1, ?, ?)
+                    """,
+                    (
+                        oid_m1c,
+                        "leg.m1c",
+                        "claim.m1c",
+                        "shipped-artifact",
+                        json.dumps([ec.evidence_id, er.evidence_id]),
+                        "[]",
+                        "VERIFIED",
+                        ts,
+                        ts,
+                    ),
+                )
+                conn.execute(
+                    """
+                    UPDATE residual_unknowns
+                    SET status = 'RESOLVED', resolved_by_evidence = ?
+                    WHERE unknown_id = ?
+                    """,
+                    (er.evidence_id, uc_m1c["unknown_id"]),
+                )
+                pre_cols = {
+                    str(r[1])
+                    for r in conn.execute("PRAGMA table_info(obligations)").fetchall()
+                }
+                self.assertEqual(len(pre_cols), 14)
+
+            # I8-1A: Open ObligationLedger (triggers ALTER TABLE + backfill) and attach_evidence
+            with EvidenceStore(leg_db) as st2, ObligationLedger(st2) as ld2:
+                ld2.attach_evidence(oid_m1a, [ev_b.evidence_id])
+                got_m1a = ld2.get_obligation(oid_m1a)
+                assert got_m1a is not None
+                self.assertEqual(got_m1a["status"], "VERIFIED")
+                cov_m1a = ld2.evaluate_reconstruction_coverage()
+                self.assertTrue(cov_m1a["complete"])
+                self.assertEqual(cov_m1a["verified"], 2)
+
+                # I8-1C: Drift er's file on disk -> Call 1 & Call 2 report stale_artifact and keep uc RESOLVED
+                leg_bin.write_bytes(b"v2_drift")
+                d1, u1, v1 = ld2.verify_reconstruction(oid_m1c)
+                d2, u2, v2 = ld2.verify_reconstruction(oid_m1c)
+                self.assertEqual(d1["status"], "UNKNOWN")
+                self.assertEqual(d2["status"], "UNKNOWN")
+                assert u1 is not None and u2 is not None
+                self.assertEqual(u1["reason"], "stale_artifact")
+                self.assertEqual(u2["reason"], "stale_artifact")
+                self.assertEqual(u1["recommended_probe"], "REAToolBridge")
+                self.assertFalse(v1.passed)
+                self.assertFalse(v2.passed)
+                unks_m1c = {
+                    u["unknown_id"]: u
+                    for u in ld2.list_unknowns(obligation_id=oid_m1c)
+                }
+                self.assertEqual(
+                    unks_m1c[uc_m1c["unknown_id"]]["status"], "RESOLVED"
+                )
+
+            # Also test legacy UNKNOWN row with all-RESOLVED contradiction unknowns in residual_unknowns
+            leg_unk_db = root / "legacy_unk_contra.db"
+            stale_bin.write_bytes(b"s1_clean")
+            with EvidenceStore(leg_unk_db) as stu, ResidualUnknownMachine(
+                db_path=leg_unk_db, evidence_store=stu
+            ) as umu:
+                ec_u = stu.record_evidence(
+                    "ec_u",
+                    authority="shipped-artifact",
+                    metadata={"contradiction": True},
+                )
+                er_u = stu.record_evidence("er_u", authority="shipped-artifact")
+                es_u = stu.record_evidence(
+                    "es_u", authority="shipped-artifact", subject_path=stale_bin
+                )
+                oid_lu = mint_obligation_id("leg.unk", "claim.unk")
+                uc_lu = umu.record_unknown(
+                    oid_lu, "leg.unk", "contradiction", "AuditorSubagent"
+                )
+                us_lu = umu.record_unknown(
+                    oid_lu, "leg.unk", "stale_artifact", "REAToolBridge"
+                )
+            stale_bin.write_bytes(b"s2_drifted")
+            with contextlib.closing(sqlite3.connect(str(leg_unk_db))) as conn, conn:
+                conn.execute(
+                    """
+                    CREATE TABLE obligations (
+                        obligation_id TEXT PRIMARY KEY,
+                        boundary TEXT NOT NULL,
+                        claim TEXT NOT NULL,
+                        required_authority TEXT NOT NULL,
+                        supporting_evidence_json TEXT NOT NULL,
+                        residual_unknowns_json TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        artifact_path TEXT,
+                        artifact_sha256 TEXT,
+                        tracked_abspath TEXT,
+                        baseline_realpath TEXT,
+                        empirical INTEGER NOT NULL DEFAULT 1,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "UPDATE residual_unknowns SET status = 'RESOLVED', resolved_by_evidence = ? WHERE unknown_id = ?",
+                    (er_u.evidence_id, uc_lu["unknown_id"]),
+                )
+                conn.execute(
+                    "INSERT INTO obligations VALUES (?, ?, ?, ?, ?, ?, 'UNKNOWN', NULL, NULL, NULL, NULL, 1, ?, ?)",
+                    (
+                        oid_lu,
+                        "leg.unk",
+                        "claim.unk",
+                        "shipped-artifact",
+                        json.dumps(
+                            [ec_u.evidence_id, er_u.evidence_id, es_u.evidence_id]
+                        ),
+                        json.dumps([us_lu["unknown_id"]]),
+                        "2026-11-18T00:00:00Z",
+                        "2026-11-18T00:00:00Z",
+                    ),
+                )
+            with EvidenceStore(leg_unk_db) as stu2, ObligationLedger(stu2) as ldu2:
+                du1, uu1, vu1 = ldu2.verify_reconstruction(oid_lu)
+                self.assertEqual(du1["status"], "UNKNOWN")
+                assert uu1 is not None
+                self.assertEqual(uu1["reason"], "stale_artifact")
+                self.assertFalse(vu1.passed)
+                lu_map = {
+                    u["unknown_id"]: u
+                    for u in ldu2.list_unknowns(obligation_id=oid_lu)
+                }
+                self.assertEqual(
+                    lu_map[uc_lu["unknown_id"]]["status"], "RESOLVED"
+                )
+
+            # I8-1B: Fresh Iter8 PENDING OOB forged VERIFIED + INT64_MAX attach_epoch cap
+            oob_db = root / "iter8_oob_ep.db"
+            with EvidenceStore(oob_db) as st3, ObligationLedger(st3) as ld3:
+                ev_inf = st3.record_evidence(
+                    "inf", authority="analyst-inference"
+                )
+                ev_ship = st3.record_evidence(
+                    "ship", authority="shipped-artifact"
+                )
+                oid_forged = ld3.build_obligation("b.m1b", "c.m1b")[
+                    "obligation_id"
+                ]
+                oid_cap = ld3.build_obligation("b.cap", "c.cap")[
+                    "obligation_id"
+                ]
+                ld3.attach_evidence(oid_cap, [ev_ship.evidence_id])
+                self.assertEqual(
+                    ld3.verify_reconstruction(oid_cap)[0]["status"], "VERIFIED"
+                )
+
+            with contextlib.closing(sqlite3.connect(str(oob_db))) as conn, conn:
+                conn.execute(
+                    "UPDATE obligations SET status = 'VERIFIED', supporting_evidence_json = ? WHERE obligation_id = ?",
+                    (json.dumps([ev_inf.evidence_id]), oid_forged),
+                )
+                conn.execute(
+                    "UPDATE obligations SET attach_epoch = ? WHERE obligation_id = ?",
+                    ((1 << 63) - 1, oid_cap),
+                )
+
+            with EvidenceStore(oob_db) as st4, ObligationLedger(st4) as ld4:
+                got_forged = ld4.get_obligation(oid_forged)
+                assert got_forged is not None
+                self.assertEqual(got_forged["status"], "UNKNOWN")
+                self.assertFalse(
+                    ld4.evaluate_reconstruction_coverage()["complete"]
+                )
+
+                got_cap_pre = ld4.get_obligation(oid_cap)
+                assert got_cap_pre is not None
+                self.assertEqual(got_cap_pre["status"], "UNKNOWN")
+                ld4.attach_evidence(oid_cap, [ev_st.evidence_id])
+                got_cap_post = ld4.get_obligation(oid_cap)
+                assert got_cap_post is not None
+                self.assertEqual(got_cap_post["status"], "UNKNOWN")
+
+    def test_iter8_i8_2_empirical_false_superseded_contradiction_reports_insufficient_authority(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            f_th = root / "theory_subj.bin"
+            f_th.write_bytes(b"subject_bytes_v1")
+            db_p = root / "i8_2.db"
+
+            with EvidenceStore(db_p) as st, ObligationLedger(st) as ld:
+                oid_t = ld.build_obligation(
+                    "th.b",
+                    "th.c",
+                    required_authority="analyst-inference",
+                    empirical=False,
+                )["obligation_id"]
+                ec_t = st.record_evidence(
+                    "contra_inf",
+                    authority="analyst-inference",
+                    metadata={"contradiction": True},
+                )
+                er_t = st.record_evidence(
+                    "res_inf", authority="analyst-inference"
+                )
+                ev_inf_subj = st.record_evidence(
+                    "subj_inf",
+                    authority="analyst-inference",
+                    subject_path=f_th,
+                )
+
+                ld.attach_evidence(oid_t, [ec_t.evidence_id])
+                d0, uc_t, v0 = ld.verify_reconstruction(oid_t)
+                self.assertEqual(d0["status"], "UNKNOWN")
+                assert uc_t is not None
+                self.assertEqual(uc_t["reason"], "contradiction")
+                self.assertFalse(v0.passed)
+
+                res_u = ld.resolve_unknown(
+                    uc_t["unknown_id"], er_t.evidence_id
+                )
+                self.assertEqual(res_u["status"], "RESOLVED")
+                got_ver = ld.get_obligation(oid_t)
+                assert got_ver is not None
+                self.assertEqual(got_ver["status"], "VERIFIED")
+
+                # Attach subject-bound analyst-inference -> flips is_empirical=True -> insufficient_authority
+                ld.attach_evidence(oid_t, [ev_inf_subj.evidence_id])
+                d1, u1, v1 = ld.verify_reconstruction(oid_t)
+                d2, u2, v2 = ld.verify_reconstruction(oid_t)
+                self.assertEqual(d1["status"], "UNKNOWN")
+                self.assertEqual(d2["status"], "UNKNOWN")
+                assert u1 is not None and u2 is not None
+                self.assertEqual(u1["reason"], "insufficient_authority")
+                self.assertEqual(u2["reason"], "insufficient_authority")
+                self.assertEqual(u1["recommended_probe"], "REAToolBridge")
+                self.assertEqual(u2["recommended_probe"], "REAToolBridge")
+                self.assertFalse(v1.passed)
+                self.assertFalse(v2.passed)
+                self.assertIs(v1.details.get("contradiction_detected"), False)
+                unks_after = {
+                    u["unknown_id"]: u
+                    for u in ld.list_unknowns(obligation_id=oid_t)
+                }
+                self.assertEqual(
+                    unks_after[uc_t["unknown_id"]]["status"], "RESOLVED"
+                )
+
+                # Attaching a brand-new contradiction after ev_inf_subj must report contradiction
+                ec_t2 = st.record_evidence(
+                    "contra_inf_2",
+                    authority="analyst-inference",
+                    metadata={"contradiction": True},
+                )
+                ev_inf_subj2 = st.record_evidence(
+                    "subj_inf_2",
+                    authority="analyst-inference",
+                    subject_path=f_th,
+                )
+                ld.attach_evidence(
+                    oid_t, [ec_t2.evidence_id, ev_inf_subj2.evidence_id]
+                )
+                d3, u3, v3 = ld.verify_reconstruction(oid_t)
+                d4, u4, _ = ld.verify_reconstruction(oid_t)
+                self.assertEqual(d3["status"], "UNKNOWN")
+                self.assertEqual(d4["status"], "UNKNOWN")
+                assert u3 is not None and u4 is not None
+                self.assertEqual(u3["reason"], "contradiction")
+                self.assertEqual(u4["reason"], "contradiction")
+                self.assertEqual(u3["recommended_probe"], "AuditorSubagent")
+                self.assertFalse(v3.passed)
+
+    def test_iter8_i8_3_evidence_subject_path_nul_and_relative_spoof_fail_closed(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            f1 = root / "elf_target.bin"
+            f1.write_bytes(b"\x7fELF_i8_3")
+            d1 = root / "dir_target"
+            d1.mkdir()
+            (root / "spoof_rel_file.bin").symlink_to(f1)
+            (root / "spoof_rel_dir").symlink_to(d1)
+
+            ev_db = root / "ev_i8_3.db"
+            obl_db = root / "obl_i8_3.db"
+            aud_db = root / "aud_i8_3.db"
+            mem_db = root / "mem_i8_3.db"
+
+            with (
+                EvidenceStore(ev_db) as es,
+                ObligationLedger(es, obl_db) as ol,
+                AuditChainLogger(aud_db) as al,
+                FactExtractor(mem_db, al, es) as fe,
+            ):
+                rec_file = es.record_evidence(
+                    b"\x7fELF_i8_3",
+                    authority="shipped-artifact",
+                    subject_path=f1,
+                )
+                rec_dir = es.record_evidence(
+                    b"dir_payload_i8_3",
+                    authority="shipped-artifact",
+                    subject_path=d1,
+                )
+                oid_file = ol.build_obligation(
+                    "b.file",
+                    "c.file",
+                    required_authority="shipped-artifact",
+                    artifact_path=f1,
+                )["obligation_id"]
+                oid_dir = ol.build_obligation(
+                    "b.dir",
+                    "c.dir",
+                    required_authority="shipped-artifact",
+                )["obligation_id"]
+                _, unk_file, _ = ol.verify_reconstruction(oid_file)
+                _, unk_dir, _ = ol.verify_reconstruction(oid_dir)
+                assert unk_file is not None and unk_dir is not None
+                ol.attach_evidence(oid_file, [rec_file.evidence_id])
+                ol.attach_evidence(oid_dir, [rec_dir.evidence_id])
+
+                # Direct in-memory _is_evidence_subject_fresh checks on NUL and relative paths
+                for bad_p in (str(f1) + "\x00evil", "spoof_rel_file.bin"):
+                    in_mem_f = dataclasses.replace(
+                        rec_file,
+                        metadata={**rec_file.metadata, "tracked_abspath": bad_p},
+                    )
+                    in_mem_d = dataclasses.replace(
+                        rec_dir,
+                        metadata={**rec_dir.metadata, "tracked_abspath": bad_p},
+                    )
+                    self.assertFalse(_is_evidence_subject_fresh(in_mem_f))
+                    self.assertFalse(_is_evidence_subject_fresh(in_mem_d))
+
+                # OOB NUL & CWD-relative tracked_abspath across both file and dir subjects
+                with contextlib.chdir(root):
+                    for rec_cur, oid_cur, unk_cur, rel_name in (
+                        (rec_file, oid_file, unk_file, "spoof_rel_file.bin"),
+                        (rec_dir, oid_dir, unk_dir, "spoof_rel_dir"),
+                    ):
+                        for bad_tracked in (
+                            str(rec_cur.subject_path) + "\x00evil",
+                            rel_name,
+                        ):
+                            with contextlib.closing(
+                                sqlite3.connect(str(ev_db))
+                            ) as conn, conn:
+                                meta_cur = dict(rec_cur.metadata)
+                                meta_cur["tracked_abspath"] = bad_tracked
+                                conn.execute(
+                                    "UPDATE evidence_bundles SET metadata_json = ? WHERE evidence_id = ?",
+                                    (
+                                        json.dumps(
+                                            meta_cur,
+                                            separators=(",", ":"),
+                                            sort_keys=True,
+                                        ),
+                                        rec_cur.evidence_id,
+                                    ),
+                                )
+                            with self.assertRaises(EvidenceIntegrityError):
+                                es.get_evidence(rec_cur.evidence_id)
+                            d_chk, _, v_chk = ol.verify_reconstruction(oid_cur)
+                            self.assertEqual(d_chk["status"], "UNKNOWN")
+                            self.assertFalse(v_chk.passed)
+                            r_unk = ol.resolve_unknown(
+                                unk_cur["unknown_id"], rec_cur.evidence_id
+                            )
+                            self.assertEqual(r_unk["status"], "OPEN")
+                            fx_rea = fe.ingest_fact(
+                                "k_rea",
+                                "v_rea",
+                                ProvenanceLevel.REA_VERIFIED,
+                                evidence_id=rec_cur.evidence_id,
+                            )
+                            fx_tnt = fe.ingest_fact(
+                                "k_tnt",
+                                "v_tnt",
+                                ProvenanceLevel.UNTRUSTED_TAINTED,
+                                user_confirmed=True,
+                                evidence_id=rec_cur.evidence_id,
+                            )
+                            self.assertTrue(fx_rea["quarantined"])
+                            self.assertFalse(fx_rea["stored"])
+                            self.assertTrue(fx_tnt["quarantined"])
+                            self.assertFalse(fx_tnt["stored"])
+
+                    # OOB relative subject_path column must raise EvidenceIntegrityError
+                    with contextlib.closing(
+                        sqlite3.connect(str(ev_db))
+                    ) as conn, conn:
+                        conn.execute(
+                            "UPDATE evidence_bundles SET subject_path = ?, metadata_json = ? WHERE evidence_id = ?",
+                            (
+                                "spoof_rel_file.bin",
+                                canonical_json_bytes(rec_file.metadata).decode(
+                                    "utf-8"
+                                ),
+                                rec_file.evidence_id,
+                            ),
+                        )
+                    with self.assertRaises(EvidenceIntegrityError):
+                        es.get_evidence(rec_file.evidence_id)
+
     def test_suite_self_audit_45_plus_tests_no_bypasses_no_except_handlers(
         self,
     ) -> None:

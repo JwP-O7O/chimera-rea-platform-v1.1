@@ -823,18 +823,19 @@ def _is_evidence_subject_fresh(rec: EvidenceRecord) -> bool:
     )
     if not has_subject:
         return True
-    if not isinstance(rec.subject_path, str) or not rec.subject_path:
+    if not _is_clean_bound_path_str(rec.subject_path, require_abs=True):
         return False
     raw_tracked = rec.metadata.get("tracked_abspath")
-    if not isinstance(raw_tracked, str) or not raw_tracked:
+    if not _is_clean_bound_path_str(raw_tracked, require_abs=True):
         return False
     raw_real = rec.metadata.get("subject_realpath")
     if (
-        not isinstance(raw_real, str)
-        or not raw_real
+        not _is_clean_bound_path_str(raw_real, require_abs=True)
         or raw_real != rec.subject_path
     ):
         return False
+    assert isinstance(raw_tracked, str)
+    assert isinstance(raw_real, str)
     kind = rec.metadata.get("subject_kind")
     if kind not in ("file", "dir"):
         return False
@@ -847,7 +848,7 @@ def _is_evidence_subject_fresh(rec: EvidenceRecord) -> bool:
             if not stat.S_ISDIR(st.st_mode):
                 return False
             return current_real == raw_real
-        except OSError:
+        except (OSError, ValueError):
             return False
     expected_sha = rec.metadata.get("subject_sha256")
     if not isinstance(expected_sha, str) or not SHA256_HEX_RE.match(expected_sha):
@@ -860,7 +861,7 @@ def _is_evidence_subject_fresh(rec: EvidenceRecord) -> bool:
         if current_real != raw_real:
             return False
         return _sha256_file(current_real) == expected_sha
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
@@ -1006,10 +1007,8 @@ class EvidenceStore:
                 f"Corrupted operation column for {ev_preview}"
             )
         raw_subj = row["subject_path"]
-        if raw_subj is not None and (
-            not isinstance(raw_subj, str)
-            or not raw_subj.strip()
-            or "\x00" in raw_subj
+        if raw_subj is not None and not _is_clean_bound_path_str(
+            raw_subj, require_abs=True
         ):
             raise EvidenceIntegrityError(
                 f"Corrupted subject_path column for {ev_preview}"
@@ -1037,6 +1036,17 @@ class EvidenceStore:
             raise EvidenceIntegrityError(
                 f"metadata_json must decode to an object for {ev_preview}"
             )
+        for rk in ("tracked_abspath", "subject_realpath"):
+            if rk in parsed_meta:
+                rv = parsed_meta[rk]
+                if (
+                    isinstance(rv, str)
+                    and rv != ""
+                    and not _is_clean_bound_path_str(rv, require_abs=True)
+                ):
+                    raise EvidenceIntegrityError(
+                        f"Corrupted metadata {rk} for {ev_preview}"
+                    )
 
         try:
             return EvidenceRecord(
@@ -1993,7 +2003,10 @@ class ResidualUnknownMachine:
             )
 
         if self.evidence_store is not None:
-            rec = self.evidence_store.get_evidence(evidence_id)
+            try:
+                rec = self.evidence_store.get_evidence(evidence_id)
+            except EvidenceIntegrityError:
+                return self._row_to_dict(existing)
             if rec is None:
                 raise ValueError(
                     f"Evidence bundle {_safe_value_preview(evidence_id)} not found in EvidenceStore"
@@ -2131,18 +2144,125 @@ class ObligationLedger:
                     "PRAGMA table_info(obligations)"
                 ).fetchall()
             }
+            migrated_epochs = False
             if "attach_epoch" not in existing_cols:
                 conn.execute(
                     "ALTER TABLE obligations ADD COLUMN attach_epoch INTEGER NOT NULL DEFAULT 0"
                 )
+                migrated_epochs = True
             if "slot_epochs_json" not in existing_cols:
                 conn.execute(
                     "ALTER TABLE obligations ADD COLUMN slot_epochs_json TEXT NOT NULL DEFAULT '{}'"
                 )
+                migrated_epochs = True
             if "last_verified_epoch" not in existing_cols:
                 conn.execute(
                     "ALTER TABLE obligations ADD COLUMN last_verified_epoch INTEGER NOT NULL DEFAULT -1"
                 )
+                migrated_epochs = True
+            if migrated_epochs:
+                has_unknowns_tbl = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'residual_unknowns'"
+                    ).fetchone()
+                    is not None
+                )
+                legacy_rows = conn.execute(
+                    """
+                    SELECT obligation_id,
+                           supporting_evidence_json,
+                           residual_unknowns_json,
+                           status,
+                           attach_epoch,
+                           slot_epochs_json,
+                           last_verified_epoch
+                    FROM obligations
+                    """
+                ).fetchall()
+                for r in legacy_rows:
+                    if (
+                        r["attach_epoch"] == 0
+                        and r["slot_epochs_json"] == "{}"
+                        and r["last_verified_epoch"] == -1
+                    ):
+                        _, bad_sup = _parse_id_list_json(
+                            r["supporting_evidence_json"], EVIDENCE_ID_RE
+                        )
+                        raw_unks, bad_unks = _parse_id_list_json(
+                            r["residual_unknowns_json"], UNKNOWN_ID_RE
+                        )
+                        if not bad_sup:
+                            raw_sup_text = r["supporting_evidence_json"]
+                            _enforce_raw_json_depth(
+                                raw_sup_text, _MAX_JSON_DEPTH
+                            )
+                            parsed_sup_seq = json.loads(raw_sup_text)
+                            _enforce_json_depth(
+                                parsed_sup_seq, _MAX_JSON_DEPTH
+                            )
+                            dedup_rev: list[str] = []
+                            seen_mig: set[str] = set()
+                            for eid in reversed(parsed_sup_seq):
+                                if eid not in seen_mig:
+                                    seen_mig.add(eid)
+                                    dedup_rev.append(eid)
+                            dedup_rev.reverse()
+                            dedup_ids = dedup_rev
+                            slot_map = {
+                                eid: idx + 1
+                                for idx, eid in enumerate(dedup_ids)
+                            }
+                            ep_cnt = len(dedup_ids)
+                            slot_json = json.dumps(
+                                slot_map,
+                                separators=(",", ":"),
+                                sort_keys=True,
+                            )
+                            if (
+                                r["status"] == "VERIFIED"
+                                and ep_cnt > 0
+                                and not bad_unks
+                                and len(raw_unks) == 0
+                            ):
+                                last_ver = ep_cnt
+                            elif r["status"] == "UNKNOWN" and has_unknowns_tbl:
+                                contra_rows = conn.execute(
+                                    """
+                                    SELECT status, resolved_by_evidence
+                                    FROM residual_unknowns
+                                    WHERE obligation_id = ? AND reason = 'contradiction'
+                                    """,
+                                    (r["obligation_id"],),
+                                ).fetchall()
+                                if contra_rows and all(
+                                    cr["status"] == "RESOLVED"
+                                    and type(cr["resolved_by_evidence"]) is str
+                                    and cr["resolved_by_evidence"] in slot_map
+                                    for cr in contra_rows
+                                ):
+                                    last_ver = max(
+                                        slot_map[cr["resolved_by_evidence"]]
+                                        for cr in contra_rows
+                                    )
+                                else:
+                                    last_ver = -1
+                            else:
+                                last_ver = -1
+                            conn.execute(
+                                """
+                                UPDATE obligations
+                                SET attach_epoch = ?,
+                                    slot_epochs_json = ?,
+                                    last_verified_epoch = ?
+                                WHERE obligation_id = ?
+                                """,
+                                (
+                                    ep_cnt,
+                                    slot_json,
+                                    last_ver,
+                                    r["obligation_id"],
+                                ),
+                            )
 
     def close(self) -> None:
         if not self._closed:
@@ -2300,7 +2420,7 @@ class ObligationLedger:
         if (
             type(raw_attach_epoch) is not int
             or raw_attach_epoch < 0
-            or raw_attach_epoch.bit_length() > 63
+            or raw_attach_epoch > (1 << 62)
         ):
             epoch_cols_tampered = True
         elif (
@@ -2350,11 +2470,7 @@ class ObligationLedger:
                         parsed_slot_epochs[ek] = ev_ep
 
         if not epoch_cols_tampered:
-            if (
-                raw_status == "VERIFIED"
-                and raw_last_ver_epoch < 0
-                and not (raw_attach_epoch == 0 and not parsed_slot_epochs)
-            ):
+            if raw_status == "VERIFIED" and raw_last_ver_epoch < 1:
                 epoch_cols_tampered = True
             else:
                 sup_for_ep, sup_bad_for_ep = _parse_id_list_json(
@@ -2362,11 +2478,9 @@ class ObligationLedger:
                 )
                 if not sup_bad_for_ep:
                     sup_set = set(sup_for_ep)
-                    if not set(parsed_slot_epochs.keys()).issubset(sup_set):
+                    if set(parsed_slot_epochs.keys()) != sup_set:
                         epoch_cols_tampered = True
-                    elif raw_attach_epoch > 0 and set(
-                        parsed_slot_epochs.keys()
-                    ) != sup_set:
+                    elif not sup_set and raw_attach_epoch != 0:
                         epoch_cols_tampered = True
 
         if epoch_cols_tampered:
@@ -2375,8 +2489,7 @@ class ObligationLedger:
                 raw_attach_epoch
                 if (
                     type(raw_attach_epoch) is int
-                    and 0 <= raw_attach_epoch
-                    and raw_attach_epoch.bit_length() <= 63
+                    and 0 <= raw_attach_epoch <= (1 << 62)
                 )
                 else 0
             )
@@ -2721,32 +2834,34 @@ class ObligationLedger:
             dedup_existing.reverse()
             merged = dedup_existing + dedup_new
 
-            cur_epoch = sanitized_attach_epoch
-            next_slot_epochs: dict[str, int] = {
-                eid: sanitized_slot_epochs[eid]
-                for eid in dedup_existing
-                if eid in sanitized_slot_epochs
-            }
-            if (
-                dedup_new
-                or epoch_cols_tampered
-                or (
-                    cur_epoch > 0
-                    and len(next_slot_epochs) < len(dedup_existing)
-                )
-            ):
-                for eid in dedup_existing:
-                    if eid not in next_slot_epochs:
+            if not merged:
+                cur_epoch = 0
+                next_slot_epochs: dict[str, int] = {}
+                next_last_ver_epoch = -1
+            else:
+                cur_epoch = sanitized_attach_epoch
+                next_slot_epochs = {
+                    eid: sanitized_slot_epochs[eid]
+                    for eid in dedup_existing
+                    if eid in sanitized_slot_epochs
+                }
+                if (
+                    dedup_new
+                    or epoch_cols_tampered
+                    or set(next_slot_epochs.keys()) != set(merged)
+                ):
+                    for eid in dedup_existing:
+                        if eid not in next_slot_epochs:
+                            cur_epoch += 1
+                            next_slot_epochs[eid] = cur_epoch
+                    for eid in dedup_new:
                         cur_epoch += 1
                         next_slot_epochs[eid] = cur_epoch
-                for eid in dedup_new:
-                    cur_epoch += 1
-                    next_slot_epochs[eid] = cur_epoch
+                next_last_ver_epoch = (
+                    -1 if epoch_cols_tampered else sanitized_last_verified_epoch
+                )
             slot_epochs_json = canonical_json_bytes(next_slot_epochs).decode(
                 "utf-8"
-            )
-            next_last_ver_epoch = (
-                -1 if epoch_cols_tampered else sanitized_last_verified_epoch
             )
             conn.execute(
                 """
@@ -3002,26 +3117,18 @@ class ObligationLedger:
                     has_unresolved_contra = any(
                         u["status"] != "RESOLVED" for u in contra_unks
                     )
-                    if cur_attach_epoch == 0 and not sanitized_slot_epochs:
-                        contra_epoch = 0
-                    else:
-                        contra_epoch = max(
-                            sanitized_slot_epochs.get(
-                                clean_sup_ev_ids[p], cur_attach_epoch + 1
-                            )
-                            for p in contra_positions
+                    contra_epoch = max(
+                        sanitized_slot_epochs.get(
+                            clean_sup_ev_ids[p], cur_attach_epoch + 1
                         )
+                        for p in contra_positions
+                    )
                     contra_superseded = (
                         (post_contra_count > 0)
                         and (not has_unresolved_contra)
                         and (not epoch_cols_tampered)
                         and (sanitized_last_verified_epoch >= 0)
                         and (contra_epoch <= sanitized_last_verified_epoch)
-                        and (
-                            post_contra_stale
-                            or post_contra_missing_or_corrupt
-                            or post_contra_tool_failure
-                        )
                     )
 
                     if not contra_superseded:
@@ -3057,33 +3164,30 @@ class ObligationLedger:
 
         now = utc_now_iso()
         sup_json_out = canonical_json_bytes(clean_sup_ev_ids).decode("utf-8")
-        out_attach_epoch = cur_attach_epoch
-        out_slot_epochs: dict[str, int] = {
-            eid: sanitized_slot_epochs[eid]
-            for eid in clean_sup_ev_ids
-            if eid in sanitized_slot_epochs
-        }
-        if (
-            epoch_cols_tampered
-            or (
-                out_attach_epoch > 0
-                and len(out_slot_epochs) < len(clean_sup_ev_ids)
+        if not clean_sup_ev_ids:
+            out_attach_epoch = 0
+            out_slot_epochs: dict[str, int] = {}
+            preserved_last_ver_epoch = -1
+        else:
+            out_attach_epoch = cur_attach_epoch
+            out_slot_epochs = {
+                eid: sanitized_slot_epochs[eid]
+                for eid in clean_sup_ev_ids
+                if eid in sanitized_slot_epochs
+            }
+            if (
+                epoch_cols_tampered
+                or set(out_slot_epochs.keys()) != set(clean_sup_ev_ids)
+            ):
+                for eid in clean_sup_ev_ids:
+                    if eid not in out_slot_epochs:
+                        out_attach_epoch += 1
+                        out_slot_epochs[eid] = out_attach_epoch
+            preserved_last_ver_epoch = (
+                -1 if epoch_cols_tampered else sanitized_last_verified_epoch
             )
-            or (
-                failure_reason is None
-                and out_attach_epoch == 0
-                and bool(clean_sup_ev_ids)
-            )
-        ):
-            for eid in clean_sup_ev_ids:
-                if eid not in out_slot_epochs:
-                    out_attach_epoch += 1
-                    out_slot_epochs[eid] = out_attach_epoch
         out_slot_epochs_json = canonical_json_bytes(out_slot_epochs).decode(
             "utf-8"
-        )
-        preserved_last_ver_epoch = (
-            -1 if epoch_cols_tampered else sanitized_last_verified_epoch
         )
 
         if failure_reason is not None:
@@ -3303,8 +3407,15 @@ class ObligationLedger:
                 f"ResidualUnknown {_safe_value_preview(unknown_id)} is already RESOLVED"
             )
 
-        rec = self.evidence_store.get_evidence(evidence_id)
-        if rec is None:
+        try:
+            rec: Optional[EvidenceRecord] = self.evidence_store.get_evidence(
+                evidence_id
+            )
+            ev_corrupted = False
+        except EvidenceIntegrityError:
+            rec = None
+            ev_corrupted = True
+        if rec is None and not ev_corrupted:
             raise ValueError(
                 f"Evidence bundle {_safe_value_preview(evidence_id)} does not exist in EvidenceStore"
             )
@@ -3372,7 +3483,8 @@ class ObligationLedger:
             raw_tracked = obl_row["tracked_abspath"]
             req_auth = obl_row["required_authority"]
             if (
-                not bound_cols_tampered
+                rec is not None
+                and not bound_cols_tampered
                 and _is_clean_bound_path_str(raw_art, require_abs=True)
                 and _is_clean_bound_path_str(raw_tracked, require_abs=True)
                 and req_auth in AUTHORITY_RANK
