@@ -1026,6 +1026,27 @@ class ProcessIsolatedToolRunner:
         **kwargs: Any,
     ) -> ToolResult:
         """Execute a Python callable inside a forked setsid() process group with SIGKILL reaping."""
+        result, _, _ = self._execute_callable_raw(
+            func,
+            *args,
+            timeout=timeout,
+            tool_name=tool_name,
+            record_evidence=record_evidence,
+            max_output_bytes=max_output_bytes,
+            **kwargs,
+        )
+        return result
+
+    def _execute_callable_raw(
+        self,
+        func: Callable[..., Any],
+        *args: Any,
+        timeout: Optional[float] = None,
+        tool_name: Optional[str] = None,
+        record_evidence: bool = True,
+        max_output_bytes: int = MAX_TOOL_RESULT_BYTES,
+        **kwargs: Any,
+    ) -> tuple[ToolResult, bytes, bytes]:
         if not callable(func):
             raise ValueError(f"func must be callable, got {type(func).__name__}")
         eff_name = tool_name or getattr(func, "__name__", "callable_tool")
@@ -1040,7 +1061,7 @@ class ProcessIsolatedToolRunner:
 
         rejected = self._acquire_slot(eff_name)
         if rejected is not None:
-            return rejected
+            return rejected, b"", b""
 
         ctx = multiprocessing.get_context("fork")
         res_r, res_w = os.pipe()
@@ -1166,7 +1187,7 @@ class ProcessIsolatedToolRunner:
                 raw_stdout_bytes = repr(structured_data).encode("utf-8", errors="replace")
 
         raw_stderr_bytes = b"".join(err_chunks)
-        return self._finalize_result(
+        result = self._finalize_result(
             tool_name=eff_name,
             raw_stdout_bytes=raw_stdout_bytes,
             raw_stderr_bytes=raw_stderr_bytes,
@@ -1178,6 +1199,7 @@ class ProcessIsolatedToolRunner:
             structured_data=structured_data,
             error=err_msg,
         )
+        return result, raw_stdout_bytes, raw_stderr_bytes
 
 
 def load_rea_mcp_schemas(
@@ -1323,7 +1345,20 @@ class StdioMCPClient:
     def _send_json(self, payload: Mapping[str, Any]) -> None:
         if self._proc is None or self._proc.stdin is None or self._proc.poll() is not None:
             raise MCPTransportError("MCP stdio server process is not running")
-        line = json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n"
+        try:
+            line = (
+                json.dumps(
+                    payload,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
+                + "\n"
+            )
+        except (TypeError, ValueError) as exc:
+            raise MCPTransportError(
+                f"Non-serializable MCP JSON-RPC request: {exc}"
+            ) from exc
         with self._write_lock:
             try:
                 self._proc.stdin.write(line)
@@ -1543,15 +1578,29 @@ class InProcessTransport:
         spec: Optional[ToolSpec] = None,
         timeout: Optional[float] = None,
     ) -> ToolResult:
+        result, _, _ = self._call_tool_raw(
+            name, arguments, spec=spec, timeout=timeout
+        )
+        return result
+
+    def _call_tool_raw(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        *,
+        spec: Optional[ToolSpec] = None,
+        timeout: Optional[float] = None,
+    ) -> tuple[ToolResult, Optional[bytes], Optional[bytes]]:
         handler = self._handlers.get(name) or (spec.handler if spec is not None else None)
         if not callable(handler):
             raise MCPTransportError(f"No in-process handler registered for tool {name!r}")
         if timeout is not None:
             _require_positive_finite_float(timeout, "timeout")
         if self._runner is not None:
-            return self._runner.execute_callable(
+            res, raw_out, raw_err = self._runner._execute_callable_raw(
                 handler, dict(arguments), timeout=timeout, tool_name=name
             )
+            return res, raw_out, raw_err
         raw_ret = handler(dict(arguments))
         try:
             raw_str = (
@@ -1564,16 +1613,20 @@ class InProcessTransport:
                 f"InProcess tool {name!r} returned non-JSON-serializable value: {exc}"
             ) from exc
         display, ev_id, truncated = truncate_tool_output(raw_str)
-        return ToolResult(
-            tool_name=name,
-            success=True,
-            stdout=display,
-            exit_code=0,
-            truncated=truncated,
-            byte_length=len(raw_str.encode("utf-8")),
-            evidence_id=ev_id,
-            provenance=ProvenanceLevel.UNTRUSTED_TAINTED,
-            structured_data=raw_ret,
+        return (
+            ToolResult(
+                tool_name=name,
+                success=True,
+                stdout=display,
+                exit_code=0,
+                truncated=truncated,
+                byte_length=len(raw_str.encode("utf-8")),
+                evidence_id=ev_id,
+                provenance=ProvenanceLevel.UNTRUSTED_TAINTED,
+                structured_data=raw_ret,
+            ),
+            None,
+            None,
         )
 
 
@@ -1594,7 +1647,12 @@ class StdioTransport:
     ) -> ToolResult:
         res = self._client.call_tool(name, arguments, timeout=timeout)
         is_err = bool(res.get("isError") is True)
-        serialized = json.dumps(res, ensure_ascii=False, allow_nan=False)
+        try:
+            serialized = json.dumps(res, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise MCPTransportError(
+                f"Non-serializable stdio MCP response: {exc}"
+            ) from exc
         display, ev_id, truncated = truncate_tool_output(serialized)
         return ToolResult(
             tool_name=name,
@@ -1823,12 +1881,34 @@ class MCPRouter:
             if timeout is None
             else _require_positive_finite_float(timeout, "timeout")
         )
-        result = transport.call_tool(
-            spec.name, canon_args, spec=spec, timeout=eff_timeout
-        )
+        raw_out_bytes: Optional[bytes] = None
+        raw_err_bytes: Optional[bytes] = None
+        if (
+            isinstance(transport, InProcessTransport)
+            and type(transport).call_tool is InProcessTransport.call_tool
+            and self.evidence_store is not None
+            and transport._runner is not None
+            and transport._runner.evidence_store is not self.evidence_store
+        ):
+            result, raw_out_bytes, raw_err_bytes = transport._call_tool_raw(
+                spec.name, canon_args, spec=spec, timeout=eff_timeout
+            )
+        else:
+            result = transport.call_tool(
+                spec.name, canon_args, spec=spec, timeout=eff_timeout
+            )
         if self.evidence_store is not None:
             if result.evidence_id is None:
-                if result.stdout or result.stderr:
+                if raw_out_bytes or raw_err_bytes:
+                    payload_bytes = raw_out_bytes if raw_out_bytes else (raw_err_bytes or b"")
+                    rec = self.evidence_store.record_evidence(
+                        payload_bytes,
+                        authority="external-service",
+                        confidence="observed",
+                        operation=spec.name,
+                    )
+                    result.evidence_id = rec.evidence_id
+                elif result.stdout or result.stderr:
                     payload_str = result.stdout if result.stdout else result.stderr
                     rec = self.evidence_store.record_evidence(
                         payload_str,
@@ -1838,31 +1918,66 @@ class MCPRouter:
                     )
                     result.evidence_id = rec.evidence_id
             elif self.evidence_store.get_evidence(result.evidence_id) is None:
-                full_payload: Optional[str] = None
-                if not result.truncated:
-                    full_payload = result.stdout
-                elif isinstance(result.structured_data, str):
-                    full_payload = result.structured_data
-                elif result.structured_data is not None:
-                    try:
-                        full_payload = json.dumps(
-                            result.structured_data,
-                            ensure_ascii=False,
-                            allow_nan=False,
-                        )
-                    except (TypeError, ValueError):
-                        full_payload = result.stdout
-                else:
-                    full_payload = result.stdout
-                if full_payload is not None:
+                if raw_out_bytes is not None or raw_err_bytes is not None:
+                    payload_bytes = (
+                        raw_out_bytes
+                        if raw_out_bytes
+                        else (raw_err_bytes if raw_err_bytes else b"")
+                    )
+                    expected_ev_id = (
+                        f"ev_{hashlib.sha256(payload_bytes).hexdigest()}"
+                    )
+                    target_ev_id = (
+                        result.evidence_id
+                        if expected_ev_id == result.evidence_id
+                        else None
+                    )
                     rec = self.evidence_store.record_evidence(
-                        full_payload,
+                        payload_bytes,
                         authority="external-service",
                         confidence="observed",
-                        evidence_id=result.evidence_id,
+                        evidence_id=target_ev_id,
                         operation=spec.name,
                     )
                     result.evidence_id = rec.evidence_id
+                else:
+                    full_payload: Optional[str] = None
+                    if not result.truncated:
+                        full_payload = result.stdout if result.stdout else result.stderr
+                    elif isinstance(result.structured_data, str):
+                        full_payload = result.structured_data
+                    elif result.structured_data is not None:
+                        try:
+                            full_payload = json.dumps(
+                                result.structured_data,
+                                ensure_ascii=False,
+                                allow_nan=False,
+                            )
+                        except (TypeError, ValueError):
+                            full_payload = (
+                                result.stdout if result.stdout else result.stderr
+                            )
+                    else:
+                        full_payload = result.stdout if result.stdout else result.stderr
+                    if full_payload is not None:
+                        expected_ev_id = (
+                            f"ev_{hashlib.sha256(full_payload.encode('utf-8')).hexdigest()}"
+                        )
+                        if expected_ev_id != result.evidence_id:
+                            full_payload = (
+                                result.stdout if result.stdout else result.stderr
+                            )
+                            target_ev_id = None
+                        else:
+                            target_ev_id = result.evidence_id
+                        rec = self.evidence_store.record_evidence(
+                            full_payload,
+                            authority="external-service",
+                            confidence="observed",
+                            evidence_id=target_ev_id,
+                            operation=spec.name,
+                        )
+                        result.evidence_id = rec.evidence_id
         return result
 
 
@@ -2137,9 +2252,14 @@ class REAToolBridge:
             if mcp_res.get("isError") is True:
                 raise REABridgeError(f"REA MCP {op_snake} returned error: {mcp_res}")
             envelope_obj = mcp_res
-            raw_stdout_str = json.dumps(
-                mcp_res, ensure_ascii=False, allow_nan=False
-            )
+            try:
+                raw_stdout_str = json.dumps(
+                    mcp_res, ensure_ascii=False, allow_nan=False
+                )
+            except (TypeError, ValueError) as exc:
+                raise REABridgeError(
+                    f"REA MCP {op_snake} returned non-JSON-serializable payload: {exc}"
+                ) from exc
             stderr_text = "\n".join(client.stderr_lines[-20:])
 
         env_valid, env_errs = validate_rea_evidence_envelope(envelope_obj)

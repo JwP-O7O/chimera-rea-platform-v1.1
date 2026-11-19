@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1002,6 +1003,157 @@ class TestM7Tier5Hardening(unittest.TestCase):
             self.assertEqual(rc_ok, 0, msg=f"Failed {argv}: {ob.getvalue()}")
             self.assertIsInstance(json.loads(ob.getvalue()), dict)
         gc.collect()
+
+    # ------------------------------------------------------------------
+    # Iteration 2 Remediation (Challenger 1 v1): split-store MCPRouter & Stdio NaN
+    # ------------------------------------------------------------------
+    def test_mcp_router_split_store_stderr_and_truncated_stdout_integrity(self) -> None:
+        ev = EvidenceStore(self.tmp_dir / "ev_split_router.db")
+        try:
+            # runner has evidence_store=None (default), router has evidence_store=ev
+            runner = ProcessIsolatedToolRunner()
+            router = MCPRouter(runner=runner, evidence_store=ev)
+
+            def boom(args: dict[str, Any]) -> Any:
+                raise RuntimeError("boom_diagnostic")
+
+            def stderr_only(args: dict[str, Any]) -> None:
+                sys.stderr.write("CALLABLE_STDERR_ONLY\n")
+                return None
+
+            def noisy(args: dict[str, Any]) -> dict[str, int]:
+                print("A" * 20000)
+                return {"small": 1}
+
+            for fn, fname in (
+                (boom, "boom"),
+                (stderr_only, "stderr_only"),
+                (noisy, "noisy"),
+            ):
+                router.register_tool(
+                    ToolSpec(
+                        name=fname,
+                        description=fname,
+                        parameters={"type": "object", "properties": {}},
+                        transport="inprocess",
+                        handler=fn,
+                    )
+                )
+
+            res_boom = router.dispatch("boom", {})
+            self.assertFalse(res_boom.success)
+            self.assertRegex(res_boom.evidence_id or "", EVIDENCE_ID_RE)
+            rec_boom = ev.get_evidence(res_boom.evidence_id or "")
+            self.assertIsNotNone(rec_boom)
+            assert rec_boom is not None
+            self.assertIn("RuntimeError: boom_diagnostic", rec_boom.payload_text)
+            self.assertEqual(
+                hashlib.sha256(rec_boom.payload_text.encode("utf-8")).hexdigest(),
+                (res_boom.evidence_id or "")[3:],
+            )
+
+            res_stderr = router.dispatch("stderr_only", {})
+            self.assertTrue(res_stderr.success)
+            rec_stderr = ev.get_evidence(res_stderr.evidence_id or "")
+            self.assertIsNotNone(rec_stderr)
+            assert rec_stderr is not None
+            self.assertEqual(rec_stderr.payload_text, "CALLABLE_STDERR_ONLY\n")
+            self.assertEqual(
+                hashlib.sha256(rec_stderr.payload_text.encode("utf-8")).hexdigest(),
+                (res_stderr.evidence_id or "")[3:],
+            )
+
+            res_noisy = router.dispatch("noisy", {})
+            self.assertTrue(res_noisy.success)
+            self.assertTrue(res_noisy.truncated)
+            rec_noisy = ev.get_evidence(res_noisy.evidence_id or "")
+            self.assertIsNotNone(rec_noisy)
+            assert rec_noisy is not None
+            self.assertEqual(rec_noisy.byte_length, 20001)
+            self.assertEqual(rec_noisy.payload_text, ("A" * 20000) + "\n")
+            self.assertNotEqual(rec_noisy.payload_text, '{"small": 1}')
+            self.assertEqual(
+                hashlib.sha256(rec_noisy.payload_text.encode("utf-8")).hexdigest(),
+                (res_noisy.evidence_id or "")[3:],
+            )
+
+            # Defensive hash-mismatch guard for non-InProcess/custom transport returning
+            # truncated=True with structured_data that does not match result.evidence_id.
+            fake_ev_id = "ev_" + hashlib.sha256((("B" * 20000) + "\n").encode("utf-8")).hexdigest()
+            custom_tr = mock.MagicMock()
+            from chimera.types import ProvenanceLevel, ToolResult
+
+            custom_tr.call_tool.return_value = ToolResult(
+                tool_name="mismatch_tr",
+                success=True,
+                stdout="...[truncated]",
+                exit_code=0,
+                truncated=True,
+                byte_length=20001,
+                evidence_id=fake_ev_id,
+                provenance=ProvenanceLevel.UNTRUSTED_TAINTED,
+                structured_data={"small": 1},
+            )
+            router.register_tool(
+                ToolSpec(
+                    name="mismatch_tr",
+                    description="mismatch",
+                    parameters={"type": "object", "properties": {}},
+                    transport="mcp",
+                ),
+                transport=custom_tr,
+            )
+            res_mm = router.dispatch("mismatch_tr", {})
+            self.assertIsNone(ev.get_evidence(fake_ev_id))
+            rec_mm = ev.get_evidence(res_mm.evidence_id or "")
+            self.assertIsNotNone(rec_mm)
+            assert rec_mm is not None
+            self.assertEqual(rec_mm.payload_text, "...[truncated]")
+            self.assertEqual(
+                hashlib.sha256(rec_mm.payload_text.encode("utf-8")).hexdigest(),
+                (res_mm.evidence_id or "")[3:],
+            )
+
+            with contextlib.closing(sqlite3.connect(str(self.tmp_dir / "ev_split_router.db"))) as conn:
+                rows = conn.execute(
+                    "SELECT evidence_id, self_addressed FROM evidence_bundles"
+                ).fetchall()
+                self.assertEqual(len(rows), 4)
+                for ev_row_id, self_addr in rows:
+                    self.assertEqual(self_addr, 1, msg=f"self_addressed != 1 for {ev_row_id}")
+        finally:
+            ev.close()
+
+    def test_stdio_transport_nan_response_raises_mcp_transport_error(self) -> None:
+        server_py = self.tmp_dir / "nan_mcp_server.py"
+        server_py.write_text(
+            (
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    s = line.strip()\n"
+                "    if not s:\n"
+                "        continue\n"
+                "    req = json.loads(s)\n"
+                "    rid = req.get('id')\n"
+                "    method = req.get('method')\n"
+                "    if method == 'initialize':\n"
+                "        resp = {'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': '2024-11-05', 'capabilities': {}, 'serverInfo': {'name': 'nan', 'version': '1'}}}\n"
+                "        sys.stdout.write(json.dumps(resp) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "    elif method == 'tools/call':\n"
+                "        sys.stdout.write('{\"jsonrpc\":\"2.0\",\"id\":' + str(rid) + ',\"result\":{\"x\":NaN}}\\n')\n"
+                "        sys.stdout.flush()\n"
+            ),
+            encoding="utf-8",
+        )
+        client = StdioMCPClient(command=[sys.executable, str(server_py)], default_timeout_sec=5.0)
+        tr = StdioTransport(client=client)
+        try:
+            with self.assertRaises(MCPTransportError):
+                tr.call_tool("probe", {})
+        finally:
+            tr.close()
+            client.close()
 
 
 if __name__ == "__main__":
