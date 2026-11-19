@@ -238,50 +238,70 @@ class LoopGuard:
         self._poll_count = 0
 
     @staticmethod
-    def _normalize_mapping_for_json(value: Any) -> Any:
+    def _normalize_mapping_for_json(
+        value: Any, _active_ids: Optional[set[int]] = None
+    ) -> Any:
+        active = _active_ids if _active_ids is not None else set()
         if isinstance(value, Mapping):
-            for k in value.keys():
-                if isinstance(k, float) and not math.isfinite(k):
-                    raise ValueError("Out of range float values are not JSON compliant")
+            oid = id(value)
+            if oid in active:
+                raise ValueError("Circular reference detected in args")
+            active.add(oid)
+            try:
+                for k in value.keys():
+                    if isinstance(k, float) and not math.isfinite(k):
+                        raise ValueError("Out of range float values are not JSON compliant")
 
-            str_keys = {k for k in value.keys() if isinstance(k, str)}
-            non_str_items = [
-                (k, v) for k, v in value.items() if not isinstance(k, str)
-            ]
-            non_str_raw = [str(k) for k, _ in non_str_items]
-            used_keys: set[str] = set(str_keys)
-            out: dict[str, Any] = {}
+                str_keys = {k for k in value.keys() if isinstance(k, str)}
+                non_str_items = [
+                    (k, v) for k, v in value.items() if not isinstance(k, str)
+                ]
+                non_str_raw = [str(k) for k, _ in non_str_items]
+                used_keys: set[str] = set(str_keys)
+                out: dict[str, Any] = {}
 
-            for k, v in value.items():
-                if isinstance(k, str):
-                    out[k] = LoopGuard._normalize_mapping_for_json(v)
+                for k, v in value.items():
+                    if isinstance(k, str):
+                        out[k] = LoopGuard._normalize_mapping_for_json(v, active)
 
-            remaining: list[tuple[Any, Any]] = []
-            for k, v in non_str_items:
-                cand = str(k)
-                if (
-                    cand not in str_keys
-                    and non_str_raw.count(cand) == 1
-                    and cand not in used_keys
-                ):
-                    used_keys.add(cand)
-                    out[cand] = LoopGuard._normalize_mapping_for_json(v)
-                else:
-                    remaining.append((k, v))
+                remaining: list[tuple[Any, Any]] = []
+                for k, v in non_str_items:
+                    cand = str(k)
+                    if (
+                        cand not in str_keys
+                        and non_str_raw.count(cand) == 1
+                        and cand not in used_keys
+                    ):
+                        used_keys.add(cand)
+                        out[cand] = LoopGuard._normalize_mapping_for_json(v, active)
+                    else:
+                        remaining.append((k, v))
 
-            remaining.sort(key=lambda kv: (type(kv[0]).__name__, repr(kv[0])))
-            for k, v in remaining:
-                base = f"__key_{type(k).__name__}_{k!r}"
-                nk = base
-                suffix = 1
-                while nk in used_keys:
-                    nk = f"{base}#{suffix}"
-                    suffix += 1
-                used_keys.add(nk)
-                out[nk] = LoopGuard._normalize_mapping_for_json(v)
-            return out
+                remaining.sort(key=lambda kv: (type(kv[0]).__name__, repr(kv[0])))
+                for k, v in remaining:
+                    base = f"__key_{type(k).__name__}_{k!r}"
+                    nk = base
+                    suffix = 1
+                    while nk in used_keys:
+                        nk = f"{base}#{suffix}"
+                        suffix += 1
+                    used_keys.add(nk)
+                    out[nk] = LoopGuard._normalize_mapping_for_json(v, active)
+                return out
+            finally:
+                active.discard(oid)
         if isinstance(value, (list, tuple)):
-            return [LoopGuard._normalize_mapping_for_json(item) for item in value]
+            oid = id(value)
+            if oid in active:
+                raise ValueError("Circular reference detected in args")
+            active.add(oid)
+            try:
+                return [
+                    LoopGuard._normalize_mapping_for_json(item, active)
+                    for item in value
+                ]
+            finally:
+                active.discard(oid)
         return value
 
     @staticmethod
@@ -597,10 +617,12 @@ class ASTTracebackDiagnostics:
 
         lines = traceback_text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
         frames: list[dict[str, Any]] = []
+        last_frame_idx = -1
         idx = 0
         while idx < len(lines):
             m = _TRACEBACK_FRAME_RE.match(lines[idx])
             if m is not None:
+                last_frame_idx = idx
                 fpath = m.group("file")
                 lineno = int(m.group("lineno"))
                 func_name = m.group("func").strip() if m.group("func") else None
@@ -610,6 +632,10 @@ class ASTTracebackDiagnostics:
                     if (
                         _TRACEBACK_FRAME_RE.match(nxt) is None
                         and _CARET_LINE_RE.match(nxt) is None
+                        and (
+                            nxt.startswith(("    ", "\t"))
+                            or _EXC_LINE_RE.match(nxt.strip()) is None
+                        )
                     ):
                         captured_line = nxt.strip()
                 frames.append(
@@ -625,12 +651,16 @@ class ASTTracebackDiagnostics:
         if not frames:
             raise ValueError("Could not locate Python traceback frame in input")
 
-        # Parse exception footer from bottom, skipping caret/tilde lines
+        # Parse exception header forward from after the last frame, skipping source/caret lines
         exception_type = "UnknownError"
         exception_message = ""
-        for raw_line in reversed(lines):
+        header_idx: Optional[int] = None
+        for scan_idx in range(last_frame_idx + 1, len(lines)):
+            raw_line = lines[scan_idx]
             stripped = raw_line.strip()
             if not stripped or _CARET_LINE_RE.match(raw_line) is not None:
+                continue
+            if raw_line.startswith(("    ", "\t")):
                 continue
             if stripped.startswith(
                 (
@@ -640,14 +670,41 @@ class ASTTracebackDiagnostics:
                 )
             ):
                 continue
-            if _TRACEBACK_FRAME_RE.match(raw_line) is not None:
-                break
             m_exc = _EXC_LINE_RE.match(stripped)
             if m_exc is not None:
                 raw_etype = m_exc.group("etype") or m_exc.group("etype_bare")
                 exception_type = raw_etype.rsplit(".", 1)[-1]
-                exception_message = (m_exc.group("emsg") or "").strip()
+                first_msg = (m_exc.group("emsg") or "").strip()
+                msg_parts: list[str] = [first_msg] if first_msg else []
+                header_idx = scan_idx
+                for cont_line in lines[scan_idx + 1 :]:
+                    cont_stripped = cont_line.strip()
+                    if not cont_stripped:
+                        break
+                    if cont_stripped.startswith(
+                        (
+                            "Traceback ",
+                            "During handling of the above exception",
+                            "The above exception was the direct cause",
+                        )
+                    ):
+                        break
+                    msg_parts.append(cont_line.rstrip())
+                exception_message = "\n".join(msg_parts)
                 break
+        if header_idx is None:
+            for raw_line in reversed(lines):
+                stripped = raw_line.strip()
+                if not stripped or _CARET_LINE_RE.match(raw_line) is not None:
+                    continue
+                if _TRACEBACK_FRAME_RE.match(raw_line) is not None:
+                    break
+                m_exc = _EXC_LINE_RE.match(stripped)
+                if m_exc is not None:
+                    raw_etype = m_exc.group("etype") or m_exc.group("etype_bare")
+                    exception_type = raw_etype.rsplit(".", 1)[-1]
+                    exception_message = (m_exc.group("emsg") or "").strip()
+                    break
 
         target = frames[-1]
         file_path = target["file_path"]
@@ -860,7 +917,7 @@ class GitMicroCommitManager:
     ) -> None:
         for _, (target, orig_bytes) in snapshots.items():
             if orig_bytes is None:
-                if target.exists() or target.is_symlink():
+                if target.is_symlink() or target.is_file():
                     target.unlink()
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -926,7 +983,12 @@ class GitMicroCommitManager:
             raise GitTransactionError(
                 f"timeout_sec must be a finite number > 0 (not bool), got {timeout_sec!r}"
             )
-        eff_timeout = float(timeout_sec)
+        try:
+            eff_timeout = float(timeout_sec)
+        except OverflowError as exc:
+            raise GitTransactionError(
+                f"timeout_sec is too large to convert to finite float: {timeout_sec!r}"
+            ) from exc
         if not math.isfinite(eff_timeout) or eff_timeout <= 0.0:
             raise GitTransactionError(
                 f"timeout_sec must be a finite number > 0, got {timeout_sec!r}"
@@ -956,6 +1018,25 @@ class GitMicroCommitManager:
                 )
             rel_posix, target = self._validate_edit_path(rel_path)
             validated_edits.append((rel_posix, target, new_content))
+
+        seen_rel_paths: set[str] = set()
+        all_rel_parts: list[tuple[str, tuple[str, ...]]] = []
+        for rel_posix, _, _ in validated_edits:
+            if rel_posix in seen_rel_paths:
+                raise GitTransactionError(
+                    f"Duplicate normalized edit path detected: {rel_posix!r}"
+                )
+            seen_rel_paths.add(rel_posix)
+            all_rel_parts.append((rel_posix, tuple(rel_posix.split("/"))))
+
+        for i, (rel_a, parts_a) in enumerate(all_rel_parts):
+            for j, (rel_b, parts_b) in enumerate(all_rel_parts):
+                if i == j:
+                    continue
+                if len(parts_a) < len(parts_b) and parts_b[: len(parts_a)] == parts_a:
+                    raise GitTransactionError(
+                        f"Colliding file/directory edit paths: {rel_a!r} is an ancestor of {rel_b!r}"
+                    )
 
         status_res = self._run_git("status", "--porcelain")
         if status_res.returncode != 0:

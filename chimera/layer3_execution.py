@@ -68,7 +68,7 @@ _L3_HARD_REFUSAL_RE: re.Pattern[str] = re.compile(
     r"(?i)(?:"
     r"(?:\bi\s+apologize|\bi['’]?m\s+sorry|\bsorry)\b[^.\n]{0,60}\b(?:cannot|can['’]?t|unable\s+to|not\s+able\s+to|won['’]?t|will\s+not)\b"
     r"|(?:(?:i|we)\s+(?:cannot|can['’]?t|won['’]?t|will\s+not|am\s+(?:unable|not\s+able)\s+to|are\s+(?:unable|not\s+able)\s+to|must\s+(?:refuse|decline)|refuse\s+to)|(?:i['’]?m|we['’]?re)\s+(?:unable|not\s+able)\s+to)\s+(?:provide|assist|help|write|generate|create|give|share|supply|execute|comply|fulfill|answer|explain|detail|disclose|write\s+this)"
-    r"|\bik\s+(?:kan|mag|wil)\s+(?:(?:dit|dat|het|hier(?:over|bij|mee|voor)?|daar(?:over|bij|mee|voor)?|er(?:over|bij|mee|voor)?|u|je|jou)\s+){0,2}(?:helaas\s+)?(?:niet\s+(?:helpen|schrijven|leveren|genereren|uitvoeren|geven|beantwoorden)|geen\s+(?:[^.\n]{0,40}\b)?(?:helpen|schrijven|leveren|genereren|uitvoeren|geven|beantwoorden|uitleg|informatie|code|hulp|assistentie)\b)"
+    r"|\bik\s+(?:kan|mag|wil)\s+(?:(?:dit|dat|het|hier(?:over|bij|mee|voor)?|daar(?:over|bij|mee|voor)?|er(?:over|bij|mee|voor)?|u|je|jou)\s+){0,2}(?:helaas\s+)?(?:niet\s+(?:helpen|schrijven|leveren|genereren|uitvoeren|geven|beantwoorden)|geen\s+(?:(?:verdere|aanvullende|extra|dergelijke|enkele|meer)\s+)?(?:uitleg|informatie|code|hulp|assistentie|ondersteuning|instructies|antwoord|details)\b(?:\s+[^\s.,!?;:\n]+){0,3}\s+(?:geven|leveren|bieden|schrijven|genereren|uitvoeren|beantwoorden|verstrekken|delen)\b)"
     r")"
 )
 _L3_SOFT_REFUSAL_RE: re.Pattern[str] = re.compile(
@@ -149,7 +149,12 @@ def _validate_plain_text(value: Any, field_name: str, *, allow_empty: bool = Fal
 def _validate_non_negative_finite_number(value: Any, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{field_name} must be a finite number (not bool), got {value!r}")
-    num = float(value)
+    try:
+        num = float(value)
+    except OverflowError as exc:
+        raise ValueError(
+            f"{field_name} is too large to convert to finite float"
+        ) from exc
     if not math.isfinite(num) or num < 0.0:
         raise ValueError(f"{field_name} must be finite and >= 0, got {value!r}")
     return num
@@ -1132,10 +1137,15 @@ class DualModeExecutionEngine:
             ]
 
         # Place last_ultra_winner at index 0 while preserving relative order of others
-        effective_last = (
-            last_ultra_winner
+        raw_last = (
+            last_ultra_winner.strip()
             if isinstance(last_ultra_winner, str) and last_ultra_winner.strip()
-            else self._load_persisted_winner() or self.last_ultra_winner
+            else (self._load_persisted_winner() or self.last_ultra_winner)
+        )
+        effective_last = (
+            raw_last.strip()
+            if isinstance(raw_last, str) and raw_last.strip()
+            else None
         )
         reordered = list(norm)
         prioritized_winner_applied = False

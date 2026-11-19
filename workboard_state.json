@@ -1,5 +1,5 @@
 {
-  "revision_id": 45,
+  "revision_id": 49,
   "active_epic": "Custom AI Harness Architecture & Autonomous Development",
   "baseline_milestones": [
     {
@@ -404,9 +404,9 @@
       "task_type": "EXECUTION",
       "target": "AI Harness Core",
       "tier": "Tier 2: Executie",
-      "assigned_agent": "antigravity-builder",
+      "assigned_agent": "sub_orch_m7",
       "assigned_model": "gemini-3.6-flash",
-      "status": "READY",
+      "status": "DONE",
       "priority": "HIGH",
       "depends_on": [
         "TASK-CHIMERA-M6"
@@ -414,12 +414,14 @@
       "subtasks": [],
       "parent_task_id": null,
       "created_at": "2026-11-16T21:06:21Z",
-      "started_at": null,
-      "completed_at": null,
-      "output_artifact": "/data/data/com.termux/files/home/teamwork_projects/chimera_harness_design/tests/test_m6_swarm_runtime_cli.py",
-      "findings_count": 0,
-      "findings_summary": "",
-      "cumulative_knowledge": [],
+      "started_at": "2026-11-19T07:24:33Z",
+      "completed_at": "2026-11-19T07:24:33Z",
+      "output_artifact": "/data/data/com.termux/files/home/teamwork_projects/chimera_harness_design/tests/test_m7_tier5_hardening.py",
+      "findings_count": 21,
+      "findings_summary": "Completed M7 Phase 1 baseline (150/150 E2E) and Phase 2 Tier 5 adversarial hardening: fixed all 7 Blocking and 14 Hardening defect groups across Layers 3/5/6/7, gates, skills_registry, runtime, and CLI, added 19 Tier 5 regression tests in tests/test_m7_tier5_hardening.py (270 total unit tests), and passed M7-READY 150/150 E2E pre-check.",
+      "cumulative_knowledge": [
+        "MCPRouter persists transport-minted evidence IDs (>16KB & stdio/HTTP/inprocess) in EvidenceStore; StdioMCPClient re-initializes on respawn after child exit; shared-store stderr-only executions preserve stderr bytes; ChimeraHarness handles directory targets and defers obligation creation until REA evidence succeeds; SwarmSupervisor preserves ### subheadings in ## handoff sections and archives >100 constraints; SwarmMonitor catches unanswered @coordinator and lone-worker @all mentions."
+      ],
       "retry_count": 0,
       "deduction_rule": null,
       "audit_trail": [
@@ -428,6 +430,19 @@
           "event": "CREATED",
           "actor": "chimera-m1",
           "status": "BLOCKED"
+        },
+        {
+          "timestamp": "2026-11-19T07:24:33Z",
+          "event": "CLAIMED",
+          "actor": "sub_orch_m7",
+          "node_id": "local_s26u"
+        },
+        {
+          "timestamp": "2026-11-19T07:24:33Z",
+          "event": "COMPLETED",
+          "actor": "sub_orch_m7",
+          "node_id": "local_s26u",
+          "summary": "Completed M7 Phase 1 baseline (150/150 E2E) and Phase 2 Tier 5 adversarial hardening: fixed all 7 Blocking and 14 Hardening defect groups across Layers 3/5/6/7, gates, skills_registry, runtime, and CLI, added 19 Tier 5 regression tests in tests/test_m7_tier5_hardening.py (270 total unit tests), and passed M7-READY 150/150 E2E pre-check."
         }
       ]
     }
@@ -436,10 +451,10 @@
     "holder_node": "unlocked",
     "acquired_at": null,
     "expires_at": null,
-    "lease_epoch": 11
+    "lease_epoch": 12
   },
   "nodes_telemetry": {
-    "local_s26u_heartbeat": "2026-11-19T02:15:45Z",
+    "local_s26u_heartbeat": "2026-11-19T07:24:33Z",
     "hetzner_vps_heartbeat": "2026-11-16T06:28:00Z",
     "active_primary_node": "local_s26u",
     "inactivity_watchdog_status": "HEALTHY"
@@ -453,6 +468,7 @@
     "rea analyze-javascript-application emits NDJSON progress on stderr and >16KB JSON on stdout; inspect_artifact MCP requires prior open_binary/open_bundle_resources while CLI accepts positional path; act_on_build_computer.path is a coordinate array skipped by allowlist realpath.",
     "41 host SKILL.md entries deduplicate to 24 unique skills with 3 dir_name/canonical_name mismatches (chimera/chimera-core, native_swarm/swarm, antigravity_guide/antigravity-guide) and 4 disable-slash-command skills; CoW preserves origin_tier counts and delivers tool JSON args simultaneously on stdin, sys.argv[1], and CHIMERA_TOOL_ARGS.",
     "Layer 3 Tastemaker integrates Layer 1 sanitizer with code-intent & stub/refusal guards (82.0 F on minor filler, <=55 cap on unfulfilled); ProcessIsolatedToolRunner has no .close(), and PYTHONPYCACHEPREFIX in TMPDIR keeps isolated git repos clean.",
-    "M6 complete: 251/251 M1-M6 unit tests pass with ResourceWarning=error clean; Layer 6 channels.mjs mention/channel parity, write-view 64KB preservation, Soft handoff Remaining Work check, and unified ExitStack resource cleanup verified."
+    "M6 complete: 251/251 M1-M6 unit tests pass with ResourceWarning=error clean; Layer 6 channels.mjs mention/channel parity, write-view 64KB preservation, Soft handoff Remaining Work check, and unified ExitStack resource cleanup verified.",
+    "MCPRouter persists transport-minted evidence IDs (>16KB & stdio/HTTP/inprocess) in EvidenceStore; StdioMCPClient re-initializes on respawn after child exit; shared-store stderr-only executions preserve stderr bytes; ChimeraHarness handles directory targets and defers obligation creation until REA evidence succeeds; SwarmSupervisor preserves ### subheadings in ## handoff sections and archives >100 constraints; SwarmMonitor catches unanswered @coordinator and lone-worker @all mentions."
   ]
 }

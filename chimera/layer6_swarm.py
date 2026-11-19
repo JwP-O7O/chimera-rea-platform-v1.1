@@ -10,6 +10,7 @@ import importlib.util
 import inspect
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -26,23 +27,28 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 VALID_ARCHETYPES: tuple[str, ...] = ("Coordinator", "Explorer", "Executor", "Auditor")
 MAX_BRIEFING_LINES: int = 100
-AGENT_ID_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,128}$")
-UTC_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+AGENT_ID_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,128}\Z")
+UTC_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
 DISPATCH_HEADER_RE = re.compile(
     r"(?m)^##\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\s*$"
 )
-HANDOFF_HEADING_RE = re.compile(r"(?m)^#+\s*(?:\d+\.\s*)?([A-Za-z][A-Za-z0-9 _/-]*?)\s*$")
+HANDOFF_HEADING_RE = re.compile(
+    r"(?m)^##(?!#)\s*(?:\d+\.\s*)?([A-Za-z][A-Za-z0-9 _/-]*?)\s*$"
+)
+_HANDOFF_ANY_HEADING_RE = re.compile(
+    r"(?m)^#+\s*(?:\d+\.\s*)?([A-Za-z][A-Za-z0-9 _/-]*?)\s*$"
+)
 
-CHANNEL_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,23}$")
+CHANNEL_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,23}\Z")
 RESERVED_CHANNELS: frozenset[str] = frozenset({"main", "all", "here"})
 RESERVED_MEMBER_NAMES: frozenset[str] = frozenset({"coordinator", "all"})
 ALL_BY_ROLE: frozenset[str] = frozenset({"coordinator", "narrator", "monitor"})
-ROLE_WORKER_NAME_RE = re.compile(r"^(?:narrator|monitor)(?:-\d+)?$")
+ROLE_WORKER_NAME_RE = re.compile(r"^(?:narrator|monitor)(?:-\d+)?\Z")
 PREFIX_DIGITS_RE = re.compile(r"^(.+)-\d+$")
 DONE_MARKER_RE = re.compile(r"^(?:@\S+\s+)?\[done\](?:\s|$)", re.IGNORECASE)
 
 VIEW_MAX_BYTES: int = 65536
-VIEW_ID_RE = re.compile(r"^[a-z0-9-]{1,40}$")
+VIEW_ID_RE = re.compile(r"^[a-z0-9-]{1,40}\Z")
 VALID_WORKSTREAM_STATES: frozenset[str] = frozenset(
     {"queued", "active", "blocked", "review", "done", "failed"}
 )
@@ -78,7 +84,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
 def _atomic_write_json(path: Path, payload: Any) -> None:
     _atomic_write_text(
         path,
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
     )
 
 
@@ -311,20 +317,28 @@ class SwarmSupervisor:
             pointer_line = (
                 f"- [Archived overflow lines to BRIEFING_ARCHIVE.md at {ts}]"
             )
-            budget_for_notes = max(
-                0, MAX_BRIEFING_LINES - len(locked_lines) - len(mutable_header) - 1
+            budget_for_notes = (
+                MAX_BRIEFING_LINES - len(locked_lines) - len(mutable_header) - 1
             )
-            kept_notes = note_lines[:budget_for_notes]
-            overflow_notes = note_lines[budget_for_notes:]
-            final_lines = (
-                locked_lines
-                + mutable_header
-                + kept_notes
-                + [pointer_line]
-            )
-            # Safety clamp in case locked_lines itself was unusually large
-            if len(final_lines) > MAX_BRIEFING_LINES:
-                final_lines = locked_lines[:MAX_BRIEFING_LINES]
+            if budget_for_notes >= 0 and note_lines:
+                kept_notes = note_lines[:budget_for_notes]
+                overflow_items = note_lines[budget_for_notes:]
+                final_lines = (
+                    locked_lines
+                    + mutable_header
+                    + kept_notes
+                    + [pointer_line]
+                )
+            elif len(locked_lines) > MAX_BRIEFING_LINES - 1:
+                kept_locked = locked_lines[: MAX_BRIEFING_LINES - 1]
+                overflow_locked = locked_lines[MAX_BRIEFING_LINES - 1 :]
+                final_lines = kept_locked + [pointer_line]
+                overflow_items = overflow_locked + (
+                    mutable_header + note_lines if note_lines else []
+                )
+            else:
+                final_lines = locked_lines + [pointer_line]
+                overflow_items = mutable_header + note_lines
 
             archive_header = f"\n## Archive {ts}\n"
             existing_archive = (
@@ -332,7 +346,12 @@ class SwarmSupervisor:
                 if archive_path.is_file()
                 else "# BRIEFING_ARCHIVE\n"
             )
-            archive_body = existing_archive.rstrip("\n") + archive_header + "\n".join(overflow_notes) + "\n"
+            archive_body = (
+                existing_archive.rstrip("\n")
+                + archive_header
+                + "\n".join(overflow_items)
+                + "\n"
+            )
             _atomic_write_text(archive_path, archive_body)
         else:
             final_lines = candidate_lines
@@ -414,6 +433,20 @@ class SwarmSupervisor:
         stall_threshold_sec: int = 300,
         teamwork_root: Optional[str | Path] = None,
     ) -> dict[str, Any]:
+        if isinstance(stall_threshold_sec, bool) or not isinstance(
+            stall_threshold_sec, (int, float)
+        ):
+            raise ValueError(
+                f"stall_threshold_sec must be a finite number >= 0, got {stall_threshold_sec!r}"
+            )
+        try:
+            eff_threshold = float(stall_threshold_sec)
+        except OverflowError as exc:
+            raise ValueError("stall_threshold_sec is too large") from exc
+        if not math.isfinite(eff_threshold) or eff_threshold < 0.0:
+            raise ValueError(
+                f"stall_threshold_sec must be >= 0, got {stall_threshold_sec!r}"
+            )
         ts = timestamp.strip() if isinstance(timestamp, str) and timestamp.strip() else utc_now_iso()
         now_dt = _parse_utc_iso(ts)
         agent_dir = self._resolve_agent_dir(agent_id, teamwork_root)
@@ -431,7 +464,7 @@ class SwarmSupervisor:
 
         stalled = False
         if check_stall and prev_dt is not None:
-            stalled = (now_dt - prev_dt).total_seconds() > stall_threshold_sec
+            stalled = (now_dt - prev_dt).total_seconds() > eff_threshold
 
         note = status_note.strip() or "active"
         content = (
@@ -472,6 +505,8 @@ class SwarmSupervisor:
                 raise FileNotFoundError(f"handoff_file not found: {hf}")
             raw_md = hf.read_text(encoding="utf-8")
             matches = list(HANDOFF_HEADING_RE.finditer(raw_md))
+            if not matches:
+                matches = list(_HANDOFF_ANY_HEADING_RE.finditer(raw_md))
             for idx, m in enumerate(matches):
                 title = m.group(1).strip().lower()
                 start = m.end()
@@ -660,9 +695,9 @@ class SwarmBoardCoordinator:
                 )
             raise ValueError(f"Member {clean_name!r} already exists on the board")
 
-        if re.match(r"^narrator(?:-\d+)?$", clean_name):
+        if re.match(r"^narrator(?:-\d+)?\Z", clean_name):
             role = "narrator"
-        elif re.match(r"^monitor(?:-\d+)?$", clean_name):
+        elif re.match(r"^monitor(?:-\d+)?\Z", clean_name):
             role = "monitor"
         else:
             role = "worker"
@@ -672,6 +707,17 @@ class SwarmBoardCoordinator:
             chan_list = [str(c).strip() for c in channels if str(c).strip()]
             if not chan_list:
                 chan_list = None
+
+        known_ch = {c.get("name"): c for c in state.get("channels", [])}
+        if chan_list:
+            for ch_item in chan_list:
+                if ch_item != "main":
+                    if ch_item not in known_ch:
+                        raise ValueError(f"Unknown channel {ch_item!r}")
+                    if known_ch[ch_item].get("archived"):
+                        raise ValueError(f"Channel {ch_item!r} is archived")
+        if brief.strip() and "main" in channel_mentions(brief):
+            raise ValueError("Cannot mention @#main; use @all instead")
 
         now = utc_now_iso()
         member_entry = {
@@ -963,7 +1009,10 @@ class SwarmBoardCoordinator:
             raise ValueError("view must be a JSON object")
 
         # Validate enums and IDs before touching view.json
-        for ws in view_obj.get("workstreams", []) or []:
+        raw_workstreams = view_obj.get("workstreams")
+        if raw_workstreams is not None and not isinstance(raw_workstreams, list):
+            raise ValueError("workstreams must be a list")
+        for ws in raw_workstreams or []:
             if not isinstance(ws, Mapping):
                 raise ValueError("workstreams items must be objects")
             ws_id = ws.get("id")
@@ -975,7 +1024,10 @@ class SwarmBoardCoordinator:
                     f"Invalid workstream state {st!r}; allowed: {sorted(VALID_WORKSTREAM_STATES)}"
                 )
 
-        for att in view_obj.get("attention", []) or []:
+        raw_attention = view_obj.get("attention")
+        if raw_attention is not None and not isinstance(raw_attention, list):
+            raise ValueError("attention must be a list")
+        for att in raw_attention or []:
             if not isinstance(att, Mapping):
                 raise ValueError("attention items must be objects")
             att_id = att.get("id")
@@ -993,12 +1045,20 @@ class SwarmBoardCoordinator:
                 )
 
         for bucket in ("threads", "milestones", "risks"):
-            for item in view_obj.get(bucket, []) or []:
-                if isinstance(item, Mapping) and item.get("id") is not None:
+            raw_bucket = view_obj.get(bucket)
+            if raw_bucket is not None and not isinstance(raw_bucket, list):
+                raise ValueError(f"{bucket} must be a list")
+            for item in raw_bucket or []:
+                if not isinstance(item, Mapping):
+                    raise ValueError(f"{bucket} items must be objects")
+                if item.get("id") is not None:
                     if not VIEW_ID_RE.match(str(item["id"])):
                         raise ValueError(f"Invalid {bucket} id {item['id']!r}")
 
-        serialized = json.dumps(dict(view_obj), indent=2, ensure_ascii=False) + "\n"
+        serialized = (
+            json.dumps(dict(view_obj), indent=2, ensure_ascii=False, allow_nan=False)
+            + "\n"
+        )
         byte_len = len(serialized.encode("utf-8"))
         if byte_len > VIEW_MAX_BYTES:
             raise ValueError(
@@ -1078,7 +1138,7 @@ class SwarmMonitor:
             txt = str(m.get("text") or "")
             later_msgs = ordinary[idx + 1 :]
 
-            # 1. Non-coordinator post with zero woken members & no later coordinator reply
+            # 1. Non-coordinator post with zero woken members or targeting @coordinator/@all
             if sender != "coordinator":
                 woken = list(m.get("woken_members") or [])
                 if not woken:
@@ -1090,6 +1150,15 @@ class SwarmMonitor:
                         if sender not in stalled_members:
                             stalled_members.append(sender)
                         continue
+                elif "coordinator" in woken or mentions(txt, "coordinator"):
+                    coord_replied = any(
+                        lm.get("agent") == "coordinator" for lm in later_msgs
+                    )
+                    if not coord_replied:
+                        if seq not in unanswered_seqs:
+                            unanswered_seqs.append(seq)
+                        if "coordinator" not in stalled_members:
+                            stalled_members.append("coordinator")
 
             # 2. Unanswered @mention to any live member
             for m_name, m_obj in members.items():
@@ -1196,8 +1265,18 @@ class WorkflowRunner:
     ) -> dict[str, Any]:
         if not isinstance(script, str) or not script.strip():
             raise ValueError("Workflow script must be non-empty")
-        if timeout_sec <= 0:
-            raise ValueError("timeout_sec must be > 0")
+        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)):
+            raise ValueError(
+                f"timeout_sec must be a finite number > 0 (not bool), got {timeout_sec!r}"
+            )
+        try:
+            eff_timeout = float(timeout_sec)
+        except OverflowError as exc:
+            raise ValueError("timeout_sec is too large") from exc
+        if not math.isfinite(eff_timeout) or eff_timeout <= 0.0:
+            raise ValueError(
+                f"timeout_sec must be a finite number > 0, got {timeout_sec!r}"
+            )
 
         parsed = ast.parse(script, filename="<chimera_workflow>", mode="exec")
         async_fn = ast.AsyncFunctionDef(
@@ -1290,7 +1369,7 @@ class WorkflowRunner:
 
         async def _runner() -> Any:
             return await asyncio.wait_for(
-                env_ns["__chimera_workflow__"](), timeout=timeout_sec
+                env_ns["__chimera_workflow__"](), timeout=eff_timeout
             )
 
         with contextlib.redirect_stdout(stdout_buf):
@@ -1448,6 +1527,8 @@ class DAGWorkboardBridge:
             return res
 
         if op == "lease-acquire":
+            if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl <= 0:
+                raise ValueError(f"--ttl must be a positive integer > 0, got {ttl!r}")
             lease = self.engine.acquire_lease(
                 node_id=eff_node, ttl_seconds=int(ttl), force=bool(force)
             )
@@ -1464,19 +1545,21 @@ class DAGWorkboardBridge:
             return res
 
         if op == "add":
-            if not task_id:
-                raise ValueError("--task-id is required for add")
-            if not title:
-                raise ValueError("--title is required for add")
+            if not isinstance(task_id, str) or not task_id.strip():
+                raise ValueError("--task-id is required and must be non-empty for add")
+            if not isinstance(title, str) or not title.strip():
+                raise ValueError("--title is required and must be non-empty for add")
+            clean_tid = task_id.strip()
+            clean_title = title.strip()
             deps = [str(d).strip() for d in (depends_on or []) if str(d).strip()]
-            if task_id in deps:
+            if clean_tid in deps:
                 raise ValueError(
-                    f"Cycle detected: self-dependency on task '{task_id}'"
+                    f"Cycle detected: self-dependency on task '{clean_tid}'"
                 )
-            dk = dedup_key or task_id.lower()
+            dk = dedup_key.strip() or clean_tid.lower()
             task = self.engine.add_task(
-                task_id=task_id,
-                title=title,
+                task_id=clean_tid,
+                title=clean_title,
                 dedup_key=dk,
                 depends_on=deps,
                 actor=eff_actor,
@@ -1487,18 +1570,20 @@ class DAGWorkboardBridge:
             return res
 
         if op == "claim":
+            if not isinstance(task_id, str) or not task_id.strip():
+                raise ValueError("--task-id is required and must be non-empty for claim")
             task = self.engine.claim_task(
-                task_id=task_id, agent=eff_actor, node_id=eff_node
+                task_id=task_id.strip(), agent=eff_actor, node_id=eff_node
             )
             res = self.status(compare_sync_dir=compare_sync_dir)
             res["task"] = task
             return res
 
         if op == "complete":
-            if not task_id:
-                raise ValueError("--task-id is required for complete")
+            if not isinstance(task_id, str) or not task_id.strip():
+                raise ValueError("--task-id is required and must be non-empty for complete")
             comp = self.engine.complete_task(
-                task_id=task_id,
+                task_id=task_id.strip(),
                 summary=summary,
                 artifact=artifact,
                 knowledge=knowledge,
@@ -1510,10 +1595,10 @@ class DAGWorkboardBridge:
             return res
 
         if op == "tombstone":
-            if not task_id:
-                raise ValueError("--task-id is required for tombstone")
+            if not isinstance(task_id, str) or not task_id.strip():
+                raise ValueError("--task-id is required and must be non-empty for tombstone")
             updated = self.engine.update_status(
-                task_id=task_id,
+                task_id=task_id.strip(),
                 status="TOMBSTONE",
                 reason=reason,
                 actor=eff_actor,

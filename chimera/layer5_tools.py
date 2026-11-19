@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import copy
 import errno
+import hashlib
 import json
 import math
 import multiprocessing
@@ -138,14 +139,22 @@ _EN_ACTION_PROMISE_RE: re.Pattern[str] = re.compile(
     r"(?:i(?:'ll|\s+will|\s+shall|'m\s+going\s+to|\s+am\s+going\s+to)"
     r"|we(?:'ll|\s+will|\s+shall|'re\s+going\s+to|\s+are\s+going\s+to))\s+"
     r"(?:(?:now|immediately|currently|presently|quickly|just|first|next|then|right\s+away)\s+)*"
-    r"(?:(?:start\s+by|begin\s+by|proceed\s+to|go\s+ahead\s+and)\s+)?"
     r"|let(?:'s|\s+me|\s+us)\s+(?:(?:now|first|just|quickly|currently|right\s+away)\s+)*"
     r"|going\s+to\s+(?:(?:now|first|just|quickly|currently|right\s+away)\s+)*"
     r")"
+    r"(?:"
+    r"(?:(?:proceed\s+to|go\s+ahead\s+and)\s+)?"
     r"(?:inspect|analy[sz]e|examine|run|execute|read|edit|write|modify|update|"
     r"check|verify|scan|decompile|open|search|list|probe|audit|extract|test|"
     r"compile|commit|patch|fix|debug|trace|disassemble|view|investigate|"
-    r"calculate|build|create)\b",
+    r"calculate|build|create)\b"
+    r"|(?:start|begin)\s+by\s+"
+    r"(?:inspecting|analy[sz]ing|examining|running|executing|reading|editing|"
+    r"writing|modifying|updating|checking|verifying|scanning|decompiling|opening|"
+    r"searching|listing|probing|auditing|extracting|testing|compiling|committing|"
+    r"patching|fixing|debugging|tracing|disassembling|viewing|investigating|"
+    r"calculating|building|creating)\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -165,7 +174,7 @@ _NL_ACTION_PROMISE_RE: re.Pattern[str] = re.compile(
     r"|laten\s+we\s+(?:(?:nu|even|eerst|direct|meteen)\s+)*"
     r")"
     r"(?!niet\b|nooit\b|geen\b)"
-    r"(?:(?:het|de|een|dit|deze|dat|die)(?:\s+(?!niet\b|nooit\b|geen\b)[^\s.,!?;:\n]+){1,4}\s+)?"
+    r"(?:(?!(?:niet|nooit|geen)\b)[^\s.,!?;:\n]+(?:\s+(?!niet\b|nooit\b|geen\b)[^\s.,!?;:\n]+){0,4}\s+)?"
     r"(?:(?:nu|direct|meteen|eerst|even|straks)\s+)*"
     r"(?:bekijken|inspecteren|analyseren|uitvoeren|lezen|schrijven|bewerken|"
     r"controleren|verifi[eë]ren|scannen|decompileren|zoeken|testen|draaien|"
@@ -223,7 +232,12 @@ def _require_strict_int(value: Any, name: str, *, minimum: int = 0) -> int:
 def _require_positive_finite_float(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite number > 0, got {value!r}")
-    val = float(value)
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValueError(
+            f"{name} is too large to convert to finite float"
+        ) from exc
     if not math.isfinite(val) or val <= 0.0:
         raise ValueError(f"{name} must be a finite number > 0, got {value!r}")
     return val
@@ -424,9 +438,14 @@ class HermesToolEnforcementInterceptor:
         ):
             for m in pattern.finditer(masked):
                 phrase = m.group(0).strip()
-                clause_ctx = re.split(
-                    r"[.!?\n;,]", masked[max(0, m.start() - 32) : m.start()]
-                )[-1]
+                clause_start = (
+                    max(
+                        masked.rfind(sep, 0, m.start())
+                        for sep in (".", "!", "?", "\n", ";", ",")
+                    )
+                    + 1
+                )
+                clause_ctx = masked[clause_start : m.start()]
                 if _NEGATED_WINDOW_RE.search(phrase) or _CLAUSE_NEGATION_RE.search(
                     clause_ctx
                 ):
@@ -786,13 +805,23 @@ class ProcessIsolatedToolRunner:
         display_stdout, ev_id, truncated = truncate_tool_output(
             raw_stdout_bytes, max_bytes=max_output_bytes
         )
+        if raw_stdout_bytes:
+            evidence_payload = raw_stdout_bytes
+            target_ev_id: Optional[str] = ev_id
+        elif raw_stderr_bytes:
+            evidence_payload = raw_stderr_bytes
+            target_ev_id = None
+            ev_id = f"ev_{hashlib.sha256(raw_stderr_bytes).hexdigest()}"
+        else:
+            evidence_payload = b""
+            target_ev_id = ev_id
 
         if self.evidence_store is not None and record_evidence:
             rec = self.evidence_store.record_evidence(
-                raw_stdout_bytes,
+                evidence_payload,
                 authority="external-service",
                 confidence="observed",
-                evidence_id=ev_id,
+                evidence_id=target_ev_id,
                 operation=tool_name,
                 metadata={
                     "exit_code": exit_code,
@@ -1379,7 +1408,7 @@ class StdioMCPClient:
         return res
 
     def list_tools(self, timeout: Optional[float] = None) -> list[ToolSpec]:
-        if not self._initialized:
+        if not self._initialized or self._proc is None or self._proc.poll() is not None:
             self.initialize(timeout=timeout)
         tools: list[ToolSpec] = []
         cursor: Optional[str] = None
@@ -1408,7 +1437,7 @@ class StdioMCPClient:
         arguments: Mapping[str, Any],
         timeout: Optional[float] = None,
     ) -> dict[str, Any]:
-        if not self._initialized:
+        if not self._initialized or self._proc is None or self._proc.poll() is not None:
             self.initialize(timeout=timeout)
         return self.request(
             "tools/call",
@@ -1517,16 +1546,23 @@ class InProcessTransport:
         handler = self._handlers.get(name) or (spec.handler if spec is not None else None)
         if not callable(handler):
             raise MCPTransportError(f"No in-process handler registered for tool {name!r}")
+        if timeout is not None:
+            _require_positive_finite_float(timeout, "timeout")
         if self._runner is not None:
             return self._runner.execute_callable(
                 handler, dict(arguments), timeout=timeout, tool_name=name
             )
         raw_ret = handler(dict(arguments))
-        raw_str = (
-            json.dumps(raw_ret, ensure_ascii=False, allow_nan=False)
-            if not isinstance(raw_ret, str)
-            else raw_ret
-        )
+        try:
+            raw_str = (
+                json.dumps(raw_ret, ensure_ascii=False, allow_nan=False)
+                if not isinstance(raw_ret, str)
+                else raw_ret
+            )
+        except (TypeError, ValueError) as exc:
+            raise MCPTransportError(
+                f"InProcess tool {name!r} returned non-JSON-serializable value: {exc}"
+            ) from exc
         display, ev_id, truncated = truncate_tool_output(raw_str)
         return ToolResult(
             tool_name=name,
@@ -1647,21 +1683,33 @@ class StreamableHTTPTransport:
 
         body_text = body_bytes.decode("utf-8", errors="replace").strip()
         parsed: dict[str, Any]
-        if body_text.startswith("data:") or "\ndata:" in body_text:
-            data_lines = [
-                ln[5:].strip()
-                for ln in body_text.splitlines()
-                if ln.startswith("data:")
-            ]
-            parsed = json.loads(data_lines[-1]) if data_lines else {}
-        else:
-            parsed = json.loads(body_text) if body_text else {}
+        try:
+            if body_text.startswith("data:") or "\ndata:" in body_text:
+                data_lines = [
+                    ln[5:].strip()
+                    for ln in body_text.splitlines()
+                    if ln.startswith("data:")
+                    and ln[5:].strip()
+                    and ln[5:].strip() != "[DONE]"
+                ]
+                parsed = json.loads(data_lines[-1]) if data_lines else {}
+            else:
+                parsed = json.loads(body_text) if body_text else {}
+        except json.JSONDecodeError as exc:
+            raise MCPTransportError(
+                f"Invalid JSON from HTTP MCP endpoint: {exc}"
+            ) from exc
 
         if isinstance(parsed, dict) and parsed.get("error"):
             raise MCPTransportError(f"HTTP MCP error: {parsed['error']}")
         result_obj = parsed.get("result", parsed) if isinstance(parsed, dict) else parsed
         is_err = isinstance(result_obj, Mapping) and result_obj.get("isError") is True
-        serialized = json.dumps(result_obj, ensure_ascii=False, allow_nan=False)
+        try:
+            serialized = json.dumps(result_obj, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise MCPTransportError(
+                f"Non-serializable HTTP MCP response: {exc}"
+            ) from exc
         display, ev_id, truncated = truncate_tool_output(serialized)
         return ToolResult(
             tool_name=name,
@@ -1770,17 +1818,51 @@ class MCPRouter:
                     f"No transport bound for tool {spec.name!r} (transport={spec.transport!r})"
                 )
 
-        result = transport.call_tool(
-            spec.name, canon_args, spec=spec, timeout=timeout or spec.timeout_sec
+        eff_timeout = (
+            spec.timeout_sec
+            if timeout is None
+            else _require_positive_finite_float(timeout, "timeout")
         )
-        if self.evidence_store is not None and result.evidence_id is None and result.stdout:
-            rec = self.evidence_store.record_evidence(
-                result.stdout,
-                authority="external-service",
-                confidence="observed",
-                operation=spec.name,
-            )
-            result.evidence_id = rec.evidence_id
+        result = transport.call_tool(
+            spec.name, canon_args, spec=spec, timeout=eff_timeout
+        )
+        if self.evidence_store is not None:
+            if result.evidence_id is None:
+                if result.stdout or result.stderr:
+                    payload_str = result.stdout if result.stdout else result.stderr
+                    rec = self.evidence_store.record_evidence(
+                        payload_str,
+                        authority="external-service",
+                        confidence="observed",
+                        operation=spec.name,
+                    )
+                    result.evidence_id = rec.evidence_id
+            elif self.evidence_store.get_evidence(result.evidence_id) is None:
+                full_payload: Optional[str] = None
+                if not result.truncated:
+                    full_payload = result.stdout
+                elif isinstance(result.structured_data, str):
+                    full_payload = result.structured_data
+                elif result.structured_data is not None:
+                    try:
+                        full_payload = json.dumps(
+                            result.structured_data,
+                            ensure_ascii=False,
+                            allow_nan=False,
+                        )
+                    except (TypeError, ValueError):
+                        full_payload = result.stdout
+                else:
+                    full_payload = result.stdout
+                if full_payload is not None:
+                    rec = self.evidence_store.record_evidence(
+                        full_payload,
+                        authority="external-service",
+                        confidence="observed",
+                        evidence_id=result.evidence_id,
+                        operation=spec.name,
+                    )
+                    result.evidence_id = rec.evidence_id
         return result
 
 
@@ -1886,6 +1968,8 @@ class REAToolBridge:
             raise REABridgeError(
                 f"arguments must be a mapping, got {type(arguments).__name__}"
             )
+        if timeout is not None:
+            _require_positive_finite_float(timeout, "timeout")
 
         op_snake = operation.strip().replace("-", "_")
         op_kebab = op_snake.replace("_", "-")
@@ -1983,6 +2067,11 @@ class REAToolBridge:
         stderr_text = ""
         envelope_obj: dict[str, Any]
 
+        eff_timeout = (
+            spec.timeout_sec
+            if timeout is None
+            else _require_positive_finite_float(timeout, "timeout")
+        )
         if chosen_transport == "cli":
             rea_exe = shutil.which(self._rea_bin) or self._rea_bin
             cli_tail = self._cli_args_from_mapping(
@@ -1990,7 +2079,7 @@ class REAToolBridge:
             )
             res, raw_out, raw_err = self.runner._execute_command_raw(
                 [rea_exe, *cli_tail],
-                timeout=timeout or spec.timeout_sec,
+                timeout=eff_timeout,
                 shell=False,
                 tool_name=f"rea:{op_kebab}",
                 record_evidence=False,
@@ -2023,7 +2112,6 @@ class REAToolBridge:
             envelope_obj = parsed_cli
         else:
             client = self._get_mcp_client()
-            eff_timeout = timeout or spec.timeout_sec
             try:
                 if op_snake == "inspect_artifact" and primary_host_path is not None:
                     if os.path.isdir(primary_host_path):

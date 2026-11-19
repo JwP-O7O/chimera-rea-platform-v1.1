@@ -58,69 +58,73 @@ class ChimeraHarness:
 
         self._stack = ExitStack()
         self._closed = False
-
-        self.gate_controller = QualityGateController(
-            local_model_params_billions=local_model_params_billions,
-            max_rss_mb=max_rss_mb,
-            allow_override=allow_override,
-            max_workers=max_workers,
-        )
-
-        # Canonical Layer 4 SQLite stores (LIFO teardown closes dependents before parents)
-        self.evidence_store = self._stack.enter_context(
-            EvidenceStore(self.state_dir / "evidence.db")
-        )
-        self.audit_logger = self._stack.enter_context(
-            AuditChainLogger(self.state_dir / "audit.db")
-        )
-        self.obligation_ledger = self._stack.enter_context(
-            ObligationLedger(
-                self.evidence_store, gate_controller=self.gate_controller
+        try:
+            self.gate_controller = QualityGateController(
+                local_model_params_billions=local_model_params_billions,
+                max_rss_mb=max_rss_mb,
+                allow_override=allow_override,
+                max_workers=max_workers,
             )
-        )
-        self.fact_extractor = self._stack.enter_context(
-            FactExtractor(
-                self.state_dir / "memory.db",
-                self.audit_logger,
+
+            # Canonical Layer 4 SQLite stores (LIFO teardown closes dependents before parents)
+            self.evidence_store = self._stack.enter_context(
+                EvidenceStore(self.state_dir / "evidence.db")
+            )
+            self.audit_logger = self._stack.enter_context(
+                AuditChainLogger(self.state_dir / "audit.db")
+            )
+            self.obligation_ledger = self._stack.enter_context(
+                ObligationLedger(
+                    self.evidence_store, gate_controller=self.gate_controller
+                )
+            )
+            self.fact_extractor = self._stack.enter_context(
+                FactExtractor(
+                    self.state_dir / "memory.db",
+                    self.audit_logger,
+                    evidence_store=self.evidence_store,
+                    gate_controller=self.gate_controller,
+                )
+            )
+
+            # Layer 1 & Layer 2
+            self.ingress_gateway = IngressGateway(gate_controller=self.gate_controller)
+            self.frozen_prefix = FrozenPrefixBuilder()
+            self.compactor = TokenDeficitCompactor()
+
+            # Layer 5 & Skills Registry
+            self.runner = ProcessIsolatedToolRunner(
+                max_workers=max_workers,
+                max_pending=max_pending,
                 evidence_store=self.evidence_store,
                 gate_controller=self.gate_controller,
             )
-        )
-
-        # Layer 1 & Layer 2
-        self.ingress_gateway = IngressGateway(gate_controller=self.gate_controller)
-        self.frozen_prefix = FrozenPrefixBuilder()
-        self.compactor = TokenDeficitCompactor()
-
-        # Layer 5 & Skills Registry
-        self.runner = ProcessIsolatedToolRunner(
-            max_workers=max_workers,
-            max_pending=max_pending,
-            evidence_store=self.evidence_store,
-            gate_controller=self.gate_controller,
-        )
-        self.tool_enforcer = HermesToolEnforcementInterceptor(
-            gate_controller=self.gate_controller
-        )
-        self.rea_bridge = self._stack.enter_context(
-            REAToolBridge(
+            self.tool_enforcer = HermesToolEnforcementInterceptor(
+                gate_controller=self.gate_controller
+            )
+            self.rea_bridge = self._stack.enter_context(
+                REAToolBridge(
+                    self.runner,
+                    self.evidence_store,
+                    schema_dir=rea_schema_dir,
+                    obligation_ledger=self.obligation_ledger,
+                    gate_controller=self.gate_controller,
+                )
+            )
+            self.skills_registry = ChimeraSkillAndToolRegistry(
+                self.managed_dir,
                 self.runner,
-                self.evidence_store,
-                schema_dir=rea_schema_dir,
-                obligation_ledger=self.obligation_ledger,
+                evidence_store=self.evidence_store,
                 gate_controller=self.gate_controller,
             )
-        )
-        self.skills_registry = ChimeraSkillAndToolRegistry(
-            self.managed_dir,
-            self.runner,
-            evidence_store=self.evidence_store,
-            gate_controller=self.gate_controller,
-        )
 
-        # Layer 3 & Layer 7
-        self.execution_engine = DualModeExecutionEngine(state_dir=self.state_dir)
-        self.loop_guard = LoopGuard()
+            # Layer 3 & Layer 7
+            self.execution_engine = DualModeExecutionEngine(state_dir=self.state_dir)
+            self.loop_guard = LoopGuard()
+        except Exception:
+            self._closed = True
+            self._stack.close()
+            raise
 
     def __enter__(self) -> ChimeraHarness:
         return self
@@ -173,6 +177,12 @@ class ChimeraHarness:
         history: Optional[Sequence[Any]] = None,
     ) -> dict[str, Any]:
         """Execute full G0 -> G1 -> G2 -> G3 -> G4 verified Chimera workflow."""
+        if mode not in ("solo", "gauntlet", "auto"):
+            raise ValueError(
+                f"Invalid execution mode {mode!r}; expected 'solo', 'gauntlet', or 'auto'"
+            )
+        self.gate_controller.reset_turn_verdicts()
+
         # Pre-flight Termux RAM / local model deployment guard BEFORE spawning subprocesses
         termux_ok, termux_errs = self.gate_controller.validate_termux_deployment_config()
         if not termux_ok:
@@ -224,21 +234,11 @@ class ChimeraHarness:
         if loop_verdict.blocked:
             raise ResilienceError(loop_verdict.reason or "LoopGuard blocked execution")
 
-        # Register deterministic shipped-artifact obligation
-        obl = self.obligation_ledger.build_obligation(
-            boundary=f"rea.{op}:{real_target}",
-            claim=f"Verified {op} against shipped artifact {real_target}",
-            required_authority="shipped-artifact",
-            artifact_path=real_target,
-        )
-        obl_id = obl["obligation_id"]
-
-        # Single live REA CLI inspection (~7s) -> records ev_... and verifies obl_id (Gate G3)
+        # Single live REA CLI inspection (~7s) -> records ev_...
         rea_res = self.rea_bridge.invoke(
             op,
             {"path": raw_target},
             transport="cli",
-            obligation_id=obl_id,
         )
         if not rea_res.success or not rea_res.evidence_id:
             raise REABridgeError(
@@ -246,16 +246,23 @@ class ChimeraHarness:
             )
         ev_id = rea_res.evidence_id
 
-        # Gate G3: Verify obligation status + Layer 3 synthesis + Audit Chain
-        obl_after = self.obligation_ledger.get_obligation(obl_id)
-        if obl_after is None or obl_after.get("status") != "VERIFIED":
+        # Register & verify deterministic shipped-artifact obligation after REA evidence succeeds
+        # so a failed REA invocation never leaves an orphaned PENDING obligation poisoning --state-dir.
+        obl = self.obligation_ledger.build_obligation(
+            boundary=f"rea.{op}:{real_target}",
+            claim=f"Verified {op} against shipped artifact {real_target}",
+            required_authority="shipped-artifact",
+            artifact_path=real_target if os.path.isfile(real_target) else None,
+        )
+        obl_id = obl["obligation_id"]
+        self.obligation_ledger.attach_evidence(obl_id, [ev_id])
+        obl_after, _, g3_verdict = self.obligation_ledger.verify_reconstruction(obl_id)
+        if obl_after is None or obl_after.get("status") != "VERIFIED" or not g3_verdict.passed:
             raise GateRejectedError(
                 f"Gate G3 failed: obligation {obl_id} status={obl_after.get('status') if obl_after else None}"
             )
 
-        exec_mode = mode if mode in ("solo", "gauntlet", "auto") else "solo"
-        if exec_mode == "auto":
-            exec_mode = "solo"
+        exec_mode = "solo" if mode == "auto" else mode
         exec_res = self.execution_engine.execute(
             ingress.sanitized_prompt,
             mode=exec_mode,

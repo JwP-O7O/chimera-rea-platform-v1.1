@@ -224,7 +224,10 @@ def _validate_python_ast(code: str, filename: str) -> None:
 def _validate_timeout_sec(timeout_sec: Any) -> float:
     if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)):
         raise SkillRegistryError("timeout_sec must be a finite number > 0")
-    val = float(timeout_sec)
+    try:
+        val = float(timeout_sec)
+    except OverflowError as exc:
+        raise SkillRegistryError("timeout_sec must be a finite number > 0") from exc
     if not math.isfinite(val) or val <= 0.0:
         raise SkillRegistryError("timeout_sec must be a finite number > 0")
     return val
@@ -760,10 +763,14 @@ class ChimeraSkillAndToolRegistry:
             return None
 
         ev_id = result.evidence_id
+        existing_runner_ev = (
+            self._evidence_store.get_evidence(ev_id)
+            if (self._runner.evidence_store is self._evidence_store and ev_id is not None)
+            else None
+        )
         already_in_runner_store = (
-            self._runner.evidence_store is self._evidence_store
-            and ev_id is not None
-            and self._evidence_store.get_evidence(ev_id) is not None
+            existing_runner_ev is not None
+            and (bool(raw_stdout_bytes) or not raw_stderr_bytes or existing_runner_ev.byte_length > 0)
         )
         if already_in_runner_store:
             return ev_id
@@ -978,6 +985,10 @@ class ChimeraSkillAndToolRegistry:
         md_text = _format_frontmatter_skill_md(
             slug, description, body, extra_frontmatter=extra_frontmatter
         )
+        try:
+            parse_yaml_frontmatter(md_text)
+        except Exception as exc:
+            raise SkillRegistryError(f"Invalid SKILL.md frontmatter: {exc}") from exc
         target_dir.mkdir(parents=True, exist_ok=True)
         _atomic_write_text(target_dir / "SKILL.md", md_text)
         if clean_script is not None and script_code is not None:

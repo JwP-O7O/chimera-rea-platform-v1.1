@@ -83,10 +83,23 @@ class _CLIValidationError(ValueError):
 class _ChimeraArgParser(argparse.ArgumentParser):
     """ArgumentParser that emits clean exit-2 JSON/text errors with zero tracebacks."""
 
+    def __init__(self, *args: Any, json_hint: Optional[bool] = None, **kwargs: Any) -> None:
+        self._json_hint = json_hint
+        super().__init__(*args, **kwargs)
+
     def error(self, message: str) -> None:
-        if "--json" in sys.argv[1:]:
+        use_json = (
+            self._json_hint
+            if self._json_hint is not None
+            else ("--json" in sys.argv[1:])
+        )
+        if use_json:
             sys.stdout.write(
-                json.dumps({"error": message, "exit_code": 2}, ensure_ascii=False)
+                json.dumps(
+                    {"error": message, "exit_code": 2},
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
                 + "\n"
             )
             sys.stdout.flush()
@@ -95,7 +108,9 @@ class _ChimeraArgParser(argparse.ArgumentParser):
 
 
 def _emit_json(data: Mapping[str, Any]) -> None:
-    sys.stdout.write(json.dumps(dict(data), indent=2, ensure_ascii=False) + "\n")
+    sys.stdout.write(
+        json.dumps(dict(data), indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    )
     sys.stdout.flush()
 
 
@@ -137,19 +152,25 @@ def _read_text_file(path_str: str, label: str) -> str:
     return p.read_text(encoding="utf-8")
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise _CLIValidationError(f"Non-standard JSON constant {token!r} is forbidden")
+
+
 def _read_json_file(path_str: str, label: str) -> Any:
     p = Path(path_str)
     if not p.is_file():
         raise _CLIValidationError(f"{label} file not found: {p}")
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        return json.loads(
+            p.read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+        )
     except json.JSONDecodeError as exc:
         raise _CLIValidationError(f"Invalid JSON in {label} ({p}): {exc}") from exc
 
 
 def _parse_json_str(raw: str, label: str) -> Any:
     try:
-        return json.loads(raw)
+        return json.loads(raw, parse_constant=_reject_json_constant)
     except json.JSONDecodeError as exc:
         raise _CLIValidationError(f"Invalid JSON in {label}: {exc}") from exc
 
@@ -1290,8 +1311,8 @@ def _handle_e2e_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     return 0, res
 
 
-def build_parser() -> _ChimeraArgParser:
-    shared = _ChimeraArgParser(add_help=False)
+def build_parser(json_hint: Optional[bool] = None) -> _ChimeraArgParser:
+    shared = _ChimeraArgParser(add_help=False, json_hint=json_hint)
     shared.add_argument(
         "--json",
         action="store_true",
@@ -1312,6 +1333,7 @@ def build_parser() -> _ChimeraArgParser:
     parser = _ChimeraArgParser(
         prog="chimera-harness",
         description="Chimera Autonomous AI Harness (7-Layer Core CLI)",
+        json_hint=json_hint,
     )
     parser.add_argument("--version", action="store_true", help="Print version and exit")
     parser.add_argument("--json", action="store_true", default=False, help="Emit JSON output")
@@ -1607,6 +1629,10 @@ def build_parser() -> _ChimeraArgParser:
     p_e2e = sub.add_parser("e2e-verify", parents=[shared])
     p_e2e.add_argument("--target-binary", default=None)
 
+    for sp in sub._name_parser_map.values():
+        if isinstance(sp, _ChimeraArgParser):
+            sp._json_hint = json_hint
+
     return parser
 
 
@@ -1629,7 +1655,7 @@ _DISPATCH_TABLE = {
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     json_hint = "--json" in raw_argv
-    parser = build_parser()
+    parser = build_parser(json_hint=json_hint)
 
     try:
         args = parser.parse_args(raw_argv)

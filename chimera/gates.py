@@ -111,7 +111,10 @@ def _is_valid_real_number(val: Any) -> bool:
     if isinstance(val, bool):
         return False
     if isinstance(val, int):
-        return True
+        try:
+            return math.isfinite(float(val))
+        except OverflowError:
+            return False
     if isinstance(val, float):
         return math.isfinite(val)
     return False
@@ -358,7 +361,7 @@ class QualityGateController:
         live_rss = (
             get_current_rss_mb() if current_rss_mb is None else float(current_rss_mb)
         )
-        if live_rss > float(max_rss_mb) and not allow_override:
+        if live_rss > max_rss_mb and not allow_override:
             errors.append(
                 f"Live process RSS ({live_rss:.2f} MB) exceeds max_rss_mb budget "
                 f"({max_rss_mb} MB); page large artifacts to SQLite FTS5 store."
