@@ -143,7 +143,13 @@ _NEGATED_FATAL_RE: re.Pattern[str] = re.compile(
 
 def _phrase_matches(phrase: str, haystack: str) -> bool:
     if phrase.isdigit():
-        return re.search(rf"\b{re.escape(phrase)}\b", haystack) is not None
+        return (
+            re.search(
+                rf"(?<![\w.])(?<!\d-){re.escape(phrase)}(?!\w)(?!\.\d)(?!-\d)",
+                haystack,
+            )
+            is not None
+        )
     return phrase in haystack
 
 
@@ -234,20 +240,44 @@ class LoopGuard:
     @staticmethod
     def _normalize_mapping_for_json(value: Any) -> Any:
         if isinstance(value, Mapping):
-            str_keys = {k for k in value.keys() if isinstance(k, str)}
-            non_str_raw = [str(k) for k in value.keys() if not isinstance(k, str)]
-            out: dict[str, Any] = {}
-            for k, v in value.items():
+            for k in value.keys():
                 if isinstance(k, float) and not math.isfinite(k):
                     raise ValueError("Out of range float values are not JSON compliant")
+
+            str_keys = {k for k in value.keys() if isinstance(k, str)}
+            non_str_items = [
+                (k, v) for k, v in value.items() if not isinstance(k, str)
+            ]
+            non_str_raw = [str(k) for k, _ in non_str_items]
+            used_keys: set[str] = set(str_keys)
+            out: dict[str, Any] = {}
+
+            for k, v in value.items():
                 if isinstance(k, str):
-                    nk = k
+                    out[k] = LoopGuard._normalize_mapping_for_json(v)
+
+            remaining: list[tuple[Any, Any]] = []
+            for k, v in non_str_items:
+                cand = str(k)
+                if (
+                    cand not in str_keys
+                    and non_str_raw.count(cand) == 1
+                    and cand not in used_keys
+                ):
+                    used_keys.add(cand)
+                    out[cand] = LoopGuard._normalize_mapping_for_json(v)
                 else:
-                    cand = str(k)
-                    if cand not in str_keys and non_str_raw.count(cand) == 1:
-                        nk = cand
-                    else:
-                        nk = f"__key_{type(k).__name__}_{k!r}"
+                    remaining.append((k, v))
+
+            remaining.sort(key=lambda kv: (type(kv[0]).__name__, repr(kv[0])))
+            for k, v in remaining:
+                base = f"__key_{type(k).__name__}_{k!r}"
+                nk = base
+                suffix = 1
+                while nk in used_keys:
+                    nk = f"{base}#{suffix}"
+                    suffix += 1
+                used_keys.add(nk)
                 out[nk] = LoopGuard._normalize_mapping_for_json(v)
             return out
         if isinstance(value, (list, tuple)):
@@ -892,6 +922,15 @@ class GitMicroCommitManager:
             )
         if not isinstance(allow_dirty, bool):
             raise GitTransactionError(f"allow_dirty must be bool, got {allow_dirty!r}")
+        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)):
+            raise GitTransactionError(
+                f"timeout_sec must be a finite number > 0 (not bool), got {timeout_sec!r}"
+            )
+        eff_timeout = float(timeout_sec)
+        if not math.isfinite(eff_timeout) or eff_timeout <= 0.0:
+            raise GitTransactionError(
+                f"timeout_sec must be a finite number > 0, got {timeout_sec!r}"
+            )
         if not isinstance(edits, Mapping) or len(edits) == 0:
             raise GitTransactionError("edits must be a non-empty mapping of path -> content")
 
@@ -960,9 +999,7 @@ class GitMicroCommitManager:
             raise
 
         owned_runner = self.runner is None
-        runner = self.runner if self.runner is not None else ProcessIsolatedToolRunner(
-            default_timeout_sec=timeout_sec
-        )
+        runner: Optional[ProcessIsolatedToolRunner] = None
         touched_rel = [rel_posix for rel_posix, _, _ in validated_edits]
         py_files = [rel_posix for rel_posix, _, _ in validated_edits if rel_posix.endswith(".py")]
 
@@ -973,62 +1010,68 @@ class GitMicroCommitManager:
         diagnostics: Optional[dict[str, Any]] = None
 
         try:
-            with tempfile.TemporaryDirectory(prefix="chimera_pycache_") as pycache_dir:
-                gate_env = {"PYTHONPYCACHEPREFIX": pycache_dir}
+            try:
+                runner = (
+                    self.runner
+                    if self.runner is not None
+                    else ProcessIsolatedToolRunner(default_timeout_sec=eff_timeout)
+                )
+                with tempfile.TemporaryDirectory(prefix="chimera_pycache_") as pycache_dir:
+                    gate_env = {"PYTHONPYCACHEPREFIX": pycache_dir}
 
-                if py_files:
-                    comp_res = runner.execute_command(
-                        [sys.executable, "-m", "py_compile", *py_files],
-                        timeout=timeout_sec,
-                        cwd=str(self.repo_dir),
-                        env=gate_env,
-                        shell=False,
-                        tool_name="git_tx_py_compile",
-                        record_evidence=False,
-                    )
-                    if not comp_res.success or comp_res.exit_code != 0:
-                        failure_stage = "py_compile"
-                        fail_rc = comp_res.exit_code if comp_res.exit_code != 0 else 1
-                        fail_stderr = comp_res.stderr
-                        fail_stdout = comp_res.stdout
+                    if py_files:
+                        comp_res = runner.execute_command(
+                            [sys.executable, "-m", "py_compile", *py_files],
+                            timeout=eff_timeout,
+                            cwd=str(self.repo_dir),
+                            env=gate_env,
+                            shell=False,
+                            tool_name="git_tx_py_compile",
+                            record_evidence=False,
+                        )
+                        if not comp_res.success or comp_res.exit_code != 0:
+                            failure_stage = "py_compile"
+                            fail_rc = comp_res.exit_code if comp_res.exit_code != 0 else 1
+                            fail_stderr = comp_res.stderr
+                            fail_stdout = comp_res.stdout
 
-                if failure_stage is None:
-                    use_shell = (
-                        isinstance(test_cmd, str)
-                        and _SHELL_META_RE.search(test_cmd) is not None
-                    )
-                    test_res = runner.execute_command(
-                        test_cmd,
-                        timeout=timeout_sec,
-                        cwd=str(self.repo_dir),
-                        env=gate_env,
-                        shell=use_shell,
-                        tool_name="git_tx_tests",
-                        record_evidence=False,
-                    )
-                    if not test_res.success or test_res.exit_code != 0:
-                        failure_stage = "test_cmd"
-                        fail_rc = test_res.exit_code if test_res.exit_code != 0 else 1
-                        fail_stderr = test_res.stderr
-                        fail_stdout = test_res.stdout
-        finally:
-            if owned_runner:
-                close_fn = getattr(runner, "close", None)
-                if callable(close_fn):
-                    close_fn()
+                    if failure_stage is None:
+                        use_shell = (
+                            isinstance(test_cmd, str)
+                            and _SHELL_META_RE.search(test_cmd) is not None
+                        )
+                        test_res = runner.execute_command(
+                            test_cmd,
+                            timeout=eff_timeout,
+                            cwd=str(self.repo_dir),
+                            env=gate_env,
+                            shell=use_shell,
+                            tool_name="git_tx_tests",
+                            record_evidence=False,
+                        )
+                        if not test_res.success or test_res.exit_code != 0:
+                            failure_stage = "test_cmd"
+                            fail_rc = test_res.exit_code if test_res.exit_code != 0 else 1
+                            fail_stderr = test_res.stderr
+                            fail_stdout = test_res.stdout
+            finally:
+                if owned_runner and runner is not None:
+                    close_fn = getattr(runner, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+        except Exception:
+            self._rollback_changes(snapshots, created_dirs)
+            raise
 
         if failure_stage is not None:
             self._rollback_changes(snapshots, created_dirs)
-            tb_source = (
-                fail_stderr
-                if 'File "' in fail_stderr or not fail_stdout
-                else (fail_stdout if 'File "' in fail_stdout else fail_stderr)
-            )
-            if tb_source and ("File \"" in tb_source):
-                try:
-                    diagnostics = ASTTracebackDiagnostics.analyze(tb_source)
-                except ValueError:
-                    diagnostics = None
+            for candidate_tb in (fail_stderr, fail_stdout):
+                if candidate_tb and 'File "' in candidate_tb:
+                    try:
+                        diagnostics = ASTTracebackDiagnostics.analyze(candidate_tb)
+                        break
+                    except ValueError:
+                        continue
             verdict = self.gate_controller.evaluate_g4(
                 obligations=obligations,
                 coverage=coverage,
@@ -1057,25 +1100,32 @@ class GitMicroCommitManager:
             }
 
         # Stage and commit explicitly touched files only
-        add_res = self._run_git("add", "--", *touched_rel)
-        if add_res.returncode != 0:
-            self._rollback_changes(snapshots, created_dirs)
-            raise GitTransactionError(
-                f"git add failed: {add_res.stderr.strip()}"
-            )
-
         commit_msg = f"feat({module}): {clean_intent} [ev:{evidence_id}]"
-        diff_cached = self._run_git("diff", "--cached", "--quiet")
-        commit_args = ["commit", "-m", commit_msg]
-        if diff_cached.returncode == 0:
-            commit_args.insert(1, "--allow-empty")
-        commit_res = self._run_git(*commit_args)
-        if commit_res.returncode != 0:
+        try:
+            add_res = self._run_git("add", "--", *touched_rel)
+            if add_res.returncode != 0:
+                self._rollback_changes(snapshots, created_dirs)
+                raise GitTransactionError(
+                    f"git add failed: {add_res.stderr.strip()}"
+                )
+
+            diff_cached = self._run_git("diff", "--cached", "--quiet")
+            commit_args = ["commit", "-m", commit_msg]
+            if diff_cached.returncode == 0:
+                commit_args.insert(1, "--allow-empty")
+            commit_res = self._run_git(*commit_args)
+            if commit_res.returncode != 0:
+                self._run_git("reset", "HEAD", "--", *touched_rel)
+                self._rollback_changes(snapshots, created_dirs)
+                raise GitTransactionError(
+                    f"git commit failed: {commit_res.stderr.strip()}"
+                )
+        except GitTransactionError:
+            raise
+        except Exception:
             self._run_git("reset", "HEAD", "--", *touched_rel)
             self._rollback_changes(snapshots, created_dirs)
-            raise GitTransactionError(
-                f"git commit failed: {commit_res.stderr.strip()}"
-            )
+            raise
 
         head_res = self._run_git("rev-parse", "HEAD")
         head_sha = head_res.stdout.strip() if head_res.returncode == 0 else None

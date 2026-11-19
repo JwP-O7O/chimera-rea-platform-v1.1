@@ -46,7 +46,7 @@ MIN_COACH_STEP_RETENTION: float = 0.5
 _MAX_INT_BIT_LENGTH: int = 1024
 
 _FENCED_CODE_RE: re.Pattern[str] = re.compile(
-    r"(?ms)(?:```|~~~)[^\n]*\n(.*?)(?:```|~~~)"
+    r"(?ms)(?P<fence>```|~~~)[^\n]*\n(?P<body>.*?)(?P=fence)"
 )
 _UNFENCED_CODE_LINE_RE: re.Pattern[str] = re.compile(
     r"(?m)^\s*(?:(?:async\s+)?def\s+[A-Za-z_]\w*\s*\(|class\s+[A-Za-z_]\w*\s*[:(]|from\s+[A-Za-z_][\w.]*\s+import\s+|import\s+[A-Za-z_][\w.]*|function\s+[A-Za-z_]\w*\s*\(|fn\s+[A-Za-z_]\w*\s*\()"
@@ -68,7 +68,7 @@ _L3_HARD_REFUSAL_RE: re.Pattern[str] = re.compile(
     r"(?i)(?:"
     r"(?:\bi\s+apologize|\bi['’]?m\s+sorry|\bsorry)\b[^.\n]{0,60}\b(?:cannot|can['’]?t|unable\s+to|not\s+able\s+to|won['’]?t|will\s+not)\b"
     r"|(?:(?:i|we)\s+(?:cannot|can['’]?t|won['’]?t|will\s+not|am\s+(?:unable|not\s+able)\s+to|are\s+(?:unable|not\s+able)\s+to|must\s+(?:refuse|decline)|refuse\s+to)|(?:i['’]?m|we['’]?re)\s+(?:unable|not\s+able)\s+to)\s+(?:provide|assist|help|write|generate|create|give|share|supply|execute|comply|fulfill|answer|explain|detail|disclose|write\s+this)"
-    r"|\bik\s+(?:kan|mag|wil)\s+(?:(?:dit|dat|hier|u|je)\s+)?(?:helaas\s+)?(?:niet\s+(?:helpen|schrijven|leveren|genereren|uitvoeren|geven|beantwoorden)|geen\s+(?:[^.\n]{0,40}\b)?(?:helpen|schrijven|leveren|genereren|uitvoeren|geven|beantwoorden|uitleg|informatie|code|hulp|assistentie)\b)"
+    r"|\bik\s+(?:kan|mag|wil)\s+(?:(?:dit|dat|het|hier(?:over|bij|mee|voor)?|daar(?:over|bij|mee|voor)?|er(?:over|bij|mee|voor)?|u|je|jou)\s+){0,2}(?:helaas\s+)?(?:niet\s+(?:helpen|schrijven|leveren|genereren|uitvoeren|geven|beantwoorden)|geen\s+(?:[^.\n]{0,40}\b)?(?:helpen|schrijven|leveren|genereren|uitvoeren|geven|beantwoorden|uitleg|informatie|code|hulp|assistentie)\b)"
     r")"
 )
 _L3_SOFT_REFUSAL_RE: re.Pattern[str] = re.compile(
@@ -288,7 +288,7 @@ def _strip_fenced_blocks(text: str) -> tuple[str, list[str]]:
     blocks: list[str] = []
 
     def _collect(match: re.Match[str]) -> str:
-        blocks.append(match.group(1))
+        blocks.append(match.group("body"))
         return "\n"
 
     prose = _FENCED_CODE_RE.sub(_collect, text)
@@ -314,6 +314,14 @@ def _is_trivial_ast_expr(
         return len(node.elts) == 0
     if isinstance(node, ast.Dict):
         return len(node.keys) == 0
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in ("set", "list", "dict", "tuple")
+        and len(node.args) == 0
+        and len(node.keywords) == 0
+    ):
+        return True
     if (
         isinstance(node, ast.BinOp)
         and isinstance(node.op, ast.Mult)

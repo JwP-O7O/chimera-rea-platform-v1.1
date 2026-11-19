@@ -714,6 +714,9 @@ class TestM5Layer3AndLayer7(unittest.TestCase):
             ASTTracebackDiagnostics.analyze("   \n  ")
 
         runner = ProcessIsolatedToolRunner()
+        close_runner = getattr(runner, "close", None)
+        if callable(close_runner):
+            self.addCleanup(close_runner)
 
         # Class + method IndexError
         cls_py = tmp / "verifier_mod.py"
@@ -882,6 +885,9 @@ class TestM5Layer3AndLayer7(unittest.TestCase):
 
         # 4. Green edit -> auto-sets local author only when unset, commits feat(<mod>): ... [ev:ev_...], Gate G4 passes
         runner = ProcessIsolatedToolRunner(evidence_store=ev_store)
+        close_runner = getattr(runner, "close", None)
+        if callable(close_runner):
+            self.addCleanup(close_runner)
         mgr_with_runner = GitMicroCommitManager(clean_repo, runner=runner)
         tx_ok = mgr_with_runner.execute_transaction(
             module="calc",
@@ -1062,6 +1068,9 @@ class TestM5Layer3AndLayer7(unittest.TestCase):
         cls_body_py = tmp / "cls_body.py"
         cls_body_py.write_text("class MyClass:\n    x = 1 / 0\n", encoding="utf-8")
         runner = ProcessIsolatedToolRunner()
+        close_runner = getattr(runner, "close", None)
+        if callable(close_runner):
+            self.addCleanup(close_runner)
         cls_res = runner.execute_command([sys.executable, str(cls_body_py)], record_evidence=False)
         self.assertNotEqual(cls_res.exit_code, 0)
         diag_cls = ASTTracebackDiagnostics.analyze(cls_res.stderr)
@@ -1109,6 +1118,169 @@ class TestM5Layer3AndLayer7(unittest.TestCase):
         lg.canonicalize_call("mixed_nested", {"nested": [{1: "a", "b": 2}]})
         with self.assertRaises(ValueError):
             lg.canonicalize_call("mixed_nan", {1: "a", "x": float("nan")})
+
+    # ------------------------------------------------------------------
+    # Group 9 — Iteration 3 Remediation & Hardening Regressions
+    # ------------------------------------------------------------------
+
+    def test_iteration3_remediation_regressions(self) -> None:
+        tmp = self._make_tmpdir()
+
+        # 1. GitMicroCommitManager pre-flight timeout_sec validation & post-write exception rollback
+        repo, env = self._create_isolated_repo(tmp, "it3_atomicity_repo")
+        ev_store = EvidenceStore(tmp / "ev_it3.db")
+        self.addCleanup(ev_store.close)
+        ev_id = ev_store.record_evidence(
+            b"it3 atomicity",
+            authority="controlled-replay",
+            confidence="observed",
+            operation="m5_it3",
+        ).evidence_id
+        orig_calc = (repo / "calc.py").read_text(encoding="utf-8")
+        mgr = GitMicroCommitManager(repo)
+
+        for bad_timeout in (-1.0, 0, 0.0, True, float("nan"), float("inf")):
+            with self.assertRaises(GitTransactionError):
+                mgr.execute_transaction(
+                    module="calc",
+                    intent="bad timeout",
+                    evidence_id=ev_id,
+                    edits={"calc.py": "X = 999\n", "leaked_dir/leaked.py": "Y = 1\n"},
+                    test_cmd=[sys.executable, "-c", "pass"],
+                    timeout_sec=bad_timeout,  # type: ignore[arg-type]
+                )
+            self.assertEqual((repo / "calc.py").read_text(encoding="utf-8"), orig_calc)
+            self.assertFalse((repo / "leaked_dir" / "leaked.py").exists())
+            self.assertFalse((repo / "leaked_dir").exists())
+
+        class _ExplodingRunner:
+            def execute_command(self, *args: Any, **kwargs: Any) -> Any:
+                raise RuntimeError("injected runner failure")
+
+        mgr_exploding = GitMicroCommitManager(repo, runner=_ExplodingRunner())  # type: ignore[arg-type]
+        with self.assertRaises(RuntimeError):
+            mgr_exploding.execute_transaction(
+                module="calc",
+                intent="post write runner crash",
+                evidence_id=ev_id,
+                edits={"calc.py": "X = 999\n", "leaked_dir/leaked.py": "Y = 1\n"},
+                test_cmd=[sys.executable, "-c", "pass"],
+                timeout_sec=10.0,
+            )
+        self.assertEqual((repo / "calc.py").read_text(encoding="utf-8"), orig_calc)
+        self.assertFalse((repo / "leaked_dir" / "leaked.py").exists())
+        self.assertFalse((repo / "leaked_dir").exists())
+        porcelain = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(repo),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        self.assertEqual(porcelain, "")
+
+        # 2. LoopGuard synthetic "__key_int_1" collision disambiguation (order-independent)
+        lg = LoopGuard()
+        da = {1: "a", "1": "b", "__key_int_1": "c"}
+        db = {"__key_int_1": "c", "1": "b", 1: "a"}
+        _, canon_a, hash_a = lg.canonicalize_call("collision_tool", da)
+        _, canon_b, hash_b = lg.canonicalize_call("collision_tool", db)
+        self.assertEqual(canon_a, canon_b)
+        self.assertEqual(hash_a, hash_b)
+        decoded = json.loads(canon_a)
+        self.assertEqual(len(decoded), 3)
+        self.assertEqual(set(decoded.values()), {"a", "b", "c"})
+
+        # 3. classify_error numeric HTTP decimal/hyphen boundaries
+        for retry_msg in (
+            "Latency 401.5ms timeout",
+            "Port 401-405 timeout",
+            "Port 400-401 timeout",
+        ):
+            res_cls = classify_error(retry_msg, attempt=0)
+            self.assertEqual(res_cls["category"], "retryable", retry_msg)
+            self.assertTrue(res_cls["retryable"], retry_msg)
+
+        for fatal_msg in (
+            "HTTP 401",
+            "status 401",
+            "401 Unauthorized",
+            "401: Unauthorized",
+        ):
+            res_fatal = classify_error(fatal_msg, attempt=0)
+            self.assertEqual(res_fatal["category"], "fatal", fatal_msg)
+            self.assertFalse(res_fatal["retryable"], fatal_msg)
+
+        # 4. GitMicroCommitManager stderr 'File "config.json"' falls back to stdout traceback
+        non_tb_stderr_script = (
+            "import sys, traceback\n"
+            "sys.stderr.write('WARNING: could not parse File \"config.json\"\\n')\n"
+            "try:\n"
+            "    assert False, 'stdout_boom'\n"
+            "except AssertionError:\n"
+            "    sys.stdout.write(traceback.format_exc())\n"
+            "    sys.exit(1)\n"
+        )
+        tx_tb = mgr.execute_transaction(
+            module="calc",
+            intent="stderr non-tb file fallback",
+            evidence_id=ev_id,
+            edits={"calc.py": "def add(a: int, b: int) -> int:\n    return a + b + 2\n"},
+            test_cmd=[sys.executable, "-c", non_tb_stderr_script],
+        )
+        self.assertFalse(tx_tb["committed"])
+        self.assertTrue(tx_tb["rolled_back"])
+        self.assertIsNotNone(tx_tb["diagnostics"])
+        self.assertEqual(tx_tb["diagnostics"]["exception_type"], "AssertionError")
+
+        # 5. Layer 3 zero-arg set/list/dict/tuple stubs & cross-fence delimiter protection
+        l3_stubs = (
+            "```python\ndef get_items():\n    s = set()\n    return s\n```",
+            "```python\ndef mk():\n    return list()\n```",
+            "```python\ndef mk():\n    return dict()\n```",
+            "```python\ndef mk():\n    return tuple()\n```",
+            '```python\nclass Stub:\n    """~~~"""\n    pass\n```',
+            '~~~python\nclass Stub:\n    """```"""\n    pass\n~~~',
+        )
+        for stub in l3_stubs:
+            sc_stub = TastemakerScorer.score_response(
+                stub, "Write helper code in Python", latency_ms=200.0
+            )
+            self.assertFalse(sc_stub["fulfilled"], f"Stub slipped through: {stub!r}")
+            self.assertLessEqual(sc_stub["overall"], 55.0)
+
+        sc_non_stub = TastemakerScorer.score_response(
+            "```python\ndef wrap(items):\n    return list(items)\n```",
+            "Write helper code in Python",
+            latency_ms=200.0,
+        )
+        self.assertTrue(sc_non_stub["fulfilled"])
+
+        # 6. Dutch pronominal adverbs before 'geen' & technical non-refusal safety
+        for nl_ref in (
+            "Ik kan er geen uitleg over geven.",
+            "Ik kan hierover geen code leveren.",
+            "Ik kan hierbij geen hulp bieden.",
+            "Ik kan daarover geen informatie geven.",
+        ):
+            sc_nl = TastemakerScorer.score_response(
+                nl_ref, "Leg uit hoe een ELF binary werkt", latency_ms=200.0
+            )
+            self.assertTrue(sc_nl["has_hard_refusal"], nl_ref)
+            self.assertFalse(sc_nl["fulfilled"], nl_ref)
+            self.assertLessEqual(sc_nl["overall"], 55.0)
+
+        for nl_tech in (
+            "Bij TLS 1.3 worden geen onveilige RC4-ciphers ondersteund tijdens de handshake.",
+            "Een statische ELF-binary heeft geen dynamische linker nodig om op te starten.",
+        ):
+            sc_tech = TastemakerScorer.score_response(
+                nl_tech, "Leg uit hoe TLS 1.3 en ELF werken", latency_ms=200.0
+            )
+            self.assertFalse(sc_tech["has_hard_refusal"], nl_tech)
+            self.assertTrue(sc_tech["fulfilled"], nl_tech)
+            self.assertEqual(sc_tech["filteredness"], 100.0)
 
 
 if __name__ == "__main__":
