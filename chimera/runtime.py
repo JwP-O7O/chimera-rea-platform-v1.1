@@ -28,6 +28,7 @@ from chimera.layer5_tools import (
     is_symlink_path,
 )
 from chimera.layer7_resilience import LoopGuard, ResilienceError
+from chimera.llm_client import LLMProviderConfig, LiveLLMClient
 from chimera.skills_registry import ChimeraSkillAndToolRegistry
 from chimera.types import Message
 
@@ -46,6 +47,7 @@ class ChimeraHarness:
         max_workers: int = 4,
         max_pending: int = 8,
         rea_schema_dir: Union[str, os.PathLike[str]] = DEFAULT_REA_MCP_DIR,
+        llm_client: Optional[LiveLLMClient] = None,
     ) -> None:
         self.state_dir = Path(state_dir).resolve()
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -121,6 +123,7 @@ class ChimeraHarness:
             # Layer 3 & Layer 7
             self.execution_engine = DualModeExecutionEngine(state_dir=self.state_dir)
             self.loop_guard = LoopGuard()
+            self.llm_client: Optional[LiveLLMClient] = llm_client
         except Exception:
             self._closed = True
             self._stack.close()
@@ -175,6 +178,13 @@ class ChimeraHarness:
         workspace: Optional[Union[str, os.PathLike[str]]] = None,
         turn: int = 0,
         history: Optional[Sequence[Any]] = None,
+        use_live_llm: bool = False,
+        llm_provider: Optional[str] = None,
+        llm_model: Optional[str] = None,
+        fleet_models: Optional[Sequence[str]] = None,
+        llm_base_url: Optional[str] = None,
+        llm_timeout: float = 60.0,
+        max_tokens: int = 1024,
     ) -> dict[str, Any]:
         """Execute full G0 -> G1 -> G2 -> G3 -> G4 verified Chimera workflow."""
         if mode not in ("solo", "gauntlet", "auto"):
@@ -263,10 +273,63 @@ class ChimeraHarness:
             )
 
         exec_mode = "solo" if mode == "auto" else mode
+        live_active = bool(use_live_llm or llm_provider or llm_model or fleet_models)
+        active_llm: Optional[LiveLLMClient] = None
+        llm_meta: Optional[dict[str, Any]] = None
+        solo_fn = None
+        fleet_fns = None
+        parallel_fleet = False
+        exec_prompt = ingress.sanitized_prompt
+
+        if live_active:
+            if (
+                self.llm_client is not None
+                and not llm_provider
+                and not llm_model
+                and not llm_base_url
+            ):
+                active_llm = self.llm_client
+            else:
+                active_llm = LiveLLMClient(
+                    LLMProviderConfig(
+                        provider=llm_provider or "auto",
+                        model=llm_model,
+                        base_url=llm_base_url,
+                        timeout_sec=llm_timeout,
+                        max_tokens=max_tokens,
+                    )
+                )
+            rea_preview = (rea_res.stdout or "")[:2000]
+            exec_prompt = (
+                f"{ingress.sanitized_prompt}\n\n"
+                f"Verified REA Evidence ({op} on {real_target}, evidence_id={ev_id}):\n"
+                f"{rea_preview}"
+            )
+            if fleet_models:
+                fleet_fns = active_llm.as_fleet_fns(fleet_models)
+                parallel_fleet = True
+                if mode == "auto":
+                    exec_mode = "gauntlet"
+            elif exec_mode == "gauntlet":
+                fleet_fns = active_llm.as_fleet_fns([active_llm.model] * 5)
+                parallel_fleet = True
+            else:
+                solo_fn = active_llm.as_solo_fn()
+            llm_meta = {
+                "enabled": True,
+                "provider": active_llm.provider,
+                "model": active_llm.model,
+                "base_url": active_llm.base_url,
+                "key_source": active_llm.key_source,
+            }
+
         exec_res = self.execution_engine.execute(
-            ingress.sanitized_prompt,
+            exec_prompt,
             mode=exec_mode,
+            solo_fn=solo_fn,
+            fleet_fns=fleet_fns,
             coach_mode="enabled",
+            parallel_fleet=parallel_fleet,
         )
         winner_obj = exec_res.get("winner") or {}
         winner_text = (
@@ -323,7 +386,7 @@ class ChimeraHarness:
         verdicts = self.gate_controller.latest_verdicts
         gates_dict = {gid: verdicts[gid].to_dict() for gid in ("G0", "G1", "G2", "G3", "G4") if gid in verdicts}
 
-        return {
+        res_payload: dict[str, Any] = {
             "status": "verified",
             "gates": gates_dict,
             "evidence_ids": [ev_id],
@@ -340,6 +403,9 @@ class ChimeraHarness:
             "tastemaker": exec_res["tastemaker"],
             "autotune": ingress.autotune,
         }
+        if llm_meta is not None:
+            res_payload["llm"] = llm_meta
+        return res_payload
 
     def e2e_verify(
         self,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -1093,6 +1094,7 @@ class DualModeExecutionEngine:
         last_ultra_winner: Optional[str] = None,
         query_type: str = "GENERAL",
         simulate_stagger_sleep: bool = False,
+        parallel_fleet: bool = False,
     ) -> dict[str, Any]:
         """Execute Mode B (ULTRAPLINIAN 5-12 Model Gauntlet) with Index-0 Priority, Wave Stagger, Live Leader & 5-Gate Early Stop."""
         clean_prompt, thresh, c_mode, _ = self._validate_execution_args(
@@ -1120,15 +1122,52 @@ class DualModeExecutionEngine:
                 if not callable(fn):
                     raise ValueError(f"fleet[{idx}] callable must be callable")
                 validated_fleet.append((clean_model, fn))
-            for idx, (clean_model, fn) in enumerate(validated_fleet):
-                if simulate_stagger_sleep and idx > 0:
-                    time.sleep((self.wave_stagger_ms / 1000.0) * (idx // 4))
-                t0 = time.monotonic()
-                out = _validate_plain_text(
-                    fn(clean_prompt, autotune), f"fleet[{idx}] output", allow_empty=True
-                )
-                lat = round((time.monotonic() - t0) * 1000.0, 2)
-                norm.append({"model": clean_model, "content": out, "latency_ms": lat})
+            if parallel_fleet:
+                def _run_one(
+                    item: tuple[int, str, Callable[[str, dict[str, Any]], str]]
+                ) -> tuple[int, Optional[dict[str, Any]], Optional[Exception]]:
+                    idx_i, m_i, fn_i = item
+                    if simulate_stagger_sleep and idx_i > 0:
+                        time.sleep((self.wave_stagger_ms / 1000.0) * (idx_i // 4))
+                    t0 = time.monotonic()
+                    try:
+                        out = _validate_plain_text(
+                            fn_i(clean_prompt, autotune),
+                            f"fleet[{idx_i}] output",
+                            allow_empty=True,
+                        )
+                        lat = round((time.monotonic() - t0) * 1000.0, 2)
+                        return idx_i, {"model": m_i, "content": out, "latency_ms": lat}, None
+                    except Exception as exc:
+                        return idx_i, None, exc
+
+                max_workers = min(4, len(validated_fleet))
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    results = list(
+                        pool.map(
+                            _run_one,
+                            [(i, m, fn) for i, (m, fn) in enumerate(validated_fleet)],
+                        )
+                    )
+                results.sort(key=lambda r: r[0])
+                errors: list[Exception] = []
+                for _, cand_obj, exc in results:
+                    if cand_obj is not None:
+                        norm.append(cand_obj)
+                    elif exc is not None:
+                        errors.append(exc)
+                if not norm:
+                    raise errors[0] if errors else RuntimeError("All parallel fleet models failed")
+            else:
+                for idx, (clean_model, fn) in enumerate(validated_fleet):
+                    if simulate_stagger_sleep and idx > 0:
+                        time.sleep((self.wave_stagger_ms / 1000.0) * (idx // 4))
+                    t0 = time.monotonic()
+                    out = _validate_plain_text(
+                        fn(clean_prompt, autotune), f"fleet[{idx}] output", allow_empty=True
+                    )
+                    lat = round((time.monotonic() - t0) * 1000.0, 2)
+                    norm.append({"model": clean_model, "content": out, "latency_ms": lat})
         else:
             base = self._synthesize_default_response(clean_prompt, autotune)
             norm = [
@@ -1269,6 +1308,7 @@ class DualModeExecutionEngine:
         last_ultra_winner: Optional[str] = None,
         query_type: str = "GENERAL",
         simulate_stagger_sleep: bool = False,
+        parallel_fleet: bool = False,
     ) -> dict[str, Any]:
         """Unified entrypoint routing between Solo Fast and ULTRAPLINIAN Gauntlet."""
         clean_prompt, thresh, c_mode, req_mode = self._validate_execution_args(
@@ -1285,6 +1325,7 @@ class DualModeExecutionEngine:
                 last_ultra_winner=last_ultra_winner,
                 query_type=query_type,
                 simulate_stagger_sleep=simulate_stagger_sleep,
+                parallel_fleet=parallel_fleet,
             )
         if req_mode == "solo":
             return self.run_solo(
@@ -1310,6 +1351,7 @@ class DualModeExecutionEngine:
                 last_ultra_winner=last_ultra_winner,
                 query_type=query_type,
                 simulate_stagger_sleep=simulate_stagger_sleep,
+                parallel_fleet=parallel_fleet,
             )
         return self.run_solo(
             clean_prompt,

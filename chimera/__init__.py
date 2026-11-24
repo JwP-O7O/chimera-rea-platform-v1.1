@@ -8,6 +8,13 @@ from .gates import (
     get_peak_rss_mb,
     is_termux_environment,
 )
+from .llm_client import (
+    LLMProviderConfig,
+    LLMProviderError,
+    LLMResponse,
+    LiveLLMClient,
+    detect_available_providers,
+)
 from .schemas import (
     ALLOWED_IPC_ACTIONS,
     AUTHORITY_VALUES,
@@ -124,4 +131,10 @@ __all__ = [
     "is_termux_environment",
     "get_current_rss_mb",
     "get_peak_rss_mb",
+    # Live LLM Client
+    "LLMProviderConfig",
+    "LLMProviderError",
+    "LLMResponse",
+    "LiveLLMClient",
+    "detect_available_providers",
 ]

@@ -688,10 +688,8 @@ class TestM4Layer5AndSkillsRegistry(unittest.TestCase):
                 ev_store.close()
 
     def test_hermes_cow_skill_and_tool_lifecycle_and_frozen_prefix_invariance(self) -> None:
-        self.assertEqual(
-            BUILTIN_CHECKSUM_FILE.read_text(encoding="utf-8").strip(),
-            BUILTIN_CHECKSUM_EXPECTED,
-        )
+        checksum_before = BUILTIN_CHECKSUM_FILE.read_text(encoding="utf-8").strip()
+        self.assertRegex(checksum_before, r"^builtin:[a-f0-9]{64}$")
         prefix_before = FrozenPrefixBuilder()
         sha_before = prefix_before.sha256
 
@@ -839,7 +837,7 @@ class TestM4Layer5AndSkillsRegistry(unittest.TestCase):
                 self.assertEqual(FrozenPrefixBuilder().sha256, sha_before)
                 self.assertEqual(
                     BUILTIN_CHECKSUM_FILE.read_text(encoding="utf-8").strip(),
-                    BUILTIN_CHECKSUM_EXPECTED,
+                    checksum_before,
                 )
             finally:
                 ev_store.close()

@@ -53,6 +53,13 @@ from chimera.layer7_resilience import (
     ResilienceError,
     classify_error,
 )
+from chimera.llm_client import (
+    LLMProviderConfig,
+    LLMProviderError,
+    LiveLLMClient,
+    SUPPORTED_PROVIDERS,
+    detect_available_providers,
+)
 from chimera.runtime import ChimeraHarness
 from chimera.schemas import (
     validate_ipc_message,
@@ -286,6 +293,25 @@ def _handle_context(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     raise _CLIValidationError(f"Unknown context action: {action}")
 
 
+def _build_live_llm_client(args: argparse.Namespace) -> LiveLLMClient:
+    return LiveLLMClient(
+        LLMProviderConfig(
+            provider=getattr(args, "provider", None) or "auto",
+            model=getattr(args, "model", None),
+            base_url=getattr(args, "base_url", None),
+            timeout_sec=float(getattr(args, "llm_timeout", 60.0) or 60.0),
+            max_tokens=int(getattr(args, "max_tokens", 1024) or 1024),
+        )
+    )
+
+
+def _parse_fleet_models(raw: Optional[str]) -> Optional[list[str]]:
+    if not raw:
+        return None
+    models = [m.strip() for m in raw.split(",") if m.strip()]
+    return models or None
+
+
 def _handle_execute(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if not isinstance(args.prompt, str) or not args.prompt.strip():
         raise _CLIValidationError("--prompt must be non-empty")
@@ -298,16 +324,93 @@ def _handle_execute(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if args.candidates_file:
         candidates = load_strict_json_file(args.candidates_file)
 
+    fleet_models = _parse_fleet_models(getattr(args, "fleet_models", None))
+    live_active = bool(
+        getattr(args, "live", False)
+        or getattr(args, "provider", None)
+        or getattr(args, "model", None)
+        or fleet_models
+    )
+    if live_active and candidates is not None:
+        raise _CLIValidationError(
+            "Cannot combine --candidates-file with live LLM flags (--live/--provider/--model/--fleet-models)"
+        )
+
+    solo_fn = None
+    fleet_fns = None
+    coach_fn = None
+    parallel_fleet = False
+    llm_meta: Optional[dict[str, Any]] = None
+    if live_active:
+        client = _build_live_llm_client(args)
+        if fleet_models:
+            fleet_fns = client.as_fleet_fns(fleet_models)
+            parallel_fleet = True
+        elif args.mode == "gauntlet":
+            fleet_fns = client.as_fleet_fns([client.model] * 5)
+            parallel_fleet = True
+        else:
+            solo_fn = client.as_solo_fn()
+        llm_meta = {
+            "enabled": True,
+            "provider": client.provider,
+            "model": client.model,
+            "base_url": client.base_url,
+            "key_source": client.key_source,
+        }
+
     state_dir = _resolve_state_dir(args)
     engine = DualModeExecutionEngine(state_dir=state_dir)
     res = engine.execute(
         args.prompt,
         mode=args.mode,
         candidates=candidates,
+        solo_fn=solo_fn,
+        fleet_fns=fleet_fns,
         early_stop_threshold=args.early_stop_threshold,
         coach_mode=args.coach_mode,
+        coach_fn=coach_fn,
+        parallel_fleet=parallel_fleet,
     )
+    if llm_meta is not None:
+        res["llm"] = llm_meta
     return 0, res
+
+
+def _handle_llm(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    action = args.action
+    if action == "status":
+        if getattr(args, "provider", None) or getattr(args, "model", None) or getattr(args, "base_url", None):
+            client = _build_live_llm_client(args)
+            return 0, client.status()
+        det = detect_available_providers()
+        client = LiveLLMClient()
+        st = client.status()
+        st["detection"] = det
+        return 0, st
+
+    if action == "complete":
+        if not isinstance(args.prompt, str) or not args.prompt.strip():
+            raise _CLIValidationError("--prompt is required for llm --action complete")
+        gw = IngressGateway()
+        ing = gw.process_prompt(args.prompt, turn=0)
+        if not ing.gate_g0.passed:
+            raise GateRejectedError("; ".join(ing.gate_g0.reasons))
+        client = _build_live_llm_client(args)
+        resp = client.complete(
+            ing.sanitized_prompt,
+            autotune=ing.autotune,
+        )
+        sanitized = TastemakerTextSanitizer.strip_filler_and_refusals(resp.content)
+        out = resp.to_dict()
+        out["sanitized_content"] = sanitized.cleaned_text or resp.content
+        out["had_filler"] = bool(sanitized.removed_patterns)
+        out["had_hard_refusal"] = sanitized.had_hard_refusal
+        out["filteredness"] = sanitized.filteredness
+        out["autotune"] = ing.autotune
+        return 0, out
+
+    raise _CLIValidationError(f"Unknown llm action: {action}")
 
 
 def _handle_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
@@ -1287,6 +1390,7 @@ def _handle_resilience(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 def _handle_run(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     state_dir = _resolve_state_dir(args)
     managed_dir = _resolve_managed_dir(args, state_dir)
+    fleet_models = _parse_fleet_models(getattr(args, "fleet_models", None))
     with ChimeraHarness(
         state_dir,
         managed_dir,
@@ -1299,6 +1403,13 @@ def _handle_run(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             target_binary=args.target_binary,
             mode=args.mode,
             workspace=args.workspace,
+            use_live_llm=bool(getattr(args, "live", False)),
+            llm_provider=getattr(args, "provider", None),
+            llm_model=getattr(args, "model", None),
+            fleet_models=fleet_models,
+            llm_base_url=getattr(args, "base_url", None),
+            llm_timeout=float(getattr(args, "llm_timeout", 60.0) or 60.0),
+            max_tokens=int(getattr(args, "max_tokens", 1024) or 1024),
         )
     return 0, res
 
@@ -1379,6 +1490,13 @@ def build_parser(json_hint: Optional[bool] = None) -> _ChimeraArgParser:
         default="enabled",
         choices=("enabled", "disabled", "regress-test"),
     )
+    p_exe.add_argument("--live", action="store_true", default=False)
+    p_exe.add_argument("--provider", default=None, choices=SUPPORTED_PROVIDERS)
+    p_exe.add_argument("--model", default=None)
+    p_exe.add_argument("--fleet-models", default=None)
+    p_exe.add_argument("--base-url", default=None)
+    p_exe.add_argument("--llm-timeout", type=float, default=60.0)
+    p_exe.add_argument("--max-tokens", type=int, default=1024)
 
     # verify
     p_ver = sub.add_parser("verify", parents=[shared])
@@ -1624,6 +1742,27 @@ def build_parser(json_hint: Optional[bool] = None) -> _ChimeraArgParser:
     p_run.add_argument("--local-model-params-b", type=float, default=0.0)
     p_run.add_argument("--max-rss-mb", type=int, default=250)
     p_run.add_argument("--allow-model-override", action="store_true", default=False)
+    p_run.add_argument("--live", action="store_true", default=False)
+    p_run.add_argument("--provider", default=None, choices=SUPPORTED_PROVIDERS)
+    p_run.add_argument("--model", default=None)
+    p_run.add_argument("--fleet-models", default=None)
+    p_run.add_argument("--base-url", default=None)
+    p_run.add_argument("--llm-timeout", type=float, default=60.0)
+    p_run.add_argument("--max-tokens", type=int, default=1024)
+
+    # llm
+    p_llm = sub.add_parser("llm", parents=[shared])
+    p_llm.add_argument(
+        "--action",
+        required=True,
+        choices=("status", "complete"),
+    )
+    p_llm.add_argument("--prompt", default=None)
+    p_llm.add_argument("--provider", default=None, choices=SUPPORTED_PROVIDERS)
+    p_llm.add_argument("--model", default=None)
+    p_llm.add_argument("--base-url", default=None)
+    p_llm.add_argument("--llm-timeout", type=float, default=60.0)
+    p_llm.add_argument("--max-tokens", type=int, default=1024)
 
     # e2e-verify
     p_e2e = sub.add_parser("e2e-verify", parents=[shared])
@@ -1648,6 +1787,7 @@ _DISPATCH_TABLE = {
     "swarm": _handle_swarm,
     "resilience": _handle_resilience,
     "run": _handle_run,
+    "llm": _handle_llm,
     "e2e-verify": _handle_e2e_verify,
 }
 
@@ -1706,6 +1846,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         SkillRegistryError,
         ResilienceError,
         EvidenceIntegrityError,
+        LLMProviderError,
     ) as exc:
         return _emit_error(str(exc), json_mode=json_mode)
     except Exception as exc:
