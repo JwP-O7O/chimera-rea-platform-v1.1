@@ -4,8 +4,16 @@ from __future__ import annotations
 
 from .agent_loop import (
     AGENT_TOOL_SCHEMAS,
+    CORE_AGENT_TOOL_SCHEMAS,
     AutonomousAgentLoop,
     parse_chimera_tool_blocks,
+)
+from .agent_tools_ext import (
+    EXTENDED_AGENT_TOOL_SCHEMAS,
+    ArtifactStore,
+    BackgroundTaskManager,
+    ScheduleRegistry,
+    WebResearchTools,
 )
 from .gates import (
     QualityGateController,
@@ -19,6 +27,11 @@ from .llm_client import (
     LLMResponse,
     LiveLLMClient,
     detect_available_providers,
+)
+from .persona import (
+    build_capabilities_manifest,
+    build_exported_system_prompt,
+    load_exported_soul,
 )
 from .schemas import (
     ALLOWED_IPC_ACTIONS,
@@ -142,8 +155,17 @@ __all__ = [
     "LLMResponse",
     "LiveLLMClient",
     "detect_available_providers",
-    # Autonomous ReAct Agent Loop
+    # Autonomous ReAct Agent Loop & Exported Capabilities
+    "CORE_AGENT_TOOL_SCHEMAS",
+    "EXTENDED_AGENT_TOOL_SCHEMAS",
     "AGENT_TOOL_SCHEMAS",
     "AutonomousAgentLoop",
     "parse_chimera_tool_blocks",
+    "BackgroundTaskManager",
+    "WebResearchTools",
+    "ScheduleRegistry",
+    "ArtifactStore",
+    "load_exported_soul",
+    "build_exported_system_prompt",
+    "build_capabilities_manifest",
 ]

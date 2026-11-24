@@ -1,0 +1,231 @@
+{
+  "schema": "chimera.capabilities.manifest/v1",
+  "generated_at": "2026-11-24T05:27:04Z",
+  "version": "1.0.0",
+  "identity": {
+    "name": "Chimera",
+    "profile": "full-exported-autonomous-agent",
+    "soul_sha256": "6e2dc95db8588628a439ba1cc9be2709cc2cd8a02d2d808f0f70889da3d55222",
+    "agents_md_loaded": true,
+    "chimera_skill_loaded": true
+  },
+  "layers": [
+    "L1: Hermes Steerability, 20-Domain AutoTune & Zero-Filler Ingress (G0)",
+    "L2: Frozen Prefix KV-Cache, 16KB Truncation & 4-Stage Token Compactor (G1)",
+    "L3: Dual-Mode Execution (Solo / Parallel Gauntlet / Liquid Coach) + Multi-Turn ReAct Agent Loop",
+    "L4: SQLite SHA-256 EvidenceStore, Fail-Closed ObligationLedger, Merkle AuditChain & FTS5 Taint-Quarantined Memory (G3)",
+    "L5: Process-Isolated Tool Runner, Hermes Enforcement, 255 REA CLI/MCP Tools & CoW Self-Modifiable Skills/Tools (G2)",
+    "L6: Hierarchical Swarm Coordinator, Parallel Subagent Delegation & DAG Workboard Bridge",
+    "L7: LoopGuard Cycle Blocker, AST Traceback Diagnostics & Atomic Git Micro-Commits with Rollback (G4)"
+  ],
+  "agent_tools": [
+    {
+      "name": "run_shell",
+      "description": "Execute a shell command in an isolated process group with timeout. Returns stdout, stderr, exit_code, and SHA-256 evidence_id.",
+      "required": [
+        "command"
+      ]
+    },
+    {
+      "name": "read_file",
+      "description": "Read a UTF-8 text file with line numbers.",
+      "required": [
+        "path"
+      ]
+    },
+    {
+      "name": "write_file",
+      "description": "Create or overwrite a text file on disk.",
+      "required": [
+        "path",
+        "content"
+      ]
+    },
+    {
+      "name": "edit_file",
+      "description": "Replace an exact text block in an existing file.",
+      "required": [
+        "path",
+        "target",
+        "replacement"
+      ]
+    },
+    {
+      "name": "list_dir",
+      "description": "List files and directories inside a path.",
+      "required": []
+    },
+    {
+      "name": "search_files",
+      "description": "Search text or regex pattern across files in a directory.",
+      "required": [
+        "pattern"
+      ]
+    },
+    {
+      "name": "rea_inspect",
+      "description": "Run a standalone REA Engine analysis operation on a binary, archive, or JS directory with SHA-256 evidence.",
+      "required": [
+        "operation",
+        "path"
+      ]
+    },
+    {
+      "name": "read_evidence",
+      "description": "Page into retained >16KB evidence stored in EvidenceStore by evidence_id.",
+      "required": [
+        "evidence_id"
+      ]
+    },
+    {
+      "name": "load_skill",
+      "description": "Load instructions from one of Chimera's installed skills (e.g. reverse-engineer-anything, chimera-core, dag-workboard).",
+      "required": [
+        "name"
+      ]
+    },
+    {
+      "name": "managed_tool",
+      "description": "Execute a Hermes CoW user-defined managed tool registered in Chimera.",
+      "required": [
+        "name"
+      ]
+    },
+    {
+      "name": "update_steps",
+      "description": "Update and display the live ordered progress checklist for multi-step tasks.",
+      "required": [
+        "steps"
+      ]
+    },
+    {
+      "name": "spawn_subagent",
+      "description": "Launch a bounded child Chimera agent (read-only 'research' or full 'executor') to handle a focused subtask and return distilled verified findings.",
+      "required": [
+        "role",
+        "prompt"
+      ]
+    },
+    {
+      "name": "run_parallel_subagents",
+      "description": "Fan out 2..4 independent subtasks concurrently across bounded parallel subagents and aggregate their verified reports.",
+      "required": [
+        "tasks"
+      ]
+    },
+    {
+      "name": "web_search",
+      "description": "Search the web (DuckDuckGo Lite) and return titles, URLs, and snippets. Output is marked UNTRUSTED_TAINTED.",
+      "required": [
+        "query"
+      ]
+    },
+    {
+      "name": "fetch_url",
+      "description": "Fetch an HTTP/HTTPS URL and extract clean text (bounded to 512KB). Output is marked UNTRUSTED_TAINTED.",
+      "required": [
+        "url"
+      ]
+    },
+    {
+      "name": "start_background_task",
+      "description": "Start a long-running shell command in its own background process group and return its task_id.",
+      "required": [
+        "command"
+      ]
+    },
+    {
+      "name": "manage_background_task",
+      "description": "Inspect or control background tasks: 'list', 'status' (recent logs + exit code), or 'kill' (SIGKILL process group).",
+      "required": [
+        "action"
+      ]
+    },
+    {
+      "name": "schedule_task",
+      "description": "Create, list, or cancel persistent recurring cron or one-shot scheduled prompts/commands.",
+      "required": [
+        "action"
+      ]
+    },
+    {
+      "name": "memory_store",
+      "description": "Save a verified fact into Layer 4 persistent memory (with taint quarantine) or search memory & evidence via SQLite FTS5.",
+      "required": [
+        "action"
+      ]
+    },
+    {
+      "name": "save_artifact",
+      "description": "Write a structured markdown report or analysis artifact to the Chimera artifacts directory with SHA-256 digest.",
+      "required": [
+        "name",
+        "content"
+      ]
+    },
+    {
+      "name": "self_extend",
+      "description": "Hermes Copy-on-Write self-extension: create/edit a permanent managed tool (AST-validated Python/bash) or skill, or inspect all 255 REA MCP tools, or run an atomic test-gated git micro-commit.",
+      "required": [
+        "action"
+      ]
+    }
+  ],
+  "agent_tools_count": 21,
+  "cli_subcommands": [
+    "ingress",
+    "sanitize-output",
+    "context",
+    "execute",
+    "verify",
+    "tools",
+    "rea",
+    "skills",
+    "swarm",
+    "resilience",
+    "run",
+    "llm",
+    "agent",
+    "chat",
+    "capabilities",
+    "e2e-verify"
+  ],
+  "rea_mcp_tools_count": 255,
+  "skills": {
+    "total_unique": 25,
+    "builtin_count": 16,
+    "custom_count": 0,
+    "managed_count": 0
+  },
+  "llm_providers": {
+    "supported": [
+      "auto",
+      "gemini",
+      "nim",
+      "openrouter",
+      "openai",
+      "anthropic"
+    ],
+    "selected": "nim",
+    "ready": [
+      "nim"
+    ]
+  },
+  "capabilities_matrix": {
+    "multi_turn_autonomous_react": true,
+    "interactive_repl_chat": true,
+    "native_and_fallback_tool_calling": true,
+    "parallel_subagent_delegation": true,
+    "live_checklist_tracking": true,
+    "shell_and_filesystem_editing": true,
+    "background_process_management": true,
+    "persistent_scheduler_registry": true,
+    "web_search_and_url_fetch_taint_tagged": true,
+    "persistent_fts5_memory_and_artifacts": true,
+    "rea_cli_and_255_mcp_tools": true,
+    "hermes_cow_self_modifiable_tools_and_skills": true,
+    "atomic_git_micro_commits_with_rollback": true,
+    "merkle_audit_chain_and_sha256_evidence": true
+  },
+  "manifest_sha256": "e7ba967179fa675d92b0aa279ec2a3eed608d41607e55358f7e6e3b6d0632948"
+}

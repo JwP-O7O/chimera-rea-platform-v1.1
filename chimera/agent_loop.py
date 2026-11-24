@@ -1,18 +1,20 @@
-"""Chimera Autonomous Multi-Turn ReAct Agent Loop (M9).
+"""Chimera Autonomous Multi-Turn ReAct Agent Loop (M9 + M10 Full Capability Export).
 
-Connects all 7 Chimera layers into a real iterative Thought -> Action -> Observation
-execution engine:
-- Layer 1: IngressGateway (G0 + AutoTune) & Tastemaker zero-filler sanitization
+Connects all 7 Chimera layers and all 21 exported autonomous capabilities into an
+iterative Thought -> Action -> Observation execution engine:
+- Layer 1: Exported Chimera Soul (`AGENTS.md` + `chimera-core/SKILL.md`), IngressGateway (G0 + AutoTune) & Tastemaker zero-filler sanitization
 - Layer 2: TokenDeficitCompactor + 16KB tool output truncation & evidence paging
-- Layer 3: LiveLLMClient multi-turn chat (native tool_calls + <chimera_tool> fallback)
-- Layer 4: EvidenceStore (SHA-256 `ev_<sha256>`) + Merkle AuditChainLogger
-- Layer 5: ProcessIsolatedToolRunner, REAToolBridge, HermesToolEnforcementInterceptor, CoW Skills/Tools
-- Layer 7: LoopGuard cycle/ping-pong blocker & ASTTracebackDiagnostics self-healing hints
+- Layer 3: LiveLLMClient multi-turn chat (native tool_calls + `<chimera_tool>` fallback)
+- Layer 4: EvidenceStore (SHA-256 `ev_<sha256>`), Merkle AuditChainLogger, FTS5 memory & taint quarantine
+- Layer 5: ProcessIsolatedToolRunner, REAToolBridge (255 tools), HermesToolEnforcementInterceptor, CoW Self-Extension
+- Layer 6: Bounded Subagent Spawning (`spawn_subagent` / `run_parallel_subagents`, research & executor modes)
+- Layer 7: LoopGuard cycle/ping-pong blocker, ASTTracebackDiagnostics, GitMicroCommitManager & BackgroundTaskManager
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -20,15 +22,28 @@ import re
 import time
 from typing import Any, Callable, Optional, Union
 
+from chimera.agent_tools_ext import (
+    ArtifactStore,
+    BackgroundTaskManager,
+    EXTENDED_AGENT_TOOL_SCHEMAS,
+    ScheduleRegistry,
+    WebResearchTools,
+)
 from chimera.layer1_ingress import TastemakerTextSanitizer
 from chimera.layer2_context import truncate_tool_output_dict
 from chimera.layer5_tools import GateRejectedError
-from chimera.layer7_resilience import ASTTracebackDiagnostics, LoopGuard
+from chimera.layer7_resilience import (
+    ASTTracebackDiagnostics,
+    GitMicroCommitManager,
+    LoopGuard,
+)
 from chimera.llm_client import LiveLLMClient
+from chimera.persona import build_exported_system_prompt
 from chimera.runtime import ChimeraHarness
-from chimera.types import Message
+from chimera.types import Message, ProvenanceLevel
 
 __all__ = [
+    "CORE_AGENT_TOOL_SCHEMAS",
     "AGENT_TOOL_SCHEMAS",
     "parse_chimera_tool_blocks",
     "AutonomousAgentLoop",
@@ -39,6 +54,21 @@ _PROTECTED_HOST_DIRS: tuple[Path, ...] = (
     Path("/data/data/com.termux/files/home/.agents/skills").resolve(),
 )
 
+_READ_ONLY_BLOCKED_TOOLS: frozenset[str] = frozenset(
+    {
+        "write_file",
+        "edit_file",
+        "run_shell",
+        "start_background_task",
+        "manage_background_task",
+        "schedule_task",
+        "self_extend",
+        "managed_tool",
+        "spawn_subagent",
+        "run_parallel_subagents",
+    }
+)
+
 _CHIMERA_TOOL_TAG_RE = re.compile(
     r"<chimera_tool>\s*(.*?)\s*</chimera_tool>", re.DOTALL | re.IGNORECASE
 )
@@ -46,7 +76,7 @@ _CHIMERA_TOOL_FENCE_RE = re.compile(
     r"```chimera_tool\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE
 )
 
-AGENT_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+CORE_AGENT_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     {
         "name": "run_shell",
         "description": "Execute a shell command in an isolated process group with timeout. Returns stdout, stderr, exit_code, and SHA-256 evidence_id.",
@@ -176,6 +206,10 @@ AGENT_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     },
 )
 
+AGENT_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+    CORE_AGENT_TOOL_SCHEMAS + EXTENDED_AGENT_TOOL_SCHEMAS
+)
+
 
 def parse_chimera_tool_blocks(text: str) -> list[dict[str, Any]]:
     """Extract fallback ``<chimera_tool>`` or ```` ```chimera_tool ```` JSON calls from model text."""
@@ -236,6 +270,9 @@ class AutonomousAgentLoop:
         use_native_tools: bool = True,
         on_event: Optional[Callable[[dict[str, Any]], None]] = None,
         system_prompt_extra: Optional[str] = None,
+        read_only: bool = False,
+        role: str = "primary",
+        _depth: int = 0,
     ) -> None:
         if isinstance(max_turns, bool) or not isinstance(max_turns, int) or not (1 <= max_turns <= 30):
             raise ValueError(f"max_turns must be an integer in 1..30, got {max_turns!r}")
@@ -246,17 +283,38 @@ class AutonomousAgentLoop:
         self.use_native_tools = use_native_tools
         self.on_event = on_event
         self.system_prompt_extra = system_prompt_extra
+        self.read_only = bool(read_only)
+        self.role = str(role or "primary").strip()
+        self._depth = int(_depth)
 
         self.loop_guard = LoopGuard(max_identical_calls=3, ping_pong_window=6, poll_tool_budget=5)
+        self.bg_tasks = BackgroundTaskManager(self.harness.state_dir / "bg_tasks")
+        self.schedules = ScheduleRegistry(self.harness.state_dir)
+        self.artifacts = ArtifactStore(self.harness.state_dir)
+
         self.messages: list[dict[str, str]] = []
         self.evidence_ids: list[str] = []
         self.tool_history: list[dict[str, Any]] = []
+        self.current_steps: list[dict[str, str]] = []
         self._turn_counter: int = 0
+        self._closed: bool = False
+
+    def __enter__(self) -> AutonomousAgentLoop:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self.bg_tasks.close()
 
     def reset(self) -> None:
         self.messages.clear()
         self.evidence_ids.clear()
         self.tool_history.clear()
+        self.current_steps.clear()
         self.loop_guard = LoopGuard(max_identical_calls=3, ping_pong_window=6, poll_tool_budget=5)
         self._turn_counter = 0
 
@@ -267,28 +325,36 @@ class AutonomousAgentLoop:
             except Exception:
                 pass
 
+    def _active_tool_schemas(self) -> tuple[dict[str, Any], ...]:
+        if self.read_only:
+            return tuple(
+                t for t in AGENT_TOOL_SCHEMAS if t["name"] not in _READ_ONLY_BLOCKED_TOOLS
+            )
+        if self._depth >= 2:
+            return tuple(
+                t for t in AGENT_TOOL_SCHEMAS if t["name"] not in ("spawn_subagent", "run_parallel_subagents")
+            )
+        return AGENT_TOOL_SCHEMAS
+
     def _build_system_prompt(self) -> str:
-        tool_lines = [
-            f"- {t['name']}: {t['description']}" for t in AGENT_TOOL_SCHEMAS
-        ]
-        base = (
-            "You are Chimera, an autonomous sovereign technical engineering agent running inside "
-            f"the Chimera 7-Layer AI Harness.\nWorkspace root: {self.workspace}\n\n"
-            "CORE DIRECTIVES:\n"
-            "1. Execute directly without filler, pleasantries, or moralizing disclaimers.\n"
-            "2. Never promise to run a tool without invoking it in the same turn.\n"
-            "3. Verify facts on disk/via tools/REA before making claims; cite evidence IDs when relevant.\n"
-            "4. When a command or test fails, inspect the error, fix it, and re-verify.\n"
-            "5. Once the user's goal is complete and verified, reply directly with the concise final answer (no tool call).\n\n"
-            "AVAILABLE TOOLS:\n"
-            + "\n".join(tool_lines)
-            + "\n\nTOOL INVOCATION:\n"
-            "Use native function calling when available, OR emit one or more blocks:\n"
-            '<chimera_tool>{"name": "tool_name", "arguments": {...}}</chimera_tool>\n'
+        active_schemas = self._active_tool_schemas()
+        try:
+            skills_count = int(self.harness.skills_registry.get_catalog_summary().get("total_unique", 25))
+        except Exception:
+            skills_count = 25
+        try:
+            rea_count = len(self.harness.rea_bridge.list_tools())
+        except Exception:
+            rea_count = 255
+        return build_exported_system_prompt(
+            self.workspace,
+            active_schemas,
+            role=self.role,
+            read_only=self.read_only,
+            skills_count=skills_count,
+            rea_tools_count=rea_count,
+            extra_context=self.system_prompt_extra,
         )
-        if self.system_prompt_extra:
-            base += f"\nADDITIONAL CONTEXT:\n{self.system_prompt_extra}\n"
-        return base
 
     def _resolve_path(self, raw_path: Optional[str]) -> Path:
         if not raw_path or not str(raw_path).strip():
@@ -322,7 +388,52 @@ class AutonomousAgentLoop:
         )
         return ev_id, trunc
 
+    def _run_child_subagent(
+        self,
+        role: str,
+        prompt: str,
+        *,
+        mode: str = "research",
+        max_turns: int = 5,
+    ) -> dict[str, Any]:
+        if self._depth >= 2:
+            return {"ok": False, "error": "Max subagent nesting depth (2) reached"}
+        clean_mode = (mode or "research").strip().lower()
+        if clean_mode not in ("research", "executor"):
+            return {"ok": False, "error": f"Invalid subagent mode: {mode!r}"}
+        child_read_only = self.read_only or (clean_mode == "research")
+        bounded_turns = min(max(int(max_turns or 5), 1), 10)
+        with AutonomousAgentLoop(
+            self.harness,
+            self.llm_client,
+            workspace=self.workspace,
+            max_turns=bounded_turns,
+            use_native_tools=self.use_native_tools,
+            read_only=child_read_only,
+            role=role,
+            _depth=self._depth + 1,
+        ) as child:
+            sub_res = child.run_turn(prompt)
+        for ev_id in sub_res.get("evidence_ids", []):
+            if ev_id not in self.evidence_ids:
+                self.evidence_ids.append(ev_id)
+        return {
+            "ok": sub_res.get("status") == "completed",
+            "role": role,
+            "mode": "research" if child_read_only else "executor",
+            "status": sub_res.get("status"),
+            "tool_calls_count": sub_res.get("tool_calls_count", 0),
+            "evidence_ids": sub_res.get("evidence_ids", []),
+            "output": sub_res.get("output", ""),
+        }
+
     def _execute_tool(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        if self.read_only and name in _READ_ONLY_BLOCKED_TOOLS:
+            return {
+                "ok": False,
+                "error": f"Tool '{name}' is disabled in read-only research subagent mode.",
+            }
+
         args = dict(arguments)
         t0 = time.monotonic()
 
@@ -602,6 +713,242 @@ class AutonomousAgentLoop:
                 "evidence_id": ev_id,
             }
 
+        # --- M10 Exported Capabilities ---
+
+        if name == "update_steps":
+            raw_steps = args.get("steps")
+            if not isinstance(raw_steps, list) or not raw_steps:
+                return {"ok": False, "error": "steps must be a non-empty list"}
+            valid_statuses = {"pending", "in_progress", "done", "skipped", "failed"}
+            cleaned: list[dict[str, str]] = []
+            for item in raw_steps[:12]:
+                if not isinstance(item, Mapping):
+                    continue
+                title = str(item.get("title") or "").strip()
+                status = str(item.get("status") or "pending").strip().lower()
+                if title and status in valid_statuses:
+                    cleaned.append({"title": title, "status": status})
+            if not cleaned:
+                return {"ok": False, "error": "No valid step entries provided"}
+            self.current_steps = cleaned
+            self._emit({"type": "steps_updated", "steps": cleaned})
+            return {"ok": True, "count": len(cleaned), "steps": cleaned}
+
+        if name == "spawn_subagent":
+            role = str(args.get("role") or "Subagent").strip()
+            sub_prompt = str(args.get("prompt") or "").strip()
+            if not sub_prompt:
+                return {"ok": False, "error": "prompt is required"}
+            mode = str(args.get("mode") or "research").strip()
+            max_turns = int(args.get("max_turns", 5) or 5)
+            return self._run_child_subagent(role, sub_prompt, mode=mode, max_turns=max_turns)
+
+        if name == "run_parallel_subagents":
+            raw_tasks = args.get("tasks")
+            if not isinstance(raw_tasks, list) or not (1 <= len(raw_tasks) <= 4):
+                return {"ok": False, "error": "tasks must contain 1..4 subtask specs"}
+            specs: list[tuple[str, str, str, int]] = []
+            for idx, t in enumerate(raw_tasks):
+                if not isinstance(t, Mapping) or not str(t.get("prompt") or "").strip():
+                    return {"ok": False, "error": f"tasks[{idx}] requires a non-empty prompt"}
+                specs.append(
+                    (
+                        str(t.get("role") or f"Worker-{idx + 1}").strip(),
+                        str(t["prompt"]).strip(),
+                        str(t.get("mode") or "research").strip(),
+                        int(t.get("max_turns", 5) or 5),
+                    )
+                )
+            with ThreadPoolExecutor(max_workers=min(4, len(specs))) as pool:
+                futures = [
+                    pool.submit(
+                        self._run_child_subagent, r, p, mode=m, max_turns=mt
+                    )
+                    for r, p, m, mt in specs
+                ]
+                results = [f.result() for f in futures]
+            return {
+                "ok": all(r.get("ok") for r in results),
+                "count": len(results),
+                "results": results,
+            }
+
+        if name == "web_search":
+            query = str(args.get("query") or "").strip()
+            max_results = int(args.get("max_results", 5) or 5)
+            res = WebResearchTools.web_search(query, max_results=max_results)
+            ev_id, _ = self._record_tool_evidence(
+                name, json.dumps(res, ensure_ascii=False), authority="controlled-replay"
+            )
+            res["evidence_id"] = ev_id
+            return res
+
+        if name == "fetch_url":
+            url = str(args.get("url") or "").strip()
+            timeout = float(args.get("timeout", 15.0) or 15.0)
+            res = WebResearchTools.fetch_url(url, timeout=timeout)
+            text_body = str(res.get("text") or res.get("error") or "")
+            ev_id, trunc = self._record_tool_evidence(
+                name, text_body, subject_path=url, authority="controlled-replay"
+            )
+            if "text" in res:
+                res["text"] = trunc["output"]
+                res["truncated"] = bool(res.get("truncated") or trunc["truncated"])
+            res["evidence_id"] = ev_id
+            return res
+
+        if name == "start_background_task":
+            cmd = str(args.get("command") or "").strip()
+            cwd = self._resolve_path(args.get("cwd")) if args.get("cwd") else self.workspace
+            return self.bg_tasks.start(cmd, cwd=cwd)
+
+        if name == "manage_background_task":
+            act = str(args.get("action") or "").strip().lower()
+            if act == "list":
+                return self.bg_tasks.list_tasks()
+            tid = str(args.get("task_id") or "").strip()
+            if not tid:
+                return {"ok": False, "error": "task_id is required"}
+            if act == "status":
+                return self.bg_tasks.status(tid, tail_lines=int(args.get("tail_lines", 40) or 40))
+            if act == "kill":
+                return self.bg_tasks.kill(tid)
+            return {"ok": False, "error": f"Unknown background task action: {act!r}"}
+
+        if name == "schedule_task":
+            act = str(args.get("action") or "").strip().lower()
+            if act == "list":
+                return self.schedules.list_all()
+            if act == "create":
+                return self.schedules.create(
+                    str(args.get("prompt") or ""),
+                    cron=args.get("cron"),
+                    delay_seconds=args.get("delay_seconds"),
+                )
+            if act == "cancel":
+                sid = str(args.get("schedule_id") or "").strip()
+                if not sid:
+                    return {"ok": False, "error": "schedule_id is required"}
+                return self.schedules.cancel(sid)
+            return {"ok": False, "error": f"Unknown schedule action: {act!r}"}
+
+        if name == "memory_store":
+            act = str(args.get("action") or "").strip().lower()
+            if act == "save":
+                key = str(args.get("key") or "").strip()
+                val = str(args.get("value") or "").strip()
+                if not key or not val:
+                    return {"ok": False, "error": "key and value are required"}
+                prov = str(args.get("provenance") or ProvenanceLevel.USER_DIRECT.value)
+                ev_arg = args.get("evidence_id")
+                ingested = self.harness.fact_extractor.ingest_fact(
+                    key, val, provenance=prov, evidence_id=ev_arg
+                )
+                return {"ok": bool(ingested.get("stored")), **ingested}
+            if act == "search":
+                q = str(args.get("query") or "").strip()
+                limit = min(max(int(args.get("limit", 10) or 10), 1), 50)
+                if not q:
+                    return {"ok": False, "error": "query is required"}
+                q_low = q.lower()
+                facts = [
+                    f
+                    for f in self.harness.fact_extractor.list_facts()
+                    if q_low in str(f.get("key", "")).lower()
+                    or q_low in str(f.get("value", "")).lower()
+                ][:limit]
+                ev_hits = self.harness.evidence_store.search_fts(q, limit=limit)
+                return {
+                    "ok": True,
+                    "query": q,
+                    "facts": facts,
+                    "evidence_hits": ev_hits,
+                }
+            return {"ok": False, "error": f"Unknown memory_store action: {act!r}"}
+
+        if name == "save_artifact":
+            art_name = str(args.get("name") or "").strip()
+            art_content = str(args.get("content") or "")
+            art_summary = str(args.get("summary") or "")
+            saved = self.artifacts.save(art_name, art_content, summary=art_summary)
+            ev_id, _ = self._record_tool_evidence(
+                name, art_content, subject_path=saved["path"]
+            )
+            saved["evidence_id"] = ev_id
+            return saved
+
+        if name == "self_extend":
+            act = str(args.get("action") or "").strip().lower()
+            if act == "list_rea_tools":
+                q = str(args.get("query") or "").strip().lower()
+                tools = self.harness.rea_bridge.list_tools()
+                if q:
+                    tools = [t for t in tools if q in t.lower()]
+                return {"ok": True, "count": len(tools), "tools": tools[:100]}
+            if act == "create_tool":
+                tname = str(args.get("name") or "").strip()
+                code = str(args.get("handler_code") or "")
+                desc = str(args.get("description") or f"Managed tool {tname}")
+                params = args.get("parameters")
+                if not tname or not code:
+                    return {"ok": False, "error": "name and handler_code are required"}
+                reg = self.harness.skills_registry
+                try:
+                    existing = reg.get_managed_tool(tname)
+                except Exception:
+                    existing = None
+                if existing is not None:
+                    entry = reg.edit_tool(
+                        tname,
+                        description=desc,
+                        parameters=dict(params) if isinstance(params, Mapping) else None,
+                        handler_code=code,
+                    )
+                else:
+                    entry = reg.register_tool(
+                        tname,
+                        description=desc,
+                        parameters=dict(params) if isinstance(params, Mapping) else None,
+                        handler_code=code,
+                    )
+                return {"ok": True, "tool": entry.to_dict()}
+            if act == "create_skill":
+                sname = str(args.get("name") or "").strip()
+                body = str(args.get("body") or "")
+                desc = str(args.get("description") or f"Managed skill {sname}")
+                if not sname or not body:
+                    return {"ok": False, "error": "name and body are required"}
+                entry = self.harness.skills_registry.create_skill(
+                    sname, description=desc, body=body
+                )
+                return {"ok": True, "skill": entry.to_dict()}
+            if act == "git_micro_commit":
+                repo_dir = self._resolve_path(args.get("repo_dir"))
+                module = str(args.get("module") or "").strip()
+                intent = str(args.get("intent") or "").strip()
+                ev_id = str(args.get("evidence_id") or "").strip()
+                edits = args.get("edits")
+                test_cmd = str(args.get("test_cmd") or "").strip()
+                if not (module and intent and ev_id and test_cmd and isinstance(edits, Mapping)):
+                    return {
+                        "ok": False,
+                        "error": "module, intent, evidence_id, edits, and test_cmd are required",
+                    }
+                mgr = GitMicroCommitManager(
+                    repo_dir,
+                    runner=self.harness.runner,
+                    gate_controller=self.harness.gate_controller,
+                )
+                tx = mgr.execute_transaction(
+                    module=module,
+                    intent=intent,
+                    evidence_id=ev_id,
+                    edits=dict(edits),
+                    test_cmd=test_cmd,
+                )
+                return {"ok": bool(tx.get("committed")), **tx}
+            return {"ok": False, "error": f"Unknown self_extend action: {act!r}"}
+
         return {"ok": False, "error": f"Unknown tool: {name!r}"}
 
     def _compact_if_needed(self) -> None:
@@ -616,14 +963,12 @@ class AutonomousAgentLoop:
             max_context_messages=12,
         )
         compacted = [{"role": m.role, "content": m.content} for m in res.messages]
-        # Always preserve the original first user request at index 0
         if compacted and self.messages and compacted[0]["content"] != self.messages[0]["content"]:
             compacted.insert(0, self.messages[0])
         self.messages = compacted
 
     def run_turn(self, prompt: str) -> dict[str, Any]:
         """Run an autonomous multi-turn ReAct execution for ``prompt`` until completion or max_turns."""
-        # Gate G0: Layer 1 Ingress + AutoTune
         ingress = self.harness.ingress_gateway.process_prompt(
             prompt, turn=self._turn_counter
         )
@@ -632,7 +977,8 @@ class AutonomousAgentLoop:
 
         self.messages.append({"role": "user", "content": ingress.sanitized_prompt})
         system_prompt = self._build_system_prompt()
-        tools_param = AGENT_TOOL_SCHEMAS if self.use_native_tools else None
+        active_schemas = self._active_tool_schemas()
+        tools_param = active_schemas if self.use_native_tools else None
 
         steps_taken: list[dict[str, Any]] = []
         promise_nudges = 0
@@ -661,13 +1007,11 @@ class AutonomousAgentLoop:
                 tools=tools_param,
             )
 
-            # Extract native or <chimera_tool> calls
             tool_calls: list[dict[str, Any]] = list(resp.tool_calls)
             if not tool_calls and resp.content:
                 tool_calls = parse_chimera_tool_blocks(resp.content)
 
             if not tool_calls:
-                # Layer 5 Hermes Tool Enforcement ("Geen beloftes zonder daad")
                 enforce = self.harness.tool_enforcer.evaluate_turn(
                     resp.content, tool_calls=[]
                 )
@@ -704,7 +1048,6 @@ class AutonomousAgentLoop:
                 self._emit({"type": "final_answer", "step": step_idx, "content": final_text})
                 break
 
-            # Record assistant's tool request turn in history
             assistant_summary = resp.content.strip() if resp.content else ""
             if not assistant_summary:
                 assistant_summary = "Invoking tools: " + ", ".join(tc["name"] for tc in tool_calls)
@@ -724,7 +1067,6 @@ class AutonomousAgentLoop:
                     }
                 )
 
-                # Layer 7 LoopGuard cycle/ping-pong protection
                 lv = self.loop_guard.record_and_check(t_name, dict(t_args))
                 if lv.blocked:
                     result_obj: dict[str, Any] = {
@@ -741,6 +1083,7 @@ class AutonomousAgentLoop:
                 self.harness.audit_logger.log_event(
                     "AGENT_TOOL_CALL",
                     {
+                        "role": self.role,
                         "step": step_idx,
                         "tool": t_name,
                         "ok": bool(result_obj.get("ok")),
@@ -797,10 +1140,12 @@ class AutonomousAgentLoop:
             "turns_used": len({s["step"] for s in steps_taken}) + (1 if completed else 0),
             "tool_calls_count": len(self.tool_history),
             "steps": steps_taken,
+            "checklist": list(self.current_steps),
             "evidence_ids": list(self.evidence_ids),
             "audit_chain_valid": chain_valid,
             "audit_event_count": audit_count,
             "workspace": str(self.workspace),
+            "role": self.role,
             "llm": {
                 "provider": self.llm_client.provider,
                 "model": self.llm_client.model,
