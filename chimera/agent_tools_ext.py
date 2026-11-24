@@ -10,10 +10,14 @@ Pure-stdlib implementations exported into Chimera:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Set as AbstractSet
+import contextlib
+from datetime import datetime, timezone
+import fcntl
 import hashlib
 from html.parser import HTMLParser
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -610,31 +614,109 @@ class BackgroundTaskManager:
 class ScheduleRegistry:
     """Atomic JSON registry for recurring cron and one-shot Chimera schedules."""
 
-    def __init__(self, state_dir: Union[str, os.PathLike[str]]) -> None:
-        self.path = Path(state_dir).resolve() / "schedules.json"
+    def __init__(
+        self,
+        state_dir: Optional[Union[str, os.PathLike[str]]] = None,
+        *,
+        schedules_file: Optional[Union[str, os.PathLike[str]]] = None,
+    ) -> None:
+        if schedules_file is not None:
+            self.path = Path(schedules_file).resolve()
+        elif state_dir is not None:
+            self.path = Path(state_dir).resolve() / "schedules.json"
+        else:
+            raise ValueError("Specify state_dir or schedules_file for ScheduleRegistry")
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock_path = self.path.with_name(f"{self.path.name}.lock")
+        self._lock = threading.RLock()
+        self._file_lock_depth = 0
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        with self._lock:
+            if self._file_lock_depth == 0:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                fh = open(self._lock_path, "a+", encoding="utf-8")
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                    self._file_lock_depth += 1
+                    yield
+                finally:
+                    self._file_lock_depth = max(0, self._file_lock_depth - 1)
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        fh.close()
+            else:
+                self._file_lock_depth += 1
+                try:
+                    yield
+                finally:
+                    self._file_lock_depth = max(0, self._file_lock_depth - 1)
+
+    @staticmethod
+    def _normalize_entry(schedule_id: str, raw: Any) -> dict[str, Any]:
+        entry: dict[str, Any] = dict(raw) if isinstance(raw, Mapping) else {}
+        if not isinstance(entry.get("schedule_id"), str) or not entry["schedule_id"].strip():
+            entry["schedule_id"] = schedule_id
+        if not isinstance(entry.get("prompt"), str):
+            entry["prompt"] = "" if entry.get("prompt") is None else str(entry["prompt"])
+        entry.setdefault("cron", None)
+        entry.setdefault("delay_seconds", None)
+        if not isinstance(entry.get("status"), str) or not entry["status"].strip():
+            entry["status"] = "ACTIVE"
+        if not isinstance(entry.get("created_at"), str) or not entry["created_at"].strip():
+            entry["created_at"] = utc_now_iso()
+        entry.setdefault("last_run_at", None)
+        entry.setdefault("last_run_slot", None)
+        raw_rc = entry.get("run_count", 0)
+        if isinstance(raw_rc, bool) or raw_rc is None:
+            entry["run_count"] = 0
+        else:
+            try:
+                entry["run_count"] = int(raw_rc)
+            except (TypeError, ValueError):
+                entry["run_count"] = 0
+        entry.setdefault("last_status", None)
+        entry.setdefault("last_error", None)
+        entry.setdefault("last_output", None)
+        entry.setdefault("last_evidence_id", None)
+        return entry
 
     def _load(self) -> dict[str, dict[str, Any]]:
-        if not self.path.is_file():
-            return {}
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
-            return {}
+        with self._locked():
+            if not self.path.is_file():
+                return {}
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return {}
+
+            out: dict[str, dict[str, Any]] = {}
+            if isinstance(data, dict):
+                for sid, raw in data.items():
+                    if isinstance(sid, str) and isinstance(raw, Mapping):
+                        out[sid] = self._normalize_entry(sid, raw)
+            elif isinstance(data, list):
+                for raw in data:
+                    if isinstance(raw, Mapping) and isinstance(raw.get("schedule_id"), str) and raw["schedule_id"]:
+                        sid = raw["schedule_id"]
+                        out[sid] = self._normalize_entry(sid, raw)
+            return out
 
     def _save(self, items: Mapping[str, Any]) -> None:
-        fd, tmp = tempfile.mkstemp(prefix=".sched_", dir=str(self.path.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(dict(items), fh, indent=2, ensure_ascii=False)
-            os.replace(tmp, self.path)
-        except Exception:
+        with self._locked():
+            fd, tmp = tempfile.mkstemp(prefix=".sched_", dir=str(self.path.parent))
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(dict(items), fh, indent=2, ensure_ascii=False)
+                os.replace(tmp, self.path)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
 
     def create(
         self,
@@ -643,82 +725,452 @@ class ScheduleRegistry:
         cron: Optional[str] = None,
         delay_seconds: Optional[int] = None,
     ) -> dict[str, Any]:
-        if not prompt.strip():
+        if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("prompt is required for schedule creation")
         if bool(cron) == (delay_seconds is not None):
             raise ValueError("Specify exactly one of 'cron' or 'delay_seconds'")
-        if cron and len(cron.strip().split()) != 5:
-            raise ValueError(f"cron must be a 5-field expression, got {cron!r}")
-        if delay_seconds is not None and (isinstance(delay_seconds, bool) or int(delay_seconds) <= 0):
-            raise ValueError("delay_seconds must be a positive integer")
+        clean_cron: Optional[str] = None
+        if cron:
+            if not isinstance(cron, str) or len(cron.strip().split()) != 5:
+                raise ValueError(f"cron must be a 5-field expression, got {cron!r}")
+            from chimera.scheduler import parse_cron_expression
 
-        items = self._load()
-        sid = "sched_" + hashlib.sha256(
-            f"{utc_now_iso()}:{prompt}:{len(items)}".encode("utf-8")
-        ).hexdigest()[:12]
-        entry = {
-            "schedule_id": sid,
-            "prompt": prompt.strip(),
-            "cron": cron.strip() if cron else None,
-            "delay_seconds": int(delay_seconds) if delay_seconds is not None else None,
-            "status": "ACTIVE",
-            "created_at": utc_now_iso(),
-        }
-        items[sid] = entry
-        self._save(items)
-        return {"ok": True, "schedule": entry}
+            clean_cron = parse_cron_expression(cron).expression
+        if delay_seconds is not None:
+            if isinstance(delay_seconds, bool) or not isinstance(delay_seconds, (int, float)):
+                raise ValueError("delay_seconds must be a positive integer")
+            if isinstance(delay_seconds, float) and (
+                not math.isfinite(delay_seconds) or not delay_seconds.is_integer()
+            ):
+                raise ValueError("delay_seconds must be a positive integer")
+            if int(delay_seconds) <= 0:
+                raise ValueError("delay_seconds must be a positive integer")
+
+        with self._locked():
+            items = self._load()
+            sid = "sched_" + hashlib.sha256(
+                f"{utc_now_iso()}:{prompt}:{len(items)}".encode("utf-8")
+            ).hexdigest()[:12]
+            while sid in items:
+                sid = "sched_" + hashlib.sha256(
+                    f"{utc_now_iso()}:{prompt}:{len(items)}:{sid}".encode("utf-8")
+                ).hexdigest()[:12]
+            entry = self._normalize_entry(
+                sid,
+                {
+                    "schedule_id": sid,
+                    "prompt": prompt.strip(),
+                    "cron": clean_cron,
+                    "delay_seconds": int(delay_seconds) if delay_seconds is not None else None,
+                    "status": "ACTIVE",
+                    "created_at": utc_now_iso(),
+                },
+            )
+            items[sid] = entry
+            self._save(items)
+            return {"ok": True, "schedule": dict(entry)}
+
+    def get(self, schedule_id: str) -> Optional[dict[str, Any]]:
+        with self._locked():
+            items = self._load()
+            entry = items.get(schedule_id)
+            return dict(entry) if entry is not None else None
 
     def list_all(self) -> dict[str, Any]:
-        items = self._load()
-        return {"ok": True, "count": len(items), "schedules": list(items.values())}
+        with self._locked():
+            items = self._load()
+            return {
+                "ok": True,
+                "count": len(items),
+                "schedules": [dict(v) for v in items.values()],
+            }
 
     def cancel(self, schedule_id: str) -> dict[str, Any]:
-        items = self._load()
-        if schedule_id not in items:
-            return {"ok": False, "error": f"Unknown schedule_id: {schedule_id!r}"}
-        items[schedule_id]["status"] = "CANCELLED"
-        items[schedule_id]["cancelled_at"] = utc_now_iso()
-        self._save(items)
-        return {"ok": True, "schedule": items[schedule_id]}
+        with self._locked():
+            items = self._load()
+            if schedule_id not in items:
+                return {"ok": False, "error": f"Unknown schedule_id: {schedule_id!r}"}
+            items[schedule_id]["status"] = "CANCELLED"
+            items[schedule_id]["cancelled_at"] = utc_now_iso()
+            self._save(items)
+            return {"ok": True, "schedule": dict(items[schedule_id])}
+
+    @staticmethod
+    def _pid_is_alive(pid: Any) -> bool:
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+    def mark_running(
+        self,
+        schedule_id: str,
+        *,
+        run_slot: str,
+        started_at: Optional[str] = None,
+        owner_pid: Optional[int] = None,
+        owner_token: Optional[str] = None,
+    ) -> dict[str, Any]:
+        with self._locked():
+            items = self._load()
+            entry = items.get(schedule_id)
+            if entry is None:
+                return {"ok": False, "error": f"Unknown schedule_id: {schedule_id!r}"}
+            if entry.get("status") != "ACTIVE":
+                return {
+                    "ok": False,
+                    "error": f"Schedule {schedule_id!r} is not ACTIVE ({entry.get('status')})",
+                }
+            if entry.get("last_status") == "RUNNING":
+                return {
+                    "ok": False,
+                    "error": f"Schedule {schedule_id!r} is already RUNNING",
+                }
+            if run_slot == "oneshot":
+                if int(entry.get("run_count") or 0) > 0 or entry.get("last_run_slot") == "oneshot":
+                    return {
+                        "ok": False,
+                        "error": f"One-shot schedule {schedule_id!r} already executed",
+                    }
+            elif entry.get("last_run_slot") == run_slot:
+                return {
+                    "ok": False,
+                    "error": f"Schedule {schedule_id!r} already ran in slot {run_slot}",
+                }
+
+            entry["prev_run_slot"] = entry.get("last_run_slot")
+            entry["last_status"] = "RUNNING"
+            entry["last_run_slot"] = run_slot
+            entry["last_run_at"] = started_at or utc_now_iso()
+            entry["running_pid"] = int(owner_pid) if owner_pid is not None else os.getpid()
+            if owner_token is not None:
+                entry["running_token"] = str(owner_token)
+            items[schedule_id] = entry
+            self._save(items)
+            return {"ok": True, "schedule": dict(entry)}
+
+    def rollback_running(
+        self,
+        schedule_id: str,
+        *,
+        prev_status: Optional[str] = None,
+        prev_run_slot: Optional[str] = None,
+        prev_run_at: Optional[str] = None,
+    ) -> dict[str, Any]:
+        with self._locked():
+            items = self._load()
+            entry = items.get(schedule_id)
+            if entry is None:
+                return {"ok": False, "error": f"Unknown schedule_id: {schedule_id!r}"}
+            if entry.get("last_status") == "RUNNING":
+                entry["last_status"] = prev_status
+                entry["last_run_slot"] = prev_run_slot
+                entry["last_run_at"] = prev_run_at
+                entry.pop("prev_run_slot", None)
+                entry.pop("running_pid", None)
+                entry.pop("running_token", None)
+                items[schedule_id] = entry
+                self._save(items)
+            return {"ok": True, "schedule": dict(entry)}
+
+    def recover_stale_running(
+        self,
+        *,
+        active_ids: Optional[AbstractSet[str]] = None,
+        live_tokens: Optional[AbstractSet[str]] = None,
+        only_owner_token: Optional[str] = None,
+        error: str = "Recovered stale RUNNING state from interrupted daemon",
+    ) -> list[str]:
+        recovered: list[str] = []
+        with self._locked():
+            items = self._load()
+            changed = False
+            cur_pid = os.getpid()
+            for sid, entry in items.items():
+                if entry.get("last_status") != "RUNNING":
+                    continue
+                if active_ids is not None and sid in active_ids:
+                    continue
+                entry_token = entry.get("running_token")
+                if only_owner_token is not None:
+                    if entry_token != only_owner_token:
+                        continue
+                else:
+                    if live_tokens is not None and isinstance(entry_token, str) and entry_token in live_tokens:
+                        continue
+                    entry_pid = entry.get("running_pid")
+                    if (
+                        isinstance(entry_pid, int)
+                        and not isinstance(entry_pid, bool)
+                        and entry_pid != cur_pid
+                        and self._pid_is_alive(entry_pid)
+                    ):
+                        continue
+
+                entry["last_status"] = "FAILED"
+                entry["last_error"] = error[:1000]
+                if "prev_run_slot" in entry:
+                    entry["last_run_slot"] = entry.pop("prev_run_slot")
+                else:
+                    entry["last_run_slot"] = None
+                entry.pop("running_pid", None)
+                entry.pop("running_token", None)
+                items[sid] = entry
+                recovered.append(sid)
+                changed = True
+            if changed:
+                self._save(items)
+        return recovered
+
+    def record_validation_failure(
+        self,
+        schedule_id: str,
+        *,
+        error: str,
+        finished_at: Optional[str] = None,
+    ) -> dict[str, Any]:
+        with self._locked():
+            items = self._load()
+            entry = items.get(schedule_id)
+            if entry is None:
+                return {"ok": False, "error": f"Unknown schedule_id: {schedule_id!r}"}
+            entry["run_count"] = int(entry.get("run_count") or 0)
+            entry["last_run_at"] = finished_at or utc_now_iso()
+            entry["last_status"] = "FAILED"
+            entry["last_error"] = error[:1000]
+            items[schedule_id] = entry
+            self._save(items)
+            return {"ok": True, "schedule": dict(entry)}
+
+    def record_execution(
+        self,
+        schedule_id: str,
+        *,
+        status: str,
+        run_slot: Optional[str],
+        finished_at: Optional[str] = None,
+        error: Optional[str] = None,
+        output: Optional[str] = None,
+        evidence_id: Optional[str] = None,
+        complete_oneshot: bool = False,
+        increment_run_count: bool = True,
+        restore_prev_slot: bool = False,
+    ) -> dict[str, Any]:
+        with self._locked():
+            items = self._load()
+            entry = items.get(schedule_id)
+            if entry is None:
+                return {"ok": False, "error": f"Unknown schedule_id: {schedule_id!r}"}
+            base_count = int(entry.get("run_count") or 0)
+            entry["run_count"] = base_count + 1 if increment_run_count else base_count
+            entry["last_run_at"] = finished_at or utc_now_iso()
+            if restore_prev_slot:
+                entry["last_run_slot"] = entry.pop("prev_run_slot", None)
+            else:
+                entry.pop("prev_run_slot", None)
+                if run_slot is not None:
+                    entry["last_run_slot"] = run_slot
+            entry.pop("running_pid", None)
+            entry.pop("running_token", None)
+            entry["last_status"] = status
+            entry["last_error"] = error[:1000] if isinstance(error, str) else error
+            entry["last_output"] = output[:4000] if isinstance(output, str) else output
+            entry["last_evidence_id"] = evidence_id
+            if complete_oneshot and entry.get("status") == "ACTIVE":
+                entry["status"] = "COMPLETED"
+            items[schedule_id] = entry
+            self._save(items)
+            return {"ok": True, "schedule": dict(entry)}
 
 
 class ArtifactStore:
     """Persistent artifact writer storing SHA-256 digested reports in state_dir/artifacts."""
 
-    _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
+    _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\Z")
 
     def __init__(self, state_dir: Union[str, os.PathLike[str]]) -> None:
         self.root = Path(state_dir).resolve() / "artifacts"
         self.root.mkdir(parents=True, exist_ok=True)
+        self._meta_dir = self.root / ".meta"
+        self._lock_path = self.root / ".artifacts.lock"
+        self._lock = threading.RLock()
+        self._file_lock_depth = 0
 
-    def save(self, name: str, content: str, *, summary: str = "") -> dict[str, Any]:
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        with self._lock:
+            if self._file_lock_depth == 0:
+                self.root.mkdir(parents=True, exist_ok=True)
+                fh = open(self._lock_path, "a+", encoding="utf-8")
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                    self._file_lock_depth += 1
+                    yield
+                finally:
+                    self._file_lock_depth = max(0, self._file_lock_depth - 1)
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        fh.close()
+            else:
+                self._file_lock_depth += 1
+                try:
+                    yield
+                finally:
+                    self._file_lock_depth = max(0, self._file_lock_depth - 1)
+
+    def _resolve_artifact_path(self, name: str) -> tuple[str, Path]:
+        if not isinstance(name, str):
+            raise ValueError(f"Invalid artifact filename: {name!r}")
+        if (
+            "\x00" in name
+            or "\n" in name
+            or "\r" in name
+            or "/" in name
+            or "\\" in name
+            or ".." in name
+        ):
+            raise ValueError(f"Invalid artifact filename: {name!r}")
         clean = name.strip()
         if not self._SAFE_NAME_RE.match(clean) or ".." in clean:
             raise ValueError(f"Invalid artifact filename: {name!r}")
-        dest = (self.root / clean).resolve()
-        if self.root not in dest.parents:
+        candidate = self.root / clean
+        if candidate.is_symlink():
+            raise ValueError(f"Symlink artifact path not allowed: {name!r}")
+        dest = candidate.resolve()
+        if dest.parent != self.root or self.root not in dest.parents:
             raise ValueError("Artifact path escaped artifact root")
+        return clean, dest
+
+    def _meta_path(self, clean: str) -> Path:
+        return self._meta_dir / f"{clean}.json"
+
+    def _load_meta(self, clean: str) -> dict[str, Any]:
+        mp = self._meta_path(clean)
+        if not mp.is_file():
+            return {}
+        try:
+            data = json.loads(mp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _save_meta(self, clean: str, meta: Mapping[str, Any]) -> None:
+        self._meta_dir.mkdir(parents=True, exist_ok=True)
+        mp = self._meta_path(clean)
+        fd, tmp = tempfile.mkstemp(prefix=".meta_", dir=str(self._meta_dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(dict(meta), fh, indent=2, ensure_ascii=False)
+            os.replace(tmp, mp)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _mtime_iso(path: Path) -> str:
+        return datetime.fromtimestamp(
+            path.stat().st_mtime, tz=timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def save(self, name: str, content: str, *, summary: str = "") -> dict[str, Any]:
+        clean, dest = self._resolve_artifact_path(name)
         data = content.encode("utf-8")
-        dest.write_bytes(data)
         sha = hashlib.sha256(data).hexdigest()
+        clean_summary = summary.strip() if isinstance(summary, str) else str(summary or "").strip()
+        saved_at = utc_now_iso()
+        meta = {
+            "name": clean,
+            "bytes": len(data),
+            "sha256": sha,
+            "summary": clean_summary,
+            "saved_at": saved_at,
+        }
+        with self._locked():
+            self.root.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".art_", dir=str(self.root))
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                os.replace(tmp, dest)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            self._save_meta(clean, meta)
         return {
             "ok": True,
             "name": clean,
             "path": str(dest),
             "bytes": len(data),
             "sha256": sha,
-            "summary": summary.strip(),
-            "saved_at": utc_now_iso(),
+            "summary": clean_summary,
+            "saved_at": saved_at,
+        }
+
+    def read(self, name: str) -> dict[str, Any]:
+        clean, dest = self._resolve_artifact_path(name)
+        with self._locked():
+            if not dest.is_file():
+                raise FileNotFoundError(f"Artifact not found: {clean!r}")
+            data = dest.read_bytes()
+            sha = hashlib.sha256(data).hexdigest()
+            meta = self._load_meta(clean)
+            if meta.get("sha256") == sha:
+                summary = str(meta.get("summary") or "")
+                saved_at = str(meta.get("saved_at") or self._mtime_iso(dest))
+            else:
+                summary = ""
+                saved_at = self._mtime_iso(dest)
+        return {
+            "ok": True,
+            "name": clean,
+            "path": str(dest),
+            "content": data.decode("utf-8", errors="replace"),
+            "bytes": len(data),
+            "sha256": sha,
+            "summary": summary,
+            "saved_at": saved_at,
         }
 
     def list_artifacts(self) -> dict[str, Any]:
-        files = sorted(p for p in self.root.iterdir() if p.is_file())
-        out = [
-            {
-                "name": p.name,
-                "path": str(p),
-                "bytes": p.stat().st_size,
-            }
-            for p in files
-        ]
+        with self._locked():
+            files = sorted(
+                p
+                for p in self.root.iterdir()
+                if p.is_file() and not p.name.startswith(".") and not p.is_symlink()
+            )
+            out: list[dict[str, Any]] = []
+            for p in files:
+                data = p.read_bytes()
+                sha = hashlib.sha256(data).hexdigest()
+                meta = self._load_meta(p.name)
+                if meta.get("sha256") == sha:
+                    summary = str(meta.get("summary") or "")
+                    saved_at = str(meta.get("saved_at") or self._mtime_iso(p))
+                else:
+                    summary = ""
+                    saved_at = self._mtime_iso(p)
+                out.append(
+                    {
+                        "name": p.name,
+                        "path": str(p),
+                        "bytes": len(data),
+                        "sha256": sha,
+                        "summary": summary,
+                        "saved_at": saved_at,
+                    }
+                )
         return {"ok": True, "count": len(out), "artifacts": out}

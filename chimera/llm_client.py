@@ -16,15 +16,18 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+import http.client
 import json
 import math
 import os
 from pathlib import Path
+import socket
+import threading
 import time
 from typing import Any, Callable, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPHandler, HTTPSHandler, Request, build_opener
 
 from chimera.layer7_resilience import classify_error
 
@@ -308,11 +311,17 @@ class LiveLLMClient:
         api_key: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
         openjarvis_dir: Optional[Path] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> None:
         self.config = config or LLMProviderConfig()
         self._explicit_key = api_key
         self._env = env
         self._openjarvis_dir = openjarvis_dir
+        self._cancel_event: threading.Event = cancel_event if cancel_event is not None else threading.Event()
+        self._conn_lock = threading.Lock()
+        self._active_conns: set[Any] = set()
+        self._active_resps: set[Any] = set()
+        self._opener = self._build_cancelable_opener()
 
         detection = detect_available_providers(
             env=self._env, openjarvis_dir=self._openjarvis_dir
@@ -761,6 +770,134 @@ class LiveLLMClient:
             body["tool_choice"] = "auto"
         return url, headers, body
 
+    def _build_cancelable_opener(self) -> Any:
+        cancel_event = self._cancel_event
+        conn_lock = self._conn_lock
+        active_conns = self._active_conns
+
+        class _CancelHTTPHandler(HTTPHandler):
+            def http_open(self, req: Request) -> Any:
+                created: list[Any] = []
+
+                class _TrackedHTTPConn(http.client.HTTPConnection):
+                    def __init__(self, *args: Any, **kwargs: Any) -> None:
+                        super().__init__(*args, **kwargs)
+                        created.append(self)
+
+                    def connect(self) -> None:
+                        with conn_lock:
+                            active_conns.add(self)
+                        if cancel_event.is_set():
+                            raise OSError("LLM request cancelled")
+                        try:
+                            super().connect()
+                        except BaseException:
+                            self.close()
+                            raise
+                        if cancel_event.is_set():
+                            self.close()
+                            raise OSError("LLM request cancelled")
+
+                    def close(self) -> None:
+                        try:
+                            super().close()
+                        finally:
+                            with conn_lock:
+                                active_conns.discard(self)
+
+                try:
+                    return self.do_open(_TrackedHTTPConn, req)
+                finally:
+                    if created:
+                        with conn_lock:
+                            for conn in created:
+                                active_conns.discard(conn)
+
+        class _CancelHTTPSHandler(HTTPSHandler):
+            def https_open(self, req: Request) -> Any:
+                created: list[Any] = []
+
+                class _TrackedHTTPSConn(http.client.HTTPSConnection):
+                    def __init__(self, *args: Any, **kwargs: Any) -> None:
+                        super().__init__(*args, **kwargs)
+                        created.append(self)
+
+                    def connect(self) -> None:
+                        with conn_lock:
+                            active_conns.add(self)
+                        if cancel_event.is_set():
+                            raise OSError("LLM request cancelled")
+                        try:
+                            http.client.HTTPConnection.connect(self)
+                            if cancel_event.is_set():
+                                self.close()
+                                raise OSError("LLM request cancelled")
+                            server_hostname = (
+                                self._tunnel_host if self._tunnel_host else self.host
+                            )
+                            ssl_sock = self._context.wrap_socket(
+                                self.sock,
+                                server_hostname=server_hostname,
+                                do_handshake_on_connect=False,
+                            )
+                            self.sock = ssl_sock
+                            if cancel_event.is_set():
+                                self.close()
+                                raise OSError("LLM request cancelled")
+                            ssl_sock.do_handshake()
+                        except BaseException:
+                            self.close()
+                            raise
+                        if cancel_event.is_set():
+                            self.close()
+                            raise OSError("LLM request cancelled")
+
+                    def close(self) -> None:
+                        try:
+                            super().close()
+                        finally:
+                            with conn_lock:
+                                active_conns.discard(self)
+
+                try:
+                    return self.do_open(_TrackedHTTPSConn, req, context=self._context)
+                finally:
+                    if created:
+                        with conn_lock:
+                            for conn in created:
+                                active_conns.discard(conn)
+
+        return build_opener(_CancelHTTPHandler(), _CancelHTTPSHandler())
+
+    def cancel(self) -> None:
+        """Immediately abort any in-flight HTTP request or retry backoff."""
+        self._cancel_event.set()
+        with self._conn_lock:
+            conns = list(self._active_conns)
+            resps = list(self._active_resps)
+        for conn in conns:
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                try:
+                    if isinstance(sock, socket.socket):
+                        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+                    else:
+                        sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        for resp in resps:
+            fp = getattr(resp, "fp", None)
+            raw = getattr(fp, "raw", None)
+            sock = getattr(raw, "_sock", None)
+            if sock is not None:
+                try:
+                    if isinstance(sock, socket.socket):
+                        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+                    else:
+                        sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
     def _send_json_request(
         self,
         url: str,
@@ -772,11 +909,27 @@ class LiveLLMClient:
 
         last_err: Optional[LLMProviderError] = None
         for attempt in range(self.config.max_retries + 1):
+            if self._cancel_event.is_set():
+                raise LLMProviderError(
+                    f"LLM request cancelled for provider '{self.provider}' ({use_model})",
+                    provider=self.provider,
+                    retryable=False,
+                )
             t0 = time.monotonic()
             req = Request(url, data=encoded, headers=headers, method="POST")
             try:
-                with urlopen(req, timeout=self.config.timeout_sec) as resp:
-                    raw = resp.read(MAX_LLM_RESPONSE_BYTES + 1)
+                with self._opener.open(req, timeout=self.config.timeout_sec) as resp:
+                    with self._conn_lock:
+                        self._active_resps.add(resp)
+                    try:
+                        if self._cancel_event.is_set():
+                            raise OSError("LLM request cancelled")
+                        raw = resp.read(MAX_LLM_RESPONSE_BYTES + 1)
+                        if self._cancel_event.is_set():
+                            raise OSError("LLM request cancelled")
+                    finally:
+                        with self._conn_lock:
+                            self._active_resps.discard(resp)
                     if len(raw) > MAX_LLM_RESPONSE_BYTES:
                         raise LLMProviderError(
                             f"LLM response exceeded {MAX_LLM_RESPONSE_BYTES} byte safety cap",
@@ -796,15 +949,45 @@ class LiveLLMClient:
                     )
             except HTTPError as exc:
                 err_body = ""
+                resp_fp = getattr(exc, "fp", None)
+                cancelled = self._cancel_event.is_set()
                 try:
-                    err_body = exc.read(1024).decode("utf-8", errors="replace")
-                except Exception:
-                    pass
+                    if not cancelled:
+                        if resp_fp is not None:
+                            with self._conn_lock:
+                                self._active_resps.add(resp_fp)
+                        try:
+                            if self._cancel_event.is_set():
+                                cancelled = True
+                            else:
+                                try:
+                                    err_body = exc.read(1024).decode(
+                                        "utf-8", errors="replace"
+                                    )
+                                except Exception:
+                                    pass
+                                if self._cancel_event.is_set():
+                                    cancelled = True
+                        finally:
+                            if resp_fp is not None:
+                                with self._conn_lock:
+                                    self._active_resps.discard(resp_fp)
                 finally:
                     try:
                         exc.close()
                     except Exception:
                         pass
+                    if resp_fp is not None and hasattr(resp_fp, "close"):
+                        try:
+                            resp_fp.close()
+                        except Exception:
+                            pass
+                if cancelled or self._cancel_event.is_set():
+                    raise LLMProviderError(
+                        f"LLM request cancelled for provider '{self.provider}' ({use_model})",
+                        provider=self.provider,
+                        retryable=False,
+                    ) from None
                 err_body = _redact_secret(err_body, self._api_key)
                 diag = classify_error(
                     err_body or str(exc),
@@ -818,12 +1001,37 @@ class LiveLLMClient:
                     status_code=exc.code,
                     retryable=retryable,
                 )
-                if retryable and attempt < self.config.max_retries:
+                if retryable and attempt < self.config.max_retries and not self._cancel_event.is_set():
                     delay = min(float(diag.get("backoff_sec", 0.25)), 1.0)
-                    time.sleep(delay)
+                    if self._cancel_event.wait(timeout=delay):
+                        raise LLMProviderError(
+                            f"LLM request cancelled for provider '{self.provider}' ({use_model})",
+                            provider=self.provider,
+                            retryable=False,
+                        ) from None
                     continue
                 raise last_err from None
-            except (URLError, TimeoutError, OSError) as exc:
+            except json.JSONDecodeError as exc:
+                raise LLMProviderError(
+                    f"Invalid JSON from provider '{self.provider}': {exc}",
+                    provider=self.provider,
+                    retryable=False,
+                ) from None
+            except (ValueError, AttributeError):
+                if self._cancel_event.is_set():
+                    raise LLMProviderError(
+                        f"LLM request cancelled for provider '{self.provider}' ({use_model})",
+                        provider=self.provider,
+                        retryable=False,
+                    ) from None
+                raise
+            except (URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+                if self._cancel_event.is_set():
+                    raise LLMProviderError(
+                        f"LLM request cancelled for provider '{self.provider}' ({use_model})",
+                        provider=self.provider,
+                        retryable=False,
+                    ) from None
                 msg = _redact_secret(str(exc), self._api_key)
                 diag = classify_error(msg, attempt=attempt)
                 retryable = bool(diag.get("retryable", False))
@@ -834,15 +1042,14 @@ class LiveLLMClient:
                 )
                 if retryable and attempt < self.config.max_retries:
                     delay = min(float(diag.get("backoff_sec", 0.25)), 1.0)
-                    time.sleep(delay)
+                    if self._cancel_event.wait(timeout=delay):
+                        raise LLMProviderError(
+                            f"LLM request cancelled for provider '{self.provider}' ({use_model})",
+                            provider=self.provider,
+                            retryable=False,
+                        ) from None
                     continue
                 raise last_err from None
-            except json.JSONDecodeError as exc:
-                raise LLMProviderError(
-                    f"Invalid JSON from provider '{self.provider}': {exc}",
-                    provider=self.provider,
-                    retryable=False,
-                ) from None
 
         assert last_err is not None
         raise last_err

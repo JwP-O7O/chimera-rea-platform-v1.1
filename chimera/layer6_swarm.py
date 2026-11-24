@@ -14,6 +14,8 @@ import math
 import os
 from pathlib import Path
 import re
+import signal
+import subprocess
 import sys
 import tempfile
 from typing import Any, Callable, Mapping, Optional, Sequence
@@ -1252,6 +1254,199 @@ class _WorkflowAgent:
         )
 
 
+_WORKFLOW_CHILD_PREAMBLE = """from __future__ import annotations
+
+
+def _synthesize_schema_value(schema, prompt: str, role: str):
+    from collections.abc import Mapping
+
+    if not isinstance(schema, Mapping):
+        return f"[{role}] {prompt}"
+    t = schema.get("type")
+    if t == "string":
+        return f"[{role}] {prompt}"
+    if t == "boolean":
+        return True
+    if t == "integer":
+        return 1
+    if t == "number":
+        return 1.0
+    if t == "array":
+        return [prompt]
+    if t == "object":
+        props = schema.get("properties")
+        if isinstance(props, Mapping):
+            return {
+                str(k): _synthesize_schema_value(
+                    v if isinstance(v, Mapping) else None, prompt, role
+                )
+                for k, v in props.items()
+            }
+        return {"role": role, "prompt": prompt}
+    return f"[{role}] {prompt}"
+
+
+class _WorkflowAgent:
+    def __init__(self, on_execute, prompt: str, schema, role: str) -> None:
+        self._on_execute = on_execute
+        self._prompt = prompt
+        self._schema = schema
+        self._role = role
+        self._executed = False
+        self._cached = None
+
+    async def _run(self):
+        if not self._executed:
+            self._cached = self._on_execute(self._prompt, self._schema, self._role)
+            self._executed = True
+        return self._cached
+
+    def __await__(self):
+        return self._run().__await__()
+
+    def __call__(self, prompt=None, schema=None):
+        return _WorkflowAgent(
+            self._on_execute,
+            prompt if prompt is not None else self._prompt,
+            schema if schema is not None else self._schema,
+            self._role,
+        )
+
+
+def _init_workflow_env():
+    import asyncio
+    import inspect
+    import json
+    from pathlib import Path
+
+    input_path = Path(__file__).resolve().parent / "input.json"
+    cfg = json.loads(input_path.read_text(encoding="utf-8"))
+    wf_args = dict(cfg.get("args") or {})
+    description = str(cfg.get("description") or "")
+    workspaces = list(cfg.get("workspaces") or [])
+    eff_timeout = float(cfg["timeout_sec"])
+
+    state = {"phases": [], "logs": [], "agents_run": 0}
+
+    def _phase(name: str) -> None:
+        state["phases"].append(str(name))
+
+    def _log(*items) -> None:
+        state["logs"].append(" ".join(str(x) for x in items))
+
+    def _execute_agent(prompt: str, schema, role: str):
+        state["agents_run"] += 1
+        return _synthesize_schema_value(schema, prompt, role)
+
+    def _agent(
+        prompt=None,
+        schema=None,
+        *,
+        role=None,
+        type_name: str = "self",
+        workspace: str = "inherit",
+        model=None,
+    ) -> _WorkflowAgent:
+        return _WorkflowAgent(
+            _execute_agent,
+            str(prompt or description or "workflow step"),
+            schema,
+            str(role or type_name or "worker"),
+        )
+
+    async def _invoke_item(fn, item):
+        res = fn(item)
+        if inspect.isawaitable(res):
+            return await res
+        return res
+
+    async def _parallel(items, fn):
+        return list(await asyncio.gather(*(_invoke_item(fn, it) for it in items)))
+
+    async def _pipeline(items, fn):
+        out = []
+        for it in items:
+            out.append(await _invoke_item(fn, it))
+        return out
+
+    return (
+        wf_args,
+        workspaces,
+        "chimera-workflow",
+        0,
+        _phase,
+        _log,
+        _agent,
+        _parallel,
+        _pipeline,
+        eff_timeout,
+        state,
+    )
+
+
+(
+    args,
+    WORKSPACES,
+    CONVERSATION_ID,
+    STEP_INDEX,
+    phase,
+    log,
+    agent,
+    parallel,
+    pipeline,
+    _wf_timeout,
+    _wf_state,
+) = _init_workflow_env()
+"""
+
+_WORKFLOW_CHILD_EPILOGUE = """
+
+def _main() -> int:
+    import asyncio
+    import contextlib
+    import io
+    import json
+    from pathlib import Path
+
+    base_dir = Path(__file__).resolve().parent
+    stdout_buf = io.StringIO()
+
+    async def _runner():
+        return await asyncio.wait_for(__chimera_workflow__(), timeout=_wf_timeout)
+
+    try:
+        with contextlib.redirect_stdout(stdout_buf):
+            asyncio.run(_runner())
+    except Exception as exc:
+        err_payload = {
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+        }
+        (base_dir / "error.json").write_text(
+            json.dumps(err_payload, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        return 1
+
+    res_payload = {
+        "success": True,
+        "phases": _wf_state["phases"],
+        "logs": _wf_state["logs"],
+        "agents_run": _wf_state["agents_run"],
+        "output": stdout_buf.getvalue(),
+    }
+    (base_dir / "result.json").write_text(
+        json.dumps(res_payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
+"""
+
+
 class WorkflowRunner:
     """Executes Python async workflow scripts with top-level `await` and Swarm primitives."""
 
@@ -1297,91 +1492,115 @@ class WorkflowRunner:
         )
         wrapper_mod = ast.Module(body=[async_fn], type_ignores=[])
         ast.fix_missing_locations(wrapper_mod)
-        compiled = compile(wrapper_mod, filename="<chimera_workflow>", mode="exec")
+        compile(wrapper_mod, filename="<chimera_workflow>", mode="exec")
+        unparsed_fn = ast.unparse(wrapper_mod)
 
-        phases: list[str] = []
-        logs: list[str] = []
-        agents_run = 0
-
-        def _phase(name: str) -> None:
-            phases.append(str(name))
-
-        def _log(*items: Any) -> None:
-            logs.append(" ".join(str(x) for x in items))
-
-        def _execute_agent(
-            prompt: str, schema: Optional[Mapping[str, Any]], role: str
-        ) -> Any:
-            nonlocal agents_run
-            agents_run += 1
-            return _synthesize_schema_value(schema, prompt, role)
-
-        def _agent(
-            prompt: Optional[str] = None,
-            schema: Optional[Mapping[str, Any]] = None,
-            *,
-            role: Optional[str] = None,
-            type_name: str = "self",
-            workspace: str = "inherit",
-            model: Optional[str] = None,
-        ) -> _WorkflowAgent:
-            return _WorkflowAgent(
-                _execute_agent,
-                str(prompt or description or "workflow step"),
-                schema,
-                str(role or type_name or "worker"),
-            )
-
-        async def _invoke_item(fn: Callable[[Any], Any], item: Any) -> Any:
-            res = fn(item)
-            if inspect.isawaitable(res):
-                return await res
-            return res
-
-        async def _parallel(
-            items: Sequence[Any], fn: Callable[[Any], Any]
-        ) -> list[Any]:
-            return list(await asyncio.gather(*(_invoke_item(fn, it) for it in items)))
-
-        async def _pipeline(
-            items: Sequence[Any], fn: Callable[[Any], Any]
-        ) -> list[Any]:
-            out: list[Any] = []
-            for it in items:
-                out.append(await _invoke_item(fn, it))
-            return out
-
-        env_ns: dict[str, Any] = {
-            "__name__": "__chimera_workflow__",
+        input_payload = {
             "args": dict(args or {}),
-            "phase": _phase,
-            "log": _log,
-            "agent": _agent,
-            "parallel": _parallel,
-            "pipeline": _pipeline,
-            "WORKSPACES": [str(PROJECT_ROOT)],
-            "CONVERSATION_ID": "chimera-workflow",
-            "STEP_INDEX": 0,
+            "description": str(description),
+            "workspaces": [str(PROJECT_ROOT)],
+            "timeout_sec": eff_timeout,
         }
-        exec(compiled, env_ns, env_ns)
 
-        stdout_buf = io.StringIO()
-
-        async def _runner() -> Any:
-            return await asyncio.wait_for(
-                env_ns["__chimera_workflow__"](), timeout=eff_timeout
+        with tempfile.TemporaryDirectory(prefix="chimera_wf_") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            (tmp_path / "input.json").write_text(
+                json.dumps(input_payload, ensure_ascii=False, allow_nan=False),
+                encoding="utf-8",
             )
+            runner_py = tmp_path / "workflow_exec.py"
+            runner_py.write_text(
+                _WORKFLOW_CHILD_PREAMBLE + "\n" + unparsed_fn + _WORKFLOW_CHILD_EPILOGUE,
+                encoding="utf-8",
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-I", str(runner_py)],
+                cwd=str(tmp_path),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                start_new_session=True,
+            )
+            stdout_text = ""
+            stderr_text = ""
+            try:
+                stdout_text, stderr_text = proc.communicate(timeout=eff_timeout)
+            except subprocess.TimeoutExpired as exc:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                try:
+                    proc.communicate(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+                raise TimeoutError(
+                    f"Workflow exceeded timeout_sec={eff_timeout}"
+                ) from exc
+            finally:
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None and not pipe.closed:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
 
-        with contextlib.redirect_stdout(stdout_buf):
-            asyncio.run(_runner())
+            error_path = tmp_path / "error.json"
+            if error_path.is_file():
+                err_data = json.loads(error_path.read_text(encoding="utf-8"))
+                err_type = str(err_data.get("error_type") or "RuntimeError")
+                err_msg = str(err_data.get("error") or "Workflow failed")
+                if err_type == "TimeoutError":
+                    raise TimeoutError(err_msg)
+                if err_type == "ValueError":
+                    raise ValueError(err_msg)
+                if err_type == "SyntaxError":
+                    raise SyntaxError(err_msg)
+                raise RuntimeError(f"{err_type}: {err_msg}")
 
-        return {
-            "success": True,
-            "phases": phases,
-            "logs": logs,
-            "agents_run": agents_run,
-            "output": stdout_buf.getvalue(),
-        }
+            if proc.returncode != 0:
+                detail = stderr_text.strip() or stdout_text.strip()
+                raise RuntimeError(
+                    detail or f"Workflow exited with code {proc.returncode}"
+                )
+
+            result_path = tmp_path / "result.json"
+            if not result_path.is_file():
+                raise RuntimeError("Workflow completed without producing result.json")
+            res = json.loads(result_path.read_text(encoding="utf-8"))
+            return {
+                "success": bool(res.get("success", True)),
+                "phases": list(res.get("phases") or []),
+                "logs": list(res.get("logs") or []),
+                "agents_run": int(res.get("agents_run") or 0),
+                "output": str(res.get("output") or ""),
+            }
 
 
 def _sha256_file_bytes(path: Path) -> str:

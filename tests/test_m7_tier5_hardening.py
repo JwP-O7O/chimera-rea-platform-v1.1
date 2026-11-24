@@ -1155,6 +1155,70 @@ class TestM7Tier5Hardening(unittest.TestCase):
             tr.close()
             client.close()
 
+    def test_workflow_runner_edge_cases_and_grandchild_timeout_cleanup(self) -> None:
+        wf = WorkflowRunner()
+
+        # 1. Synchronous timeout and async timeout
+        with self.assertRaises(TimeoutError):
+            wf.run("import time\ntime.sleep(1.0)\n", timeout_sec=0.25)
+        with self.assertRaises(TimeoutError):
+            wf.run("import asyncio\nawait asyncio.sleep(1.0)\n", timeout_sec=0.25)
+
+        # 2. sys.exit(0) without result.json and sys.exit(2)
+        with self.assertRaises(RuntimeError) as ctx_exit0:
+            wf.run("import sys\nsys.exit(0)\n")
+        self.assertIn("result.json", str(ctx_exit0.exception))
+
+        with self.assertRaises(RuntimeError) as ctx_exit2:
+            wf.run("import sys\nsys.exit(2)\n")
+        self.assertIn("2", str(ctx_exit2.exception))
+
+        # 3. Async generator yield raises RuntimeError wrapping TypeError
+        with self.assertRaises(RuntimeError) as ctx_yield:
+            wf.run("yield 1\n")
+        self.assertIn("TypeError", str(ctx_yield.exception))
+        self.assertIn("async_generator", str(ctx_yield.exception))
+
+        # 4. Malformed result.json raises json.JSONDecodeError
+        with self.assertRaises(json.JSONDecodeError):
+            wf.run(
+                "import sys\n"
+                "from pathlib import Path\n"
+                "Path('result.json').write_text('{bad_json', encoding='utf-8')\n"
+                "sys.exit(0)\n"
+            )
+
+        # 5. Grandchild process cleanup on TimeoutError (zero leaked PIDs)
+        pid_file = self.tmp_dir / "orphan_pid.txt"
+        script = (
+            "import subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            f"Path({repr(str(pid_file))}).write_text(str(child.pid), encoding='utf-8')\n"
+            "time.sleep(10)\n"
+        )
+        with self.assertRaises(TimeoutError):
+            wf.run(script, timeout_sec=0.4)
+
+        self.assertTrue(pid_file.is_file(), "Grandchild PID file was not written before timeout")
+        orphan_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        # Poll briefly in case SIGKILL reaping takes a few ms
+        alive = True
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(orphan_pid, 0)
+                time.sleep(0.03)
+            except ProcessLookupError:
+                alive = False
+                break
+        if alive:
+            try:
+                os.kill(orphan_pid, 9)
+            except OSError:
+                pass
+        self.assertFalse(alive, f"WorkflowRunner leaked grandchild PID {orphan_pid}")
+
 
 if __name__ == "__main__":
     unittest.main()

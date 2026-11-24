@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -14,7 +15,7 @@ from typing import Any, Mapping, Optional, Sequence
 from chimera import __version__
 from chimera.agent_loop import AGENT_TOOL_SCHEMAS, AutonomousAgentLoop
 from chimera.capability_router import CapabilityRouter, VALID_ROUTE_MODES
-from chimera.gates import QualityGateController
+from chimera.gates import QualityGateController, get_current_rss_mb
 from chimera.layer1_ingress import IngressGateway, TastemakerTextSanitizer
 from chimera.layer2_context import (
     FrozenPrefixBuilder,
@@ -64,6 +65,8 @@ from chimera.llm_client import (
 )
 from chimera.persona import build_capabilities_manifest
 from chimera.runtime import ChimeraHarness
+from chimera.scheduler import DaemonRunner
+from chimera.web_server import ChimeraWebServer
 from chimera.schemas import (
     validate_ipc_message,
     validate_json_schema,
@@ -1665,6 +1668,221 @@ def _handle_chat(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     return 0, {"_plain_emitted": True, "turns_completed": turns_completed}
 
 
+def _handle_daemon(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    poll_interval = float(args.poll_interval)
+    if not math.isfinite(poll_interval) or poll_interval <= 0.0:
+        raise _CLIValidationError(f"--poll-interval must be > 0, got {args.poll_interval!r}")
+
+    max_workers = int(args.max_workers)
+    if max_workers < 1 or max_workers > 4:
+        raise _CLIValidationError(
+            f"--max-workers must be in 1..4 (Termux cap), got {args.max_workers!r}"
+        )
+
+    max_rss_mb = float(args.max_rss_mb)
+    if not math.isfinite(max_rss_mb) or max_rss_mb <= 0.0 or max_rss_mb > 250.0:
+        raise _CLIValidationError(
+            f"--max-rss-mb must be in (0, 250] (Termux cap), got {args.max_rss_mb!r}"
+        )
+
+    max_ticks = args.max_ticks
+    if max_ticks is not None and int(max_ticks) < 1:
+        raise _CLIValidationError(f"--max-ticks must be >= 1, got {max_ticks!r}")
+
+    max_turns = int(args.max_turns)
+    if max_turns < 1 or max_turns > 30:
+        raise _CLIValidationError(f"--max-turns must be in 1..30, got {max_turns!r}")
+
+    llm_timeout = float(args.llm_timeout)
+    if not math.isfinite(llm_timeout) or llm_timeout <= 0.0:
+        raise _CLIValidationError(f"--llm-timeout must be > 0, got {args.llm_timeout!r}")
+
+    max_tokens = int(args.max_tokens)
+    if max_tokens < 1 or max_tokens > 32768:
+        raise _CLIValidationError(f"--max-tokens must be in 1..32768, got {max_tokens!r}")
+
+    if args.schedules_file and Path(args.schedules_file).is_dir():
+        raise _CLIValidationError(
+            f"--schedules-file points to a directory, expected file path: {args.schedules_file}"
+        )
+    if args.workspace and Path(args.workspace).exists() and not Path(args.workspace).is_dir():
+        raise _CLIValidationError(
+            f"--workspace is not a directory: {args.workspace}"
+        )
+
+    max_rss_int = max(1, min(250, math.ceil(max_rss_mb)))
+    ok_cfg, reasons = QualityGateController(
+        max_workers=max_workers,
+        max_rss_mb=max_rss_int,
+        is_termux=True,
+    ).validate_termux_deployment_config()
+    if not ok_cfg:
+        raise _CLIValidationError("; ".join(reasons))
+
+    live_rss_mb = get_current_rss_mb()
+    if live_rss_mb > max_rss_mb:
+        raise _CLIValidationError(
+            f"Live process RSS ({live_rss_mb:.2f} MB) exceeds --max-rss-mb budget ({max_rss_mb} MB)"
+        )
+
+    state_dir = _resolve_state_dir(args)
+    managed_dir = _resolve_managed_dir(args, state_dir)
+    json_mode = bool(getattr(args, "json", False))
+
+    runner = DaemonRunner(
+        state_dir,
+        managed_dir,
+        schedules_file=args.schedules_file,
+        workspace=args.workspace,
+        poll_interval=poll_interval,
+        max_workers=max_workers,
+        max_rss_mb=max_rss_mb,
+        max_turns=max_turns,
+        provider=args.provider,
+        model=args.model,
+        base_url=args.base_url,
+        llm_timeout=llm_timeout,
+        max_tokens=max_tokens,
+        route_mode=args.route_mode,
+        use_native_tools=not bool(args.no_native_tools),
+    )
+
+    def _emit_started(active_runner: DaemonRunner) -> None:
+        if not json_mode:
+            sys.stdout.write(
+                f"Chimera scheduler daemon started (schedules={active_runner.registry.path}, "
+                f"max_workers={active_runner.max_workers}, max_rss_mb={active_runner.max_rss_mb})\n"
+            )
+            sys.stdout.flush()
+
+    summary = runner.run(
+        once=bool(args.once),
+        max_ticks=max_ticks,
+        on_started=_emit_started,
+    )
+
+    if not json_mode:
+        sys.stdout.write(
+            f"Chimera scheduler daemon stopped (ticks={summary['ticks']}, "
+            f"dispatched={summary['dispatched']}, completed={summary['completed']}, "
+            f"failed={summary['failed']})\n"
+        )
+        sys.stdout.flush()
+        return 0, {"_plain_emitted": True, **summary}
+    return 0, summary
+
+
+def _handle_serve(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    host = str(args.host or "").strip()
+    if not host:
+        raise _CLIValidationError(f"--host must be non-empty, got {args.host!r}")
+
+    port = int(args.port)
+    if port < 0 or port > 65535:
+        raise _CLIValidationError(f"--port must be in 0..65535, got {args.port!r}")
+
+    max_workers = int(args.max_workers)
+    if max_workers < 1 or max_workers > 4:
+        raise _CLIValidationError(
+            f"--max-workers must be in 1..4 (Termux cap), got {args.max_workers!r}"
+        )
+
+    max_rss_mb = float(args.max_rss_mb)
+    if not math.isfinite(max_rss_mb) or max_rss_mb <= 0.0 or max_rss_mb > 250.0:
+        raise _CLIValidationError(
+            f"--max-rss-mb must be in (0, 250] (Termux cap), got {args.max_rss_mb!r}"
+        )
+
+    max_turns = int(args.max_turns)
+    if max_turns < 1 or max_turns > 30:
+        raise _CLIValidationError(f"--max-turns must be in 1..30, got {max_turns!r}")
+
+    llm_timeout = float(args.llm_timeout)
+    if not math.isfinite(llm_timeout) or llm_timeout <= 0.0:
+        raise _CLIValidationError(f"--llm-timeout must be > 0, got {args.llm_timeout!r}")
+
+    max_tokens = int(args.max_tokens)
+    if max_tokens < 1 or max_tokens > 32768:
+        raise _CLIValidationError(f"--max-tokens must be in 1..32768, got {max_tokens!r}")
+
+    if args.workspace and Path(args.workspace).exists() and not Path(args.workspace).is_dir():
+        raise _CLIValidationError(
+            f"--workspace is not a directory: {args.workspace}"
+        )
+
+    max_rss_int = max(1, min(250, math.ceil(max_rss_mb)))
+    ok_cfg, reasons = QualityGateController(
+        max_workers=max_workers,
+        max_rss_mb=max_rss_int,
+        is_termux=True,
+    ).validate_termux_deployment_config()
+    if not ok_cfg:
+        raise _CLIValidationError("; ".join(reasons))
+
+    live_rss_mb = get_current_rss_mb()
+    if live_rss_mb > max_rss_mb:
+        raise _CLIValidationError(
+            f"Live process RSS ({live_rss_mb:.2f} MB) exceeds --max-rss-mb budget ({max_rss_mb} MB)"
+        )
+
+    state_dir = _resolve_state_dir(args)
+    managed_dir = _resolve_managed_dir(args, state_dir)
+    json_mode = bool(getattr(args, "json", False))
+
+    server = ChimeraWebServer(
+        state_dir,
+        managed_dir,
+        host=host,
+        port=port,
+        workspace=args.workspace,
+        provider=args.provider,
+        model=args.model,
+        base_url=args.base_url,
+        route_mode=args.route_mode,
+        max_turns=max_turns,
+        llm_timeout=llm_timeout,
+        max_tokens=max_tokens,
+        use_native_tools=not bool(args.no_native_tools),
+        max_workers=max_workers,
+        max_rss_mb=max_rss_mb,
+    )
+
+    def _emit_started(active_server: ChimeraWebServer) -> None:
+        if json_mode:
+            banner = {
+                "ok": True,
+                "event": "started",
+                "url": f"{active_server.base_url}/",
+                "host": active_server.host,
+                "port": active_server.port,
+                "provider": active_server.provider,
+                "model": active_server.model,
+                "route_mode": active_server.route_mode,
+                "max_workers": active_server.session.max_workers,
+                "max_rss_mb": active_server.session.max_rss_mb,
+            }
+            sys.stdout.write(
+                json.dumps(banner, ensure_ascii=False, allow_nan=False) + "\n"
+            )
+            sys.stdout.flush()
+        else:
+            sys.stdout.write(
+                f"Chimera Mobile Web UI listening on {active_server.base_url}/ "
+                f"(provider={active_server.provider}, model={active_server.model}, "
+                f"route_mode={active_server.route_mode}, max_workers={active_server.session.max_workers}, "
+                f"max_rss_mb={active_server.session.max_rss_mb})\n"
+            )
+            sys.stdout.flush()
+
+    summary = server.serve_forever(on_started=_emit_started)
+
+    if not json_mode:
+        sys.stdout.write("Chimera Mobile Web UI stopped.\n")
+        sys.stdout.flush()
+        return 0, {"_plain_emitted": True, **summary}
+    return 0, summary
+
+
 def build_parser(json_hint: Optional[bool] = None) -> _ChimeraArgParser:
     shared = _ChimeraArgParser(add_help=False, json_hint=json_hint)
     shared.add_argument(
@@ -2053,6 +2271,40 @@ def build_parser(json_hint: Optional[bool] = None) -> _ChimeraArgParser:
     p_e2e = sub.add_parser("e2e-verify", parents=[shared])
     p_e2e.add_argument("--target-binary", default=None)
 
+    # daemon (background cron / one-shot scheduler)
+    p_daemon = sub.add_parser("daemon", parents=[shared])
+    p_daemon.add_argument("--schedules-file", default=None)
+    p_daemon.add_argument("--workspace", default=None)
+    p_daemon.add_argument("--poll-interval", type=float, default=5.0)
+    p_daemon.add_argument("--max-workers", type=int, default=4)
+    p_daemon.add_argument("--max-rss-mb", type=float, default=250.0)
+    p_daemon.add_argument("--once", action="store_true", default=False)
+    p_daemon.add_argument("--max-ticks", type=int, default=None)
+    p_daemon.add_argument("--max-turns", type=int, default=10)
+    p_daemon.add_argument("--provider", default=None, choices=SUPPORTED_PROVIDERS)
+    p_daemon.add_argument("--model", default=None)
+    p_daemon.add_argument("--base-url", default=None)
+    p_daemon.add_argument("--llm-timeout", type=float, default=60.0)
+    p_daemon.add_argument("--max-tokens", type=int, default=2048)
+    p_daemon.add_argument("--route-mode", default="heuristic", choices=VALID_ROUTE_MODES)
+    p_daemon.add_argument("--no-native-tools", action="store_true", default=False)
+
+    # serve (standalone mobile web UI & HTTP/SSE server)
+    p_serve = sub.add_parser("serve", parents=[shared])
+    p_serve.add_argument("--host", default="127.0.0.1")
+    p_serve.add_argument("--port", type=int, default=8765)
+    p_serve.add_argument("--workspace", default=None)
+    p_serve.add_argument("--provider", default="auto", choices=SUPPORTED_PROVIDERS)
+    p_serve.add_argument("--model", default=None)
+    p_serve.add_argument("--base-url", default=None)
+    p_serve.add_argument("--route-mode", default="heuristic", choices=VALID_ROUTE_MODES)
+    p_serve.add_argument("--max-turns", type=int, default=10)
+    p_serve.add_argument("--llm-timeout", type=float, default=60.0)
+    p_serve.add_argument("--max-tokens", type=int, default=2048)
+    p_serve.add_argument("--no-native-tools", action="store_true", default=False)
+    p_serve.add_argument("--max-workers", type=int, default=4)
+    p_serve.add_argument("--max-rss-mb", type=float, default=250.0)
+
     for sp in sub._name_parser_map.values():
         if isinstance(sp, _ChimeraArgParser):
             sp._json_hint = json_hint
@@ -2078,6 +2330,8 @@ _DISPATCH_TABLE = {
     "route": _handle_route,
     "capabilities": _handle_capabilities,
     "e2e-verify": _handle_e2e_verify,
+    "daemon": _handle_daemon,
+    "serve": _handle_serve,
 }
 
 
