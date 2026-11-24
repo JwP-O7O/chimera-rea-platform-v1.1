@@ -12,6 +12,7 @@ import sys
 from typing import Any, Mapping, Optional, Sequence
 
 from chimera import __version__
+from chimera.agent_loop import AutonomousAgentLoop
 from chimera.gates import QualityGateController
 from chimera.layer1_ingress import IngressGateway, TastemakerTextSanitizer
 from chimera.layer2_context import (
@@ -1422,6 +1423,135 @@ def _handle_e2e_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     return 0, res
 
 
+def _make_terminal_event_printer(quiet: bool) -> Optional[Any]:
+    if quiet:
+        return None
+
+    def _on_event(ev: dict[str, Any]) -> None:
+        etype = ev.get("type")
+        step = ev.get("step", "?")
+        if etype == "tool_call":
+            tool = ev.get("tool")
+            targs = ev.get("arguments") or {}
+            brief = json.dumps(targs, ensure_ascii=False)
+            if len(brief) > 120:
+                brief = brief[:117] + "..."
+            sys.stderr.write(f"[Step {step}] -> {tool}({brief})\n")
+            sys.stderr.flush()
+        elif etype == "tool_result":
+            tool = ev.get("tool")
+            ok = "ok" if ev.get("ok") else "err"
+            ev_id = ev.get("evidence_id")
+            ev_tag = f" {ev_id[:15]}..." if isinstance(ev_id, str) else ""
+            lb = " [LOOP_BLOCKED]" if ev.get("loop_blocked") else ""
+            sys.stderr.write(f"[Step {step}] <- {tool}: {ok}{ev_tag}{lb}\n")
+            sys.stderr.flush()
+        elif etype == "promise_intercepted":
+            sys.stderr.write(
+                f"[Step {step}] ! Hermes tool-enforcement intercepted unfulfilled promise; forcing execution\n"
+            )
+            sys.stderr.flush()
+
+    return _on_event
+
+
+def _handle_agent(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    if not isinstance(args.prompt, str) or not args.prompt.strip():
+        raise _CLIValidationError("--prompt must be non-empty")
+    state_dir = _resolve_state_dir(args)
+    managed_dir = _resolve_managed_dir(args, state_dir)
+    json_mode = bool(getattr(args, "json", False)) or ("--json" in sys.argv[1:])
+    client = _build_live_llm_client(args)
+
+    with ChimeraHarness(state_dir, managed_dir, llm_client=client) as harness:
+        loop = AutonomousAgentLoop(
+            harness,
+            client,
+            workspace=args.workspace,
+            max_turns=int(args.max_turns),
+            use_native_tools=not bool(args.no_native_tools),
+            on_event=_make_terminal_event_printer(quiet=json_mode),
+        )
+        res = loop.run_turn(args.prompt)
+
+    if not json_mode:
+        sys.stdout.write(str(res.get("output", "")).rstrip() + "\n")
+        sys.stdout.flush()
+        return 0, {"_plain_emitted": True, **res}
+    return 0, res
+
+
+def _handle_chat(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    state_dir = _resolve_state_dir(args)
+    managed_dir = _resolve_managed_dir(args, state_dir)
+    client = _build_live_llm_client(args)
+
+    with ChimeraHarness(state_dir, managed_dir, llm_client=client) as harness:
+        loop = AutonomousAgentLoop(
+            harness,
+            client,
+            workspace=args.workspace,
+            max_turns=int(args.max_turns),
+            use_native_tools=not bool(args.no_native_tools),
+            on_event=_make_terminal_event_printer(quiet=False),
+        )
+        sys.stderr.write(
+            f"Chimera Autonomous Chat ({client.provider}:{client.model}) | "
+            f"workspace={loop.workspace}\n"
+            "Commands: /status, /evidence, /reset, /exit\n"
+        )
+        sys.stderr.flush()
+
+        turns_completed = 0
+        while True:
+            try:
+                user_line = input("chimera> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                sys.stderr.write("\n")
+                break
+            if not user_line:
+                continue
+            if user_line in ("/exit", "/quit"):
+                break
+            if user_line == "/reset":
+                loop.reset()
+                sys.stderr.write("Session state reset.\n")
+                continue
+            if user_line == "/status":
+                sys.stdout.write(
+                    json.dumps(
+                        {
+                            "provider": client.provider,
+                            "model": client.model,
+                            "workspace": str(loop.workspace),
+                            "messages": len(loop.messages),
+                            "tool_calls": len(loop.tool_history),
+                            "evidence_count": len(loop.evidence_ids),
+                        },
+                        indent=2,
+                    )
+                    + "\n"
+                )
+                sys.stdout.flush()
+                continue
+            if user_line == "/evidence":
+                sys.stdout.write(
+                    json.dumps({"evidence_ids": loop.evidence_ids}, indent=2) + "\n"
+                )
+                sys.stdout.flush()
+                continue
+            try:
+                res = loop.run_turn(user_line)
+                turns_completed += 1
+                sys.stdout.write("\n" + str(res.get("output", "")).rstrip() + "\n\n")
+                sys.stdout.flush()
+            except Exception as exc:
+                sys.stderr.write(f"Error: {exc}\n")
+                sys.stderr.flush()
+
+    return 0, {"_plain_emitted": True, "turns_completed": turns_completed}
+
+
 def build_parser(json_hint: Optional[bool] = None) -> _ChimeraArgParser:
     shared = _ChimeraArgParser(add_help=False, json_hint=json_hint)
     shared.add_argument(
@@ -1764,6 +1894,29 @@ def build_parser(json_hint: Optional[bool] = None) -> _ChimeraArgParser:
     p_llm.add_argument("--llm-timeout", type=float, default=60.0)
     p_llm.add_argument("--max-tokens", type=int, default=1024)
 
+    # agent (autonomous multi-turn ReAct tool loop)
+    p_ag = sub.add_parser("agent", parents=[shared])
+    p_ag.add_argument("--prompt", required=True)
+    p_ag.add_argument("--workspace", default=None)
+    p_ag.add_argument("--max-turns", type=int, default=10)
+    p_ag.add_argument("--provider", default=None, choices=SUPPORTED_PROVIDERS)
+    p_ag.add_argument("--model", default=None)
+    p_ag.add_argument("--base-url", default=None)
+    p_ag.add_argument("--llm-timeout", type=float, default=60.0)
+    p_ag.add_argument("--max-tokens", type=int, default=2048)
+    p_ag.add_argument("--no-native-tools", action="store_true", default=False)
+
+    # chat (interactive autonomous REPL)
+    p_ch = sub.add_parser("chat", parents=[shared])
+    p_ch.add_argument("--workspace", default=None)
+    p_ch.add_argument("--max-turns", type=int, default=10)
+    p_ch.add_argument("--provider", default=None, choices=SUPPORTED_PROVIDERS)
+    p_ch.add_argument("--model", default=None)
+    p_ch.add_argument("--base-url", default=None)
+    p_ch.add_argument("--llm-timeout", type=float, default=60.0)
+    p_ch.add_argument("--max-tokens", type=int, default=2048)
+    p_ch.add_argument("--no-native-tools", action="store_true", default=False)
+
     # e2e-verify
     p_e2e = sub.add_parser("e2e-verify", parents=[shared])
     p_e2e.add_argument("--target-binary", default=None)
@@ -1788,6 +1941,8 @@ _DISPATCH_TABLE = {
     "resilience": _handle_resilience,
     "run": _handle_run,
     "llm": _handle_llm,
+    "agent": _handle_agent,
+    "chat": _handle_chat,
     "e2e-verify": _handle_e2e_verify,
 }
 
@@ -1819,6 +1974,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         code, payload = handler(args)
+        if payload.get("_plain_emitted") and not json_mode and code == 0:
+            return 0
         if json_mode or code != 0:
             if json_mode:
                 _emit_json(payload)

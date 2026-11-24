@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from .agent_loop import (
+    AGENT_TOOL_SCHEMAS,
+    AutonomousAgentLoop,
+    parse_chimera_tool_blocks,
+)
 from .gates import (
     QualityGateController,
     get_current_rss_mb,
@@ -137,4 +142,8 @@ __all__ = [
     "LLMResponse",
     "LiveLLMClient",
     "detect_available_providers",
+    # Autonomous ReAct Agent Loop
+    "AGENT_TOOL_SCHEMAS",
+    "AutonomousAgentLoop",
+    "parse_chimera_tool_blocks",
 ]

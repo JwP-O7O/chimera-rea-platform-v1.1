@@ -282,9 +282,10 @@ class LLMResponse:
     latency_ms: float
     usage: dict[str, Any] = field(default_factory=dict)
     raw_id: Optional[str] = None
+    tool_calls: tuple[dict[str, Any], ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "provider": self.provider,
             "model": self.model,
             "content": self.content,
@@ -292,6 +293,9 @@ class LLMResponse:
             "usage": dict(self.usage),
             "raw_id": self.raw_id,
         }
+        if self.tool_calls:
+            out["tool_calls"] = [dict(tc) for tc in self.tool_calls]
+        return out
 
 
 class LiveLLMClient:
@@ -473,6 +477,23 @@ class LiveLLMClient:
         return url, headers, body
 
     @staticmethod
+    def _parse_tool_args(raw_args: Any) -> dict[str, Any]:
+        if isinstance(raw_args, Mapping):
+            return dict(raw_args)
+        if isinstance(raw_args, str):
+            stripped = raw_args.strip()
+            if not stripped:
+                return {}
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, Mapping):
+                    return dict(parsed)
+                return {"value": parsed}
+            except json.JSONDecodeError:
+                return {"raw": raw_args}
+        return {}
+
+    @staticmethod
     def _extract_response(
         provider: str,
         model: str,
@@ -480,6 +501,7 @@ class LiveLLMClient:
         latency_ms: float,
     ) -> LLMResponse:
         text = ""
+        tool_calls_out: list[dict[str, Any]] = []
         raw_id = payload.get("id") if isinstance(payload.get("id"), str) else None
         usage = dict(payload.get("usage")) if isinstance(payload.get("usage"), Mapping) else {}
 
@@ -487,9 +509,23 @@ class LiveLLMClient:
             outputs = payload.get("outputs")
             parts_out: list[str] = []
             if isinstance(outputs, list):
-                for item in outputs:
+                for idx, item in enumerate(outputs):
                     if not isinstance(item, Mapping):
                         continue
+                    item_type = str(item.get("type") or "").lower()
+                    if item_type in ("function_call", "tool_call") or isinstance(item.get("function_call"), Mapping):
+                        fc = item.get("function_call") if isinstance(item.get("function_call"), Mapping) else item
+                        name = str(fc.get("name") or "").strip()
+                        if name:
+                            tool_calls_out.append(
+                                {
+                                    "id": str(fc.get("id") or f"call_{idx}"),
+                                    "name": name,
+                                    "arguments": LiveLLMClient._parse_tool_args(
+                                        fc.get("arguments", fc.get("args", {}))
+                                    ),
+                                }
+                            )
                     if isinstance(item.get("text"), str) and item["text"]:
                         parts_out.append(item["text"])
                     elif isinstance(item.get("content"), str) and item["content"]:
@@ -507,11 +543,24 @@ class LiveLLMClient:
             content_blocks = payload.get("content")
             parts_out = []
             if isinstance(content_blocks, list):
-                for blk in content_blocks:
-                    if isinstance(blk, Mapping) and blk.get("type") == "text":
+                for idx, blk in enumerate(content_blocks):
+                    if not isinstance(blk, Mapping):
+                        continue
+                    btype = blk.get("type")
+                    if btype == "text":
                         t = blk.get("text")
                         if isinstance(t, str):
                             parts_out.append(t)
+                    elif btype == "tool_use":
+                        name = str(blk.get("name") or "").strip()
+                        if name:
+                            tool_calls_out.append(
+                                {
+                                    "id": str(blk.get("id") or f"call_{idx}"),
+                                    "name": name,
+                                    "arguments": LiveLLMClient._parse_tool_args(blk.get("input", {})),
+                                }
+                            )
             text = "\n".join(parts_out).strip()
         else:
             choices = payload.get("choices")
@@ -529,10 +578,27 @@ class LiveLLMClient:
                                 for item in c
                                 if isinstance(item, Mapping) and item.get("text")
                             ).strip()
+                        raw_tcs = msg.get("tool_calls")
+                        if isinstance(raw_tcs, list):
+                            for idx, tc in enumerate(raw_tcs):
+                                if not isinstance(tc, Mapping):
+                                    continue
+                                fn_obj = tc.get("function") if isinstance(tc.get("function"), Mapping) else tc
+                                name = str(fn_obj.get("name") or "").strip()
+                                if name:
+                                    tool_calls_out.append(
+                                        {
+                                            "id": str(tc.get("id") or f"call_{idx}"),
+                                            "name": name,
+                                            "arguments": LiveLLMClient._parse_tool_args(
+                                                fn_obj.get("arguments", {})
+                                            ),
+                                        }
+                                    )
                     elif isinstance(first.get("text"), str):
                         text = first["text"].strip()
 
-        if not text:
+        if not text and not tool_calls_out:
             raise LLMProviderError(
                 f"Provider '{provider}' returned empty text content for model '{model}'",
                 provider=provider,
@@ -551,30 +617,157 @@ class LiveLLMClient:
             latency_ms=round(latency_ms, 2),
             usage=usage,
             raw_id=raw_id,
+            tool_calls=tuple(tool_calls_out),
         )
 
-    def complete(
+    def _build_chat_request(
         self,
-        prompt: str,
+        messages: Sequence[Mapping[str, Any]],
         *,
-        autotune: Optional[Mapping[str, Any]] = None,
-        system_prompt: Optional[str] = None,
-        model: Optional[str] = None,
-        max_tokens: Optional[int] = None,
-    ) -> LLMResponse:
-        if not isinstance(prompt, str) or not prompt.strip():
-            raise ValueError("prompt must be a non-empty string")
-        use_model = (model or self.model).strip()
-        use_system = system_prompt if system_prompt is not None else DEFAULT_SYSTEM_PROMPT
-        use_max_tokens = max_tokens if max_tokens is not None else self.config.max_tokens
+        model: str,
+        system_prompt: str,
+        autotune: Optional[Mapping[str, Any]],
+        max_tokens: int,
+        tools: Optional[Sequence[Mapping[str, Any]]] = None,
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        api_key = self._require_key_if_remote()
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "Chimera-Harness/1.0",
+        }
+        headers.update(self.config.extra_headers)
 
-        url, headers, body = self._build_request(
-            prompt,
-            model=use_model,
-            system_prompt=use_system,
-            autotune=autotune,
-            max_tokens=use_max_tokens,
-        )
+        temp = None
+        top_p = None
+        if isinstance(autotune, Mapping):
+            raw_t = autotune.get("temperature")
+            if raw_t is None:
+                raw_t = autotune.get("temp")
+            if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool) and math.isfinite(raw_t):
+                temp = max(0.0, min(2.0, float(raw_t)))
+            raw_p = autotune.get("top_p")
+            if isinstance(raw_p, (int, float)) and not isinstance(raw_p, bool) and math.isfinite(raw_p):
+                top_p = max(0.01, min(1.0, float(raw_p)))
+
+        if self.provider == "gemini":
+            url = f"{self.base_url}/v1beta/interactions"
+            if api_key:
+                headers["x-goog-api-key"] = api_key
+            turns_input: list[dict[str, Any]] = []
+            for m in messages:
+                role = str(m.get("role", "user")).lower()
+                content = str(m.get("content", ""))
+                mapped_role = "model" if role == "assistant" else "user"
+                turns_input.append({"role": mapped_role, "content": content})
+            gen_cfg: dict[str, Any] = {"max_output_tokens": max_tokens}
+            if temp is not None:
+                gen_cfg["temperature"] = temp
+            if top_p is not None:
+                gen_cfg["top_p"] = top_p
+            body: dict[str, Any] = {
+                "model": model,
+                "input": turns_input,
+                "system_instruction": system_prompt,
+                "generation_config": gen_cfg,
+            }
+            if tools:
+                body["tools"] = [
+                    {
+                        "type": "function",
+                        "name": t["name"],
+                        "description": t.get("description", ""),
+                        "parameters": t.get("parameters", {"type": "object", "properties": {}}),
+                    }
+                    for t in tools
+                ]
+            return url, headers, body
+
+        if self.provider == "anthropic":
+            url = f"{self.base_url}/v1/messages"
+            if api_key:
+                headers["x-api-key"] = api_key
+            headers.setdefault("anthropic-version", "2023-06-01")
+            anth_msgs: list[dict[str, Any]] = []
+            for m in messages:
+                role = str(m.get("role", "user")).lower()
+                content = str(m.get("content", ""))
+                mapped_role = "assistant" if role == "assistant" else "user"
+                anth_msgs.append({"role": mapped_role, "content": content})
+            body = {
+                "model": model,
+                "max_tokens": max_tokens,
+                "system": system_prompt,
+                "messages": anth_msgs,
+            }
+            if temp is not None:
+                body["temperature"] = min(1.0, temp)
+            if top_p is not None:
+                body["top_p"] = top_p
+            if tools:
+                body["tools"] = [
+                    {
+                        "name": t["name"],
+                        "description": t.get("description", ""),
+                        "input_schema": t.get("parameters", {"type": "object", "properties": {}}),
+                    }
+                    for t in tools
+                ]
+            return url, headers, body
+
+        # OpenAI-compatible (nim, openrouter, openai, local)
+        if self.base_url.endswith("/v1"):
+            url = f"{self.base_url}/chat/completions"
+        else:
+            url = f"{self.base_url}/v1/chat/completions"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        if self.provider == "openrouter":
+            headers.setdefault("HTTP-Referer", "https://chimera.local")
+            headers.setdefault("X-Title", "Chimera Harness")
+
+        oai_msgs: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for m in messages:
+            role = str(m.get("role", "user")).lower()
+            content = str(m.get("content", ""))
+            if role == "tool":
+                oai_msgs.append({"role": "user", "content": content})
+            elif role in ("user", "assistant", "system"):
+                oai_msgs.append({"role": role, "content": content})
+            else:
+                oai_msgs.append({"role": "user", "content": content})
+        body = {
+            "model": model,
+            "messages": oai_msgs,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        if temp is not None:
+            body["temperature"] = temp
+        if top_p is not None:
+            body["top_p"] = top_p
+        if tools:
+            body["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t.get("description", ""),
+                        "parameters": t.get("parameters", {"type": "object", "properties": {}}),
+                    },
+                }
+                for t in tools
+            ]
+            body["tool_choice"] = "auto"
+        return url, headers, body
+
+    def _send_json_request(
+        self,
+        url: str,
+        headers: dict[str, str],
+        body: Mapping[str, Any],
+        use_model: str,
+    ) -> LLMResponse:
         encoded = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
 
         last_err: Optional[LLMProviderError] = None
@@ -653,6 +846,56 @@ class LiveLLMClient:
 
         assert last_err is not None
         raise last_err
+
+    def complete(
+        self,
+        prompt: str,
+        *,
+        autotune: Optional[Mapping[str, Any]] = None,
+        system_prompt: Optional[str] = None,
+        model: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+    ) -> LLMResponse:
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("prompt must be a non-empty string")
+        use_model = (model or self.model).strip()
+        use_system = system_prompt if system_prompt is not None else DEFAULT_SYSTEM_PROMPT
+        use_max_tokens = max_tokens if max_tokens is not None else self.config.max_tokens
+
+        url, headers, body = self._build_request(
+            prompt,
+            model=use_model,
+            system_prompt=use_system,
+            autotune=autotune,
+            max_tokens=use_max_tokens,
+        )
+        return self._send_json_request(url, headers, body, use_model)
+
+    def chat(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        autotune: Optional[Mapping[str, Any]] = None,
+        system_prompt: Optional[str] = None,
+        model: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        tools: Optional[Sequence[Mapping[str, Any]]] = None,
+    ) -> LLMResponse:
+        if not messages:
+            raise ValueError("messages must contain at least one message")
+        use_model = (model or self.model).strip()
+        use_system = system_prompt if system_prompt is not None else DEFAULT_SYSTEM_PROMPT
+        use_max_tokens = max_tokens if max_tokens is not None else self.config.max_tokens
+
+        url, headers, body = self._build_chat_request(
+            messages,
+            model=use_model,
+            system_prompt=use_system,
+            autotune=autotune,
+            max_tokens=use_max_tokens,
+            tools=tools,
+        )
+        return self._send_json_request(url, headers, body, use_model)
 
     def as_solo_fn(
         self,
