@@ -226,6 +226,32 @@ EXTENDED_AGENT_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
             "required": ["action"],
         },
     },
+    {
+        "name": "mcp_call",
+        "description": "Invoke any of Chimera's 255 REA MCP tools directly with Draft 2020-12 schema validation and SHA-256 evidence.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "tool_name": {"type": "string", "description": "REA MCP tool name, e.g. inspect_binary_hardening, inspect_elf_notes, inspect_sqlite_database."},
+                "arguments": {"type": "object", "description": "Arguments matching the MCP tool's JSON schema."},
+                "transport": {"type": "string", "enum": ["auto", "cli", "mcp"], "description": "Transport mode (default 'auto')."},
+            },
+            "required": ["tool_name", "arguments"],
+        },
+    },
+    {
+        "name": "request_capabilities",
+        "description": "Search the full 300+ Chimera catalog and dynamically hot-mount additional agent tools, skills, or REA MCP tool schemas mid-task.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional search query across all tools, skills, and 255 REA MCP tools."},
+                "add_tools": {"type": "array", "items": {"type": "string"}, "description": "Exact agent tool names to hot-mount."},
+                "add_skills": {"type": "array", "items": {"type": "string"}, "description": "Exact skill names to hot-mount into context."},
+                "add_mcp": {"type": "array", "items": {"type": "string"}, "description": "Exact REA MCP tool names to hot-mount schemas for."},
+            },
+        },
+    },
 )
 
 

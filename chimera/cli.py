@@ -13,6 +13,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from chimera import __version__
 from chimera.agent_loop import AGENT_TOOL_SCHEMAS, AutonomousAgentLoop
+from chimera.capability_router import CapabilityRouter, VALID_ROUTE_MODES
 from chimera.gates import QualityGateController
 from chimera.layer1_ingress import IngressGateway, TastemakerTextSanitizer
 from chimera.layer2_context import (
@@ -1460,8 +1461,42 @@ def _make_terminal_event_printer(quiet: bool) -> Optional[Any]:
                 lines.append(f"  [{ic}] {s.get('title', '')}")
             sys.stderr.write("\n".join(lines) + "\n")
             sys.stderr.flush()
+        elif etype == "capabilities_selected":
+            rmode = ev.get("mode", "ai")
+            t_list = ev.get("selected_tools") or []
+            s_list = ev.get("selected_skills") or []
+            m_list = ev.get("selected_mcp") or []
+            sys.stderr.write(
+                f"[Router ({rmode})] tools={t_list} | skills={s_list} | mcp={m_list} "
+                f"| exec={ev.get('execution_mode', 'solo')}\n"
+            )
+            sys.stderr.flush()
+        elif etype == "capabilities_hot_mounted":
+            sys.stderr.write(
+                f"[Hot-Mount] +tools={ev.get('tools', [])} +skills={ev.get('skills', [])} +mcp={ev.get('mcp', [])}\n"
+            )
+            sys.stderr.flush()
 
     return _on_event
+
+
+def _handle_route(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    if not isinstance(args.prompt, str) or not args.prompt.strip():
+        raise _CLIValidationError("--prompt must be non-empty")
+    state_dir = _resolve_state_dir(args)
+    managed_dir = _resolve_managed_dir(args, state_dir)
+    rmode = getattr(args, "mode", "ai") or "ai"
+    client = _build_live_llm_client(args) if rmode == "ai" else None
+    with ChimeraHarness(state_dir, managed_dir, llm_client=client) as harness:
+        router = CapabilityRouter(harness, AGENT_TOOL_SCHEMAS, llm_client=client)
+        decision = router.decide(
+            args.prompt,
+            mode=rmode,
+            max_tools=int(args.max_tools),
+            max_skills=int(args.max_skills),
+            max_mcp=int(args.max_mcp),
+        )
+    return 0, decision.to_dict()
 
 
 def _handle_capabilities(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
@@ -1501,6 +1536,7 @@ def _handle_agent(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             workspace=args.workspace,
             max_turns=int(args.max_turns),
             use_native_tools=not bool(args.no_native_tools),
+            auto_route=getattr(args, "auto_route", "ai"),
             on_event=_make_terminal_event_printer(quiet=json_mode),
         ) as loop:
             res = loop.run_turn(args.prompt)
@@ -1524,12 +1560,13 @@ def _handle_chat(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             workspace=args.workspace,
             max_turns=int(args.max_turns),
             use_native_tools=not bool(args.no_native_tools),
+            auto_route=getattr(args, "auto_route", "ai"),
             on_event=_make_terminal_event_printer(quiet=False),
         ) as loop:
             sys.stderr.write(
                 f"Chimera Sovereign Chat ({client.provider}:{client.model}) | "
-                f"tools={len(AGENT_TOOL_SCHEMAS)} | workspace={loop.workspace}\n"
-                "Commands: /status, /steps, /tasks, /artifacts, /evidence, /capabilities, /reset, /exit\n"
+                f"auto_route={loop.auto_route} | catalog={loop.router.index.counts()['total']} | workspace={loop.workspace}\n"
+                "Commands: /status, /mounted, /route <prompt>, /steps, /tasks, /artifacts, /evidence, /capabilities, /reset, /exit\n"
             )
             sys.stderr.flush()
 
@@ -1586,6 +1623,29 @@ def _handle_chat(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         + "\n"
                     )
                     sys.stdout.flush()
+                    continue
+                if user_line == "/mounted":
+                    sys.stdout.write(
+                        json.dumps(
+                            {
+                                "auto_route": loop.auto_route,
+                                "tools": sorted(loop._mounted_tools) if loop._mounted_tools is not None else "all",
+                                "skills": list(loop._mounted_skills),
+                                "mcp": list(loop._mounted_mcp),
+                                "last_routing": loop.last_routing.to_dict() if loop.last_routing else None,
+                            },
+                            indent=2,
+                        )
+                        + "\n"
+                    )
+                    sys.stdout.flush()
+                    continue
+                if user_line.startswith("/route "):
+                    q = user_line[7:].strip()
+                    if q:
+                        dec = loop.router.decide(q, mode=loop.auto_route if loop.auto_route != "off" else "heuristic")
+                        sys.stdout.write(json.dumps(dec.to_dict(), indent=2) + "\n")
+                        sys.stdout.flush()
                     continue
                 if user_line == "/evidence":
                     sys.stdout.write(
@@ -1958,6 +2018,7 @@ def build_parser(json_hint: Optional[bool] = None) -> _ChimeraArgParser:
     p_ag.add_argument("--llm-timeout", type=float, default=60.0)
     p_ag.add_argument("--max-tokens", type=int, default=2048)
     p_ag.add_argument("--no-native-tools", action="store_true", default=False)
+    p_ag.add_argument("--auto-route", default="ai", choices=VALID_ROUTE_MODES)
 
     # chat (interactive autonomous REPL)
     p_ch = sub.add_parser("chat", parents=[shared])
@@ -1969,6 +2030,20 @@ def build_parser(json_hint: Optional[bool] = None) -> _ChimeraArgParser:
     p_ch.add_argument("--llm-timeout", type=float, default=60.0)
     p_ch.add_argument("--max-tokens", type=int, default=2048)
     p_ch.add_argument("--no-native-tools", action="store_true", default=False)
+    p_ch.add_argument("--auto-route", default="ai", choices=VALID_ROUTE_MODES)
+
+    # route (dynamic capability router inspector)
+    p_rt = sub.add_parser("route", parents=[shared])
+    p_rt.add_argument("--prompt", required=True)
+    p_rt.add_argument("--mode", default="ai", choices=VALID_ROUTE_MODES)
+    p_rt.add_argument("--max-tools", type=int, default=8)
+    p_rt.add_argument("--max-skills", type=int, default=3)
+    p_rt.add_argument("--max-mcp", type=int, default=6)
+    p_rt.add_argument("--provider", default=None, choices=SUPPORTED_PROVIDERS)
+    p_rt.add_argument("--model", default=None)
+    p_rt.add_argument("--base-url", default=None)
+    p_rt.add_argument("--llm-timeout", type=float, default=60.0)
+    p_rt.add_argument("--max-tokens", type=int, default=512)
 
     # capabilities
     p_cap = sub.add_parser("capabilities", parents=[shared])
@@ -2000,6 +2075,7 @@ _DISPATCH_TABLE = {
     "llm": _handle_llm,
     "agent": _handle_agent,
     "chat": _handle_chat,
+    "route": _handle_route,
     "capabilities": _handle_capabilities,
     "e2e-verify": _handle_e2e_verify,
 }

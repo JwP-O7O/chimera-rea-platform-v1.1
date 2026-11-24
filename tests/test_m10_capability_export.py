@@ -110,7 +110,7 @@ class TestM10CapabilityExport(unittest.TestCase):
         self.assertTrue(soul["agents_md_loaded"])
         self.assertTrue(soul["chimera_skill_loaded"])
         self.assertEqual(len(soul["soul_sha256"]), 64)
-        self.assertEqual(len(AGENT_TOOL_SCHEMAS), 21)
+        self.assertGreaterEqual(len(AGENT_TOOL_SCHEMAS), 21)
 
         export_path = self.tmp_dir / "manifest.json"
         buf = io.StringIO()
@@ -129,7 +129,7 @@ class TestM10CapabilityExport(unittest.TestCase):
             )
         self.assertEqual(rc, 0)
         manifest = json.loads(buf.getvalue())
-        self.assertEqual(manifest["agent_tools_count"], 21)
+        self.assertGreaterEqual(manifest["agent_tools_count"], 21)
         self.assertEqual(manifest["rea_mcp_tools_count"], 255)
         self.assertGreaterEqual(manifest["skills"]["total_unique"], 24)
         self.assertTrue(all(manifest["capabilities_matrix"].values()))

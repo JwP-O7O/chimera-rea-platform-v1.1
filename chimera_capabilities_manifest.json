@@ -1,6 +1,6 @@
 {
   "schema": "chimera.capabilities.manifest/v1",
-  "generated_at": "2026-11-24T05:27:04Z",
+  "generated_at": "2026-11-24T05:38:21Z",
   "version": "1.0.0",
   "identity": {
     "name": "Chimera",
@@ -169,9 +169,22 @@
       "required": [
         "action"
       ]
+    },
+    {
+      "name": "mcp_call",
+      "description": "Invoke any of Chimera's 255 REA MCP tools directly with Draft 2020-12 schema validation and SHA-256 evidence.",
+      "required": [
+        "tool_name",
+        "arguments"
+      ]
+    },
+    {
+      "name": "request_capabilities",
+      "description": "Search the full 300+ Chimera catalog and dynamically hot-mount additional agent tools, skills, or REA MCP tool schemas mid-task.",
+      "required": []
     }
   ],
-  "agent_tools_count": 21,
+  "agent_tools_count": 23,
   "cli_subcommands": [
     "ingress",
     "sanitize-output",
@@ -187,6 +200,7 @@
     "llm",
     "agent",
     "chat",
+    "route",
     "capabilities",
     "e2e-verify"
   ],
@@ -225,7 +239,9 @@
     "rea_cli_and_255_mcp_tools": true,
     "hermes_cow_self_modifiable_tools_and_skills": true,
     "atomic_git_micro_commits_with_rollback": true,
-    "merkle_audit_chain_and_sha256_evidence": true
+    "merkle_audit_chain_and_sha256_evidence": true,
+    "dynamic_capability_router_ai_and_heuristic": true,
+    "mid_task_capability_hot_mounting": true
   },
-  "manifest_sha256": "e7ba967179fa675d92b0aa279ec2a3eed608d41607e55358f7e6e3b6d0632948"
+  "manifest_sha256": "bb18c78107715a337bbd59ba47dd92d0f5fa3230ad356edd7f4cacae562c3046"
 }

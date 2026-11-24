@@ -266,6 +266,8 @@ class TestM9AutonomousAgentLoop(unittest.TestCase):
                     "--managed-dir",
                     str(self.managed_dir),
                     "agent",
+                    "--auto-route",
+                    "off",
                     "--workspace",
                     str(self.workspace),
                     "--provider",

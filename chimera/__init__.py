@@ -15,6 +15,13 @@ from .agent_tools_ext import (
     ScheduleRegistry,
     WebResearchTools,
 )
+from .capability_router import (
+    VALID_ROUTE_MODES,
+    CapabilityCatalogIndex,
+    CapabilityEntry,
+    CapabilityRouter,
+    RoutingDecision,
+)
 from .gates import (
     QualityGateController,
     get_current_rss_mb,
@@ -168,4 +175,10 @@ __all__ = [
     "load_exported_soul",
     "build_exported_system_prompt",
     "build_capabilities_manifest",
+    # Autonomous Dynamic Capability Router (M11)
+    "VALID_ROUTE_MODES",
+    "CapabilityEntry",
+    "RoutingDecision",
+    "CapabilityCatalogIndex",
+    "CapabilityRouter",
 ]

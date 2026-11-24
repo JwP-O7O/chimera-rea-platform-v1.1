@@ -29,6 +29,11 @@ from chimera.agent_tools_ext import (
     ScheduleRegistry,
     WebResearchTools,
 )
+from chimera.capability_router import (
+    CapabilityRouter,
+    RoutingDecision,
+    VALID_ROUTE_MODES,
+)
 from chimera.layer1_ingress import TastemakerTextSanitizer
 from chimera.layer2_context import truncate_tool_output_dict
 from chimera.layer5_tools import GateRejectedError
@@ -272,10 +277,16 @@ class AutonomousAgentLoop:
         system_prompt_extra: Optional[str] = None,
         read_only: bool = False,
         role: str = "primary",
+        auto_route: str = "off",
         _depth: int = 0,
     ) -> None:
         if isinstance(max_turns, bool) or not isinstance(max_turns, int) or not (1 <= max_turns <= 30):
             raise ValueError(f"max_turns must be an integer in 1..30, got {max_turns!r}")
+        clean_route = str(auto_route or "off").strip().lower()
+        if clean_route not in VALID_ROUTE_MODES:
+            raise ValueError(
+                f"auto_route must be one of {VALID_ROUTE_MODES}, got {auto_route!r}"
+            )
         self.harness = harness
         self.llm_client = llm_client
         self.workspace = Path(workspace).resolve() if workspace else Path.cwd().resolve()
@@ -285,6 +296,7 @@ class AutonomousAgentLoop:
         self.system_prompt_extra = system_prompt_extra
         self.read_only = bool(read_only)
         self.role = str(role or "primary").strip()
+        self.auto_route: str = clean_route
         self._depth = int(_depth)
 
         self.loop_guard = LoopGuard(max_identical_calls=3, ping_pong_window=6, poll_tool_budget=5)
@@ -292,10 +304,22 @@ class AutonomousAgentLoop:
         self.schedules = ScheduleRegistry(self.harness.state_dir)
         self.artifacts = ArtifactStore(self.harness.state_dir)
 
+        base_allowed = frozenset(t["name"] for t in self._base_tool_schemas())
+        self.router = CapabilityRouter(
+            self.harness,
+            AGENT_TOOL_SCHEMAS,
+            llm_client=self.llm_client,
+            allowed_tool_names=base_allowed,
+        )
+
         self.messages: list[dict[str, str]] = []
         self.evidence_ids: list[str] = []
         self.tool_history: list[dict[str, Any]] = []
         self.current_steps: list[dict[str, str]] = []
+        self._mounted_tools: Optional[set[str]] = None
+        self._mounted_skills: list[str] = []
+        self._mounted_mcp: list[str] = []
+        self.last_routing: Optional[RoutingDecision] = None
         self._turn_counter: int = 0
         self._closed: bool = False
 
@@ -315,6 +339,10 @@ class AutonomousAgentLoop:
         self.evidence_ids.clear()
         self.tool_history.clear()
         self.current_steps.clear()
+        self._mounted_tools = None
+        self._mounted_skills.clear()
+        self._mounted_mcp.clear()
+        self.last_routing = None
         self.loop_guard = LoopGuard(max_identical_calls=3, ping_pong_window=6, poll_tool_budget=5)
         self._turn_counter = 0
 
@@ -325,7 +353,7 @@ class AutonomousAgentLoop:
             except Exception:
                 pass
 
-    def _active_tool_schemas(self) -> tuple[dict[str, Any], ...]:
+    def _base_tool_schemas(self) -> tuple[dict[str, Any], ...]:
         if self.read_only:
             return tuple(
                 t for t in AGENT_TOOL_SCHEMAS if t["name"] not in _READ_ONLY_BLOCKED_TOOLS
@@ -335,6 +363,62 @@ class AutonomousAgentLoop:
                 t for t in AGENT_TOOL_SCHEMAS if t["name"] not in ("spawn_subagent", "run_parallel_subagents")
             )
         return AGENT_TOOL_SCHEMAS
+
+    def _active_tool_schemas(self) -> tuple[dict[str, Any], ...]:
+        base = self._base_tool_schemas()
+        if self._mounted_tools is None:
+            return base
+        return tuple(
+            t
+            for t in base
+            if t["name"] in self._mounted_tools or t["name"] == "request_capabilities"
+        )
+
+    def _render_mounted_context(self) -> Optional[str]:
+        blocks: list[str] = []
+        if self.system_prompt_extra:
+            blocks.append(self.system_prompt_extra)
+
+        if self.last_routing is not None and self.last_routing.mode != "off":
+            blocks.append(
+                f"ACTIVE CAPABILITY ROUTING ({self.last_routing.mode}, execution_mode={self.last_routing.execution_mode}): "
+                f"{self.last_routing.rationale}\n"
+                "If you discover you need additional tools, skills, or REA MCP tools mid-task, "
+                "call `request_capabilities` to hot-mount them immediately."
+            )
+
+        if self._mounted_skills:
+            skill_parts: list[str] = ["AUTO-MOUNTED SKILLS FOR THIS TASK:"]
+            for sname in self._mounted_skills:
+                try:
+                    sk = self.harness.skills_registry.load_skill_markdown(sname)
+                    body = str(sk.get("markdown_body") or "").strip()[:1800]
+                    skill_parts.append(f"### Skill: {sk.get('canonical_name', sname)}\n{body}")
+                except Exception:
+                    continue
+            if len(skill_parts) > 1:
+                blocks.append("\n\n".join(skill_parts))
+
+        if self._mounted_mcp:
+            mcp_parts: list[str] = [
+                "AUTO-MOUNTED REA MCP TOOLS (invoke via `mcp_call(tool_name, arguments)`):"
+            ]
+            for mname in self._mounted_mcp:
+                entry = self.router.index.mcp_tools.get(mname)
+                if entry is None:
+                    continue
+                schema = entry.schema or {}
+                params = schema.get("inputSchema") or schema.get("parameters") or {}
+                props = params.get("properties") if isinstance(params, Mapping) else {}
+                req = params.get("required") if isinstance(params, Mapping) else []
+                prop_keys = list(props.keys())[:10] if isinstance(props, Mapping) else []
+                mcp_parts.append(
+                    f"- {mname}: {entry.description[:140]} | required={req} | params={prop_keys}"
+                )
+            if len(mcp_parts) > 1:
+                blocks.append("\n".join(mcp_parts))
+
+        return "\n\n".join(blocks) if blocks else None
 
     def _build_system_prompt(self) -> str:
         active_schemas = self._active_tool_schemas()
@@ -353,7 +437,7 @@ class AutonomousAgentLoop:
             read_only=self.read_only,
             skills_count=skills_count,
             rea_tools_count=rea_count,
-            extra_context=self.system_prompt_extra,
+            extra_context=self._render_mounted_context(),
         )
 
     def _resolve_path(self, raw_path: Optional[str]) -> Path:
@@ -949,6 +1033,106 @@ class AutonomousAgentLoop:
                 return {"ok": bool(tx.get("committed")), **tx}
             return {"ok": False, "error": f"Unknown self_extend action: {act!r}"}
 
+        if name == "mcp_call":
+            tname = str(args.get("tool_name") or "").strip()
+            targs = args.get("arguments")
+            transport = str(args.get("transport") or "auto").strip().lower()
+            if not tname:
+                return {"ok": False, "error": "tool_name is required"}
+            if not isinstance(targs, Mapping):
+                targs = {}
+            if transport not in ("auto", "cli", "mcp"):
+                transport = "auto"
+            rea_res = self.harness.rea_bridge.invoke(
+                tname, dict(targs), transport=transport  # type: ignore[arg-type]
+            )
+            ev_id = rea_res.evidence_id
+            if ev_id and ev_id not in self.evidence_ids:
+                self.evidence_ids.append(ev_id)
+            raw_out = rea_res.stdout or rea_res.stderr or rea_res.error or ""
+            trunc = truncate_tool_output_dict(
+                raw_out.encode("utf-8", errors="replace"),
+                evidence_id=ev_id or "ev_" + "0" * 64,
+            )
+            return {
+                "ok": rea_res.success,
+                "tool_name": tname,
+                "transport": transport,
+                "evidence_id": ev_id,
+                "output": trunc["output"],
+                "truncated": bool(trunc["truncated"]),
+                "error": rea_res.error,
+            }
+
+        if name == "request_capabilities":
+            query = str(args.get("query") or "").strip()
+            add_tools = args.get("add_tools") if isinstance(args.get("add_tools"), list) else []
+            add_skills = args.get("add_skills") if isinstance(args.get("add_skills"), list) else []
+            add_mcp = args.get("add_mcp") if isinstance(args.get("add_mcp"), list) else []
+
+            mounted_new_tools: list[str] = []
+            mounted_new_skills: list[str] = []
+            mounted_new_mcp: list[str] = []
+            rejected: list[str] = []
+
+            if self._mounted_tools is None:
+                self._mounted_tools = set(self.router.index.tools.keys())
+
+            for tn in add_tools:
+                key = str(tn).strip()
+                if key in self.router.index.tools:
+                    if key not in self._mounted_tools:
+                        self._mounted_tools.add(key)
+                        mounted_new_tools.append(key)
+                else:
+                    rejected.append(f"tool:{key}")
+
+            for sn in add_skills:
+                key = str(sn).strip()
+                if key in self.router.index.skills:
+                    if key not in self._mounted_skills:
+                        self._mounted_skills.append(key)
+                        mounted_new_skills.append(key)
+                else:
+                    rejected.append(f"skill:{key}")
+
+            for mn in add_mcp:
+                key = str(mn).strip()
+                if key in self.router.index.mcp_tools:
+                    if key not in self._mounted_mcp:
+                        self._mounted_mcp.append(key)
+                        mounted_new_mcp.append(key)
+                    if "mcp_call" in self.router.index.tools:
+                        self._mounted_tools.add("mcp_call")
+                else:
+                    rejected.append(f"mcp:{key}")
+
+            search_res = self.router.search_catalog(query) if query else None
+            if mounted_new_tools or mounted_new_skills or mounted_new_mcp:
+                self._emit(
+                    {
+                        "type": "capabilities_hot_mounted",
+                        "tools": mounted_new_tools,
+                        "skills": mounted_new_skills,
+                        "mcp": mounted_new_mcp,
+                    }
+                )
+            return {
+                "ok": True,
+                "hot_mounted": {
+                    "tools": mounted_new_tools,
+                    "skills": mounted_new_skills,
+                    "mcp": mounted_new_mcp,
+                },
+                "rejected": rejected,
+                "currently_mounted": {
+                    "tools": sorted(self._mounted_tools),
+                    "skills": list(self._mounted_skills),
+                    "mcp": list(self._mounted_mcp),
+                },
+                "search_results": search_res,
+            }
+
         return {"ok": False, "error": f"Unknown tool: {name!r}"}
 
     def _compact_if_needed(self) -> None:
@@ -976,9 +1160,28 @@ class AutonomousAgentLoop:
             raise GateRejectedError("; ".join(ingress.gate_g0.reasons))
 
         self.messages.append({"role": "user", "content": ingress.sanitized_prompt})
-        system_prompt = self._build_system_prompt()
-        active_schemas = self._active_tool_schemas()
-        tools_param = active_schemas if self.use_native_tools else None
+
+        # Dynamic Capability Routing (M11): AI or heuristic selects tools, skills & REA MCP tools
+        if self.auto_route != "off":
+            decision = self.router.decide(ingress.sanitized_prompt, mode=self.auto_route)
+            self.last_routing = decision
+            if self._mounted_tools is None:
+                self._mounted_tools = set(decision.selected_tools)
+            else:
+                self._mounted_tools.update(decision.selected_tools)
+            for sname in decision.selected_skills:
+                if sname not in self._mounted_skills:
+                    self._mounted_skills.append(sname)
+            for mname in decision.selected_mcp:
+                if mname not in self._mounted_mcp:
+                    self._mounted_mcp.append(mname)
+            self.harness.audit_logger.log_event(
+                "CAPABILITY_ROUTING_DECIDED",
+                decision.to_dict(),
+                decision.rationale[:200],
+                "ROUTED",
+            )
+            self._emit({"type": "capabilities_selected", **decision.to_dict()})
 
         steps_taken: list[dict[str, Any]] = []
         promise_nudges = 0
@@ -989,6 +1192,11 @@ class AutonomousAgentLoop:
         for step_idx in range(1, self.max_turns + 1):
             self._turn_counter += 1
             self._compact_if_needed()
+
+            # Rebuild active prompt & tool list each turn so mid-task hot-mounts take effect immediately
+            system_prompt = self._build_system_prompt()
+            active_schemas = self._active_tool_schemas()
+            tools_param = active_schemas if self.use_native_tools else None
 
             self._emit(
                 {
@@ -1141,6 +1349,12 @@ class AutonomousAgentLoop:
             "tool_calls_count": len(self.tool_history),
             "steps": steps_taken,
             "checklist": list(self.current_steps),
+            "routing": self.last_routing.to_dict() if self.last_routing is not None else None,
+            "mounted_capabilities": {
+                "tools": sorted(self._mounted_tools) if self._mounted_tools is not None else [t["name"] for t in self._base_tool_schemas()],
+                "skills": list(self._mounted_skills),
+                "mcp": list(self._mounted_mcp),
+            },
             "evidence_ids": list(self.evidence_ids),
             "audit_chain_valid": chain_valid,
             "audit_event_count": audit_count,

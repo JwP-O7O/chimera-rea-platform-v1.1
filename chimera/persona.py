@@ -194,6 +194,8 @@ def build_capabilities_manifest(
             "hermes_cow_self_modifiable_tools_and_skills": True,
             "atomic_git_micro_commits_with_rollback": True,
             "merkle_audit_chain_and_sha256_evidence": True,
+            "dynamic_capability_router_ai_and_heuristic": True,
+            "mid_task_capability_hot_mounting": True,
         },
     }
     canonical = json.dumps(manifest, sort_keys=True, ensure_ascii=False).encode("utf-8")
