@@ -144,157 +144,231 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
         raise
 
 
-MOBILE_SPA_HTML: str = """<!DOCTYPE html>
+MOBILE_SPA_HTML: str = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0f14">
 <title>Chimera Mobile Console</title>
 <style>
-:root{--bg:#0d1117;--card:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#2f81f7;--ok:#3fb950;--warn:#d29922;--err:#f85149}
-*{box-sizing:border-box}
-body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg);font-size:15px;line-height:1.45}
-header{position:sticky;top:0;z-index:10;background:var(--card);border-bottom:1px solid var(--border);padding:10px 14px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
-header h1{margin:0;font-size:16px;font-weight:700}
-.badge{font-size:12px;padding:3px 8px;border-radius:999px;background:#1f2937;border:1px solid var(--border);color:var(--muted)}
-.badge.ok{color:var(--ok);border-color:rgba(63,185,80,.45)}
-.badge.err{color:var(--err);border-color:rgba(248,81,73,.45)}
-nav{display:flex;gap:6px;padding:8px 12px;background:var(--bg);border-bottom:1px solid var(--border);overflow-x:auto}
-nav button{background:var(--card);color:var(--fg);border:1px solid var(--border);border-radius:8px;padding:7px 12px;font-size:13px;cursor:pointer;white-space:nowrap}
-nav button.active{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
-main{max-width:960px;margin:0 auto;padding:12px;display:grid;gap:12px}
-section.panel{display:none;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px}
-section.panel.active{display:block}
+:root{--bg:#0b0f14;--card:#141a22;--card2:#1a222c;--border:#2a3441;--fg:#e8eef5;--muted:#8896a6;--accent:#3b8cff;--accent2:#1f6feb;--ok:#3fb950;--warn:#e3b341;--err:#f85149;--radius:12px}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{height:100%}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg);font-size:16px;line-height:1.5;display:flex;flex-direction:column;height:100vh;height:100dvh;overflow:hidden}
+header{flex:0 0 auto;background:var(--card);border-bottom:1px solid var(--border);padding:10px 14px;padding-top:calc(10px + env(safe-area-inset-top));display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+header h1{margin:0;font-size:17px;font-weight:700;letter-spacing:.2px}
+.hdr-right{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.badge{font-size:12px;padding:4px 9px;border-radius:999px;background:var(--card2);border:1px solid var(--border);color:var(--muted);white-space:nowrap;max-width:60vw;overflow:hidden;text-overflow:ellipsis}
+.badge.ok{color:var(--ok);border-color:rgba(63,185,80,.5)}
+.badge.err{color:var(--err);border-color:rgba(248,81,73,.5)}
+.badge.accent{color:#9ec5ff;border-color:rgba(59,140,255,.5)}
+nav{flex:0 0 auto;display:flex;gap:6px;padding:8px 10px;background:var(--bg);border-bottom:1px solid var(--border);overflow-x:auto;scrollbar-width:none}
+nav::-webkit-scrollbar{display:none}
+nav button{flex:0 0 auto;min-height:44px;background:var(--card);color:var(--fg);border:1px solid var(--border);border-radius:10px;padding:8px 14px;font-size:14px;cursor:pointer;white-space:nowrap}
+nav button.active{background:var(--accent2);border-color:var(--accent);color:#fff;font-weight:600}
+nav .cnt{display:inline-block;min-width:20px;margin-left:6px;padding:0 6px;border-radius:999px;background:rgba(255,255,255,.14);font-size:11px;line-height:18px;text-align:center}
+main{flex:1 1 auto;min-height:0;width:100%;max-width:980px;margin:0 auto;padding:10px;display:flex;flex-direction:column}
+section.panel{display:none;flex:1 1 auto;min-height:0;background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:12px;flex-direction:column;overflow:hidden}
+section.panel.active{display:flex}
+.scroll{flex:1 1 auto;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}
-.col{display:flex;flex-direction:column;gap:6px;flex:1 1 180px}
+.col{display:flex;flex-direction:column;gap:5px;flex:1 1 200px}
+.grow{flex:1}
 label{font-size:12px;color:var(--muted)}
-input,select,textarea{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:8px;padding:9px 10px;font-size:14px;font-family:inherit}
-textarea{min-height:74px;resize:vertical}
-button.primary{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:9px 14px;font-weight:600;font-size:14px;cursor:pointer}
-button.secondary{background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:8px;padding:8px 12px;font-size:13px;cursor:pointer}
+input,select,textarea{width:100%;min-height:44px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:10px;padding:10px 12px;font-size:16px;font-family:inherit}
+input:focus,select:focus,textarea:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+textarea{resize:none;line-height:1.4;max-height:160px}
+button.primary{min-height:44px;background:var(--accent2);color:#fff;border:0;border-radius:10px;padding:10px 18px;font-weight:600;font-size:15px;cursor:pointer}
+button.secondary{min-height:44px;background:var(--card2);color:var(--fg);border:1px solid var(--border);border-radius:10px;padding:8px 14px;font-size:14px;cursor:pointer}
+button.small{min-height:32px;padding:4px 10px;font-size:12px;border-radius:8px}
 button:disabled{opacity:.55;cursor:not-allowed}
-.feed{max-height:360px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;margin-bottom:10px}
-.msg{padding:9px 11px;border-radius:8px;border:1px solid var(--border);background:var(--bg);white-space:pre-wrap;word-break:break-word;font-size:14px}
-.msg.user{border-left:3px solid var(--accent)}
-.msg.assistant{border-left:3px solid var(--ok)}
-.msg.error{border-left:3px solid var(--err);color:#ffb4ae}
-.item{padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);margin-bottom:6px;font-size:13px}
-.item .meta{font-size:11px;color:var(--muted);margin-bottom:3px}
-.status-pill{display:inline-block;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--border);text-transform:uppercase}
+.welcome{padding:16px;border:1px dashed var(--border);border-radius:var(--radius);background:var(--card2);margin-bottom:10px}
+.welcome h2{margin:0 0 6px;font-size:16px}
+.welcome p{margin:0 0 10px;color:var(--muted);font-size:14px}
+.chips{display:flex;gap:8px;flex-wrap:wrap}
+.chip{min-height:40px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:999px;padding:8px 14px;font-size:13px;cursor:pointer}
+.chip:active{background:var(--accent2)}
+.feed{display:flex;flex-direction:column;gap:10px;padding:2px 2px 8px}
+.msg{max-width:92%;padding:10px 12px;border-radius:14px;border:1px solid var(--border);background:var(--bg);word-break:break-word;font-size:15px}
+.msg.user{align-self:flex-end;background:var(--accent2);border-color:var(--accent);color:#fff;border-bottom-right-radius:4px;white-space:pre-wrap}
+.msg.assistant{align-self:flex-start;border-bottom-left-radius:4px}
+.msg.error{align-self:stretch;max-width:100%;border-color:rgba(248,81,73,.6);color:#ffb4ae}
+.msg .meta{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11px;color:var(--muted);margin-bottom:4px}
+.msg.user .meta{color:#cfe2ff}
+.msg p{margin:0 0 8px}
+.msg p:last-child{margin-bottom:0}
+.msg ul{margin:0 0 8px;padding-left:20px}
+.msg code.inline{background:#0a0e13;border:1px solid var(--border);border-radius:5px;padding:1px 5px;font-size:13px;font-family:ui-monospace,Menlo,Consolas,monospace}
+.codeblock{position:relative;margin:0 0 8px}
+.codeblock pre{margin:0;background:#080b10;border:1px solid var(--border);border-radius:10px;padding:10px;overflow-x:auto;font-size:12.5px;font-family:ui-monospace,Menlo,Consolas,monospace;white-space:pre}
+.codeblock button{position:absolute;top:6px;right:6px}
+.evchip{display:inline-block;min-height:28px;background:rgba(59,140,255,.15);color:#9ec5ff;border:1px solid rgba(59,140,255,.5);border-radius:8px;padding:2px 8px;font-size:12px;font-family:ui-monospace,Menlo,Consolas,monospace;cursor:pointer}
+.live{display:none;align-items:center;gap:8px;margin:6px 0;padding:8px 12px;border-radius:10px;background:rgba(227,179,65,.1);border:1px solid rgba(227,179,65,.45);color:var(--warn);font-size:13px}
+.live.on{display:flex}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--warn);animation:pulse 1s infinite}
+@keyframes pulse{50%{opacity:.25}}
+.composer{flex:0 0 auto;display:flex;gap:8px;align-items:flex-end;padding-top:8px;padding-bottom:env(safe-area-inset-bottom)}
+.composer textarea{flex:1}
+.item{padding:9px 11px;border:1px solid var(--border);border-radius:10px;background:var(--bg);margin-bottom:8px;font-size:14px}
+.item .meta{font-size:11px;color:var(--muted);margin-bottom:3px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.tag{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--border);color:var(--muted)}
+.tag.router{color:#9ec5ff;border-color:rgba(59,140,255,.5)}
+.tag.tool{color:var(--warn);border-color:rgba(227,179,65,.5)}
+.tag.ok{color:var(--ok);border-color:rgba(63,185,80,.5)}
+.tag.err{color:var(--err);border-color:rgba(248,81,73,.5)}
+.item details{margin-top:6px}
+.item summary{cursor:pointer;color:var(--muted);font-size:12px;min-height:28px}
+.item pre{margin:6px 0 0;font-size:11.5px;white-space:pre-wrap;word-break:break-word;color:var(--muted)}
+.filters{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
+.filters button{min-height:36px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:999px;padding:4px 14px;font-size:13px;cursor:pointer}
+.filters button.active{background:var(--accent2);border-color:var(--accent);color:#fff}
+.progress{height:10px;border-radius:999px;background:var(--bg);border:1px solid var(--border);overflow:hidden;margin-bottom:6px}
+.progress div{height:100%;width:0;background:var(--ok);transition:width .3s}
+.status-pill{display:inline-block;min-width:28px;text-align:center;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:700;border:1px solid var(--border);margin-right:6px}
 .status-pending{color:var(--muted)}
-.status-in_progress{color:var(--warn);border-color:rgba(210,153,34,.5)}
+.status-in_progress{color:var(--warn);border-color:rgba(227,179,65,.5)}
 .status-done{color:var(--ok);border-color:rgba(63,185,80,.5)}
 .status-skipped{color:#a5d6ff}
 .status-failed{color:var(--err);border-color:rgba(248,81,73,.5)}
-pre.viewer{background:#090c10;border:1px solid var(--border);border-radius:8px;padding:10px;overflow-x:auto;font-size:12px;max-height:280px;white-space:pre-wrap;word-break:break-word}
+.vaultbtn{display:block;width:100%;text-align:left;margin-bottom:6px}
+pre.viewer{margin:0;background:#080b10;border:1px solid var(--border);border-radius:10px;padding:10px;overflow:auto;font-size:12.5px;max-height:34vh;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Menlo,Consolas,monospace}
+.pills{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+.empty{color:var(--muted);font-size:14px;padding:10px;text-align:center}
+#toast{position:fixed;left:50%;bottom:calc(20px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(20px);background:#233044;color:#fff;border:1px solid var(--border);border-radius:999px;padding:10px 18px;font-size:14px;opacity:0;pointer-events:none;transition:all .25s;z-index:50;max-width:90vw}
+#toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+@media (min-width:700px){main{padding:14px}.msg{max-width:80%}}
 </style>
 </head>
 <body>
 <header>
   <h1>Chimera Mobile Console</h1>
-  <div class="row" style="margin:0">
+  <div class="hdr-right">
+    <span id="providerChip" class="badge accent">provider: ...</span>
     <span id="healthBadge" class="badge">Connecting...</span>
     <span id="sseBadge" class="badge">SSE: init</span>
   </div>
 </header>
 <nav id="tabs">
   <button type="button" data-tab="chat" class="active">Chat</button>
-  <button type="button" data-tab="steps">Live Steps</button>
-  <button type="button" data-tab="checklist">Checklist</button>
-  <button type="button" data-tab="artifacts">Artifacts &amp; Evidence</button>
+  <button type="button" data-tab="steps">Live Steps<span id="stepsCount" class="cnt">0</span></button>
+  <button type="button" data-tab="checklist">Checklist<span id="checklistCount" class="cnt">0</span></button>
+  <button type="button" data-tab="artifacts">Vault<span id="vaultCount" class="cnt">0</span></button>
   <button type="button" data-tab="provider">Provider</button>
 </nav>
 <main>
   <section id="panel-chat" class="panel active">
-    <div id="chatFeed" class="feed"></div>
-    <div class="col">
-      <label for="chatPrompt">Prompt</label>
-      <textarea id="chatPrompt" placeholder="Ask Chimera to inspect, analyze, or schedule a task..."></textarea>
+    <div class="scroll" id="chatScroll">
+      <div id="welcome" class="welcome">
+        <h2>Welcome to Chimera</h2>
+        <p>Tap a starter below or type your own task. Chimera picks the tools it needs automatically.</p>
+        <div class="chips">
+          <button type="button" class="chip" data-prompt="List the files in the workspace and summarize the project.">Inspect workspace</button>
+          <button type="button" class="chip" data-prompt="Show which tools, skills and MCP capabilities you can use for security analysis.">What can you do?</button>
+          <button type="button" class="chip" data-prompt="Inspect the binary hardening of /data/data/com.termux/files/usr/bin/bc with REA and summarize the result.">Inspect a binary</button>
+          <button type="button" class="chip" data-prompt="List my scheduled tasks and explain when they will run.">My schedules</button>
+        </div>
+      </div>
+      <div id="chatFeed" class="feed"></div>
     </div>
-    <div class="row" style="margin-top:8px">
+    <div id="liveActivity" class="live"><span class="dot"></span><span id="liveText">Working...</span></div>
+    <div class="composer">
+      <textarea id="chatPrompt" rows="1" placeholder="Ask Chimera anything... (Ctrl+Enter to send)"></textarea>
       <button id="sendBtn" type="button" class="primary">Send</button>
-      <button id="refreshChatBtn" type="button" class="secondary">Refresh History</button>
+    </div>
+    <div class="row" style="margin:8px 0 0">
+      <button id="refreshChatBtn" type="button" class="secondary small">Reload history</button>
     </div>
   </section>
 
   <section id="panel-steps" class="panel">
     <div class="row">
-      <strong style="flex:1">Real-Time Router &amp; Tool Steps</strong>
-      <button id="refreshEventsBtn" type="button" class="secondary">Reload</button>
+      <strong class="grow">Real-Time Router &amp; Tool Steps</strong>
+      <button id="refreshEventsBtn" type="button" class="secondary small">Reload</button>
     </div>
-    <div id="eventsFeed" class="feed"></div>
+    <div id="eventFilters" class="filters">
+      <button type="button" data-filter="all" class="active">All</button>
+      <button type="button" data-filter="router">Router</button>
+      <button type="button" data-filter="tools">Tools</button>
+      <button type="button" data-filter="errors">Errors</button>
+    </div>
+    <div id="eventsFeed" class="scroll"></div>
   </section>
 
   <section id="panel-checklist" class="panel">
     <div class="row">
-      <strong style="flex:1">Task Checklist</strong>
-      <button id="refreshChecklistBtn" type="button" class="secondary">Refresh</button>
+      <strong class="grow">Task Checklist</strong>
+      <button id="refreshChecklistBtn" type="button" class="secondary small">Refresh</button>
     </div>
-    <div id="checklistBox"></div>
+    <div class="progress"><div id="checklistBar"></div></div>
+    <div id="checklistSummary" class="empty" style="text-align:left;padding:0 0 8px">No steps yet.</div>
+    <div id="checklistBox" class="scroll"></div>
   </section>
 
   <section id="panel-artifacts" class="panel">
     <div class="row">
-      <strong style="flex:1">Artifacts &amp; Evidence</strong>
-      <button id="refreshVaultBtn" type="button" class="secondary">Refresh</button>
+      <input id="vaultSearch" type="search" placeholder="Search artifacts and evidence..." class="grow">
+      <button id="refreshVaultBtn" type="button" class="secondary small">Refresh</button>
     </div>
-    <div class="row">
-      <div class="col">
-        <label>Artifacts</label>
-        <div id="artifactsList"></div>
-      </div>
-      <div class="col">
-        <label>Evidence Bundles</label>
-        <div id="evidenceList"></div>
-      </div>
+    <div class="scroll">
+      <label>Artifacts</label>
+      <div id="artifactsList"></div>
+      <label>Evidence bundles</label>
+      <div id="evidenceList"></div>
     </div>
-    <label>Inspector</label>
+    <div class="row" style="margin:8px 0 6px">
+      <strong id="vaultTitle" class="grow">Inspector</strong>
+      <button id="copyVaultBtn" type="button" class="secondary small">Copy</button>
+    </div>
     <pre id="vaultViewer" class="viewer">Select an artifact or evidence item to inspect.</pre>
   </section>
 
   <section id="panel-provider" class="panel">
-    <div class="row">
-      <div class="col">
-        <label for="providerSelect">Provider</label>
-        <select id="providerSelect"></select>
+    <div class="scroll">
+      <div id="providerPills" class="pills"></div>
+      <div class="row">
+        <div class="col">
+          <label for="providerSelect">Provider</label>
+          <select id="providerSelect"></select>
+        </div>
+        <div class="col">
+          <label for="routeModeSelect">Capability routing</label>
+          <select id="routeModeSelect">
+            <option value="heuristic">heuristic (fast)</option>
+            <option value="ai">ai (AI picks tools)</option>
+            <option value="off">off (all tools)</option>
+          </select>
+        </div>
       </div>
-      <div class="col">
-        <label for="routeModeSelect">Route Mode</label>
-        <select id="routeModeSelect">
-          <option value="heuristic">heuristic</option>
-          <option value="ai">ai</option>
-          <option value="off">off</option>
-        </select>
+      <div class="row">
+        <div class="col">
+          <label for="modelInput">Model</label>
+          <input id="modelInput" type="text" placeholder="Model identifier" autocapitalize="off" autocomplete="off">
+        </div>
+        <div class="col">
+          <label for="baseUrlInput">Base URL (optional)</label>
+          <input id="baseUrlInput" type="text" placeholder="https://... or http://127.0.0.1:..." autocapitalize="off" autocomplete="off">
+        </div>
       </div>
-    </div>
-    <div class="row">
-      <div class="col">
-        <label for="modelInput">Model</label>
-        <input id="modelInput" type="text" placeholder="Model identifier">
+      <div class="row">
+        <button id="applyProviderBtn" type="button" class="primary">Apply settings</button>
+        <span id="providerStatus" class="badge"></span>
       </div>
-      <div class="col">
-        <label for="baseUrlInput">Base URL (optional)</label>
-        <input id="baseUrlInput" type="text" placeholder="https://... or http://127.0.0.1:...">
-      </div>
-    </div>
-    <div class="row">
-      <button id="applyProviderBtn" type="button" class="primary">Apply Provider Settings</button>
-      <span id="providerStatus" class="badge"></span>
     </div>
   </section>
 </main>
+<div id="toast"></div>
 <script>
 (function(){
   const $ = (id) => document.getElementById(id);
   const tabs = document.querySelectorAll('#tabs button');
-  tabs.forEach((btn) => {
-    btn.addEventListener('click', () => {
-      tabs.forEach((b) => b.classList.remove('active'));
-      document.querySelectorAll('section.panel').forEach((p) => p.classList.remove('active'));
-      btn.classList.add('active');
-      $('panel-' + btn.dataset.tab).classList.add('active');
-    });
-  });
+  let busy = false;
+  let allEvents = [];
+  let eventFilter = 'all';
+  let artifactsData = [];
+  let evidenceData = [];
+  let providersInfo = {};
+  let vaultCurrentText = '';
 
   function el(tag, cls, text){
     const node = document.createElement(tag);
@@ -303,143 +377,205 @@ pre.viewer{background:#090c10;border:1px solid var(--border);border-radius:8px;p
     return node;
   }
 
+  function toast(text){
+    const t = $('toast');
+    t.textContent = text;
+    t.classList.add('show');
+    clearTimeout(toast._h);
+    toast._h = setTimeout(() => t.classList.remove('show'), 1800);
+  }
+
+  async function copyText(text){
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      toast('Copied');
+    } catch (e) {
+      toast('Copy failed');
+    }
+  }
+
+  function switchTab(name){
+    tabs.forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
+    document.querySelectorAll('section.panel').forEach((p) => p.classList.remove('active'));
+    $('panel-' + name).classList.add('active');
+  }
+  tabs.forEach((btn) => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  });
+
   async function apiJson(url, opts){
     const res = await fetch(url, opts || {});
-    const data = await res.json();
+    let data = {};
+    try { data = await res.json(); } catch (e) { data = {error: 'Invalid server response'}; }
     return {status: res.status, data: data};
   }
 
+  /* ---------- Safe markdown renderer (DOM nodes only) ---------- */
+  const INLINE_RE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|ev_[a-f0-9]{64})/g;
+
+  function renderInline(parent, text){
+    let last = 0;
+    let m;
+    INLINE_RE.lastIndex = 0;
+    while ((m = INLINE_RE.exec(text)) !== null) {
+      if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+      const tok = m[0];
+      if (tok.startsWith('`')) {
+        parent.appendChild(el('code', 'inline', tok.slice(1, -1)));
+      } else if (tok.startsWith('**')) {
+        parent.appendChild(el('strong', '', tok.slice(2, -2)));
+      } else {
+        const b = el('button', 'evchip', tok.slice(0, 15) + '...');
+        b.type = 'button';
+        b.title = tok;
+        b.addEventListener('click', () => openEvidence(tok));
+        parent.appendChild(b);
+      }
+      last = m.index + tok.length;
+    }
+    if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+  }
+
+  function renderMarkdown(container, text){
+    const lines = String(text || '').split('\n');
+    let i = 0;
+    let list = null;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (line.trim().startsWith('```')) {
+        const buf = [];
+        i += 1;
+        while (i < lines.length && !lines[i].trim().startsWith('```')) { buf.push(lines[i]); i += 1; }
+        i += 1;
+        const wrap = el('div', 'codeblock');
+        const pre = el('pre', '', buf.join('\n'));
+        const cb = el('button', 'secondary small', 'Copy');
+        cb.type = 'button';
+        cb.addEventListener('click', () => copyText(buf.join('\n')));
+        wrap.appendChild(pre);
+        wrap.appendChild(cb);
+        container.appendChild(wrap);
+        list = null;
+        continue;
+      }
+      const bullet = line.match(/^\s*[-*]\s+(.*)$/);
+      if (bullet) {
+        if (!list) { list = el('ul'); container.appendChild(list); }
+        const li = el('li');
+        renderInline(li, bullet[1]);
+        list.appendChild(li);
+        i += 1;
+        continue;
+      }
+      list = null;
+      if (line.trim() === '') { i += 1; continue; }
+      const heading = line.match(/^#{1,6}\s+(.*)$/);
+      const p = el('p');
+      if (heading) {
+        const s = el('strong');
+        renderInline(s, heading[1]);
+        p.appendChild(s);
+      } else {
+        renderInline(p, line);
+      }
+      container.appendChild(p);
+      i += 1;
+    }
+  }
+
+  /* ---------- Health ---------- */
   async function refreshHealth(){
     try {
       const r = await apiJson('/api/health');
       const d = r.data || {};
       const badge = $('healthBadge');
-      badge.textContent = (d.ok ? 'OK' : 'WARN') + ' | ' + (d.provider || '') + ' | ' + (d.rss_mb || 0) + 'MB';
+      badge.textContent = (d.ok ? 'OK' : 'WARN') + ' | ' + (d.rss_mb || 0) + ' MB';
       badge.className = 'badge ' + (d.ok ? 'ok' : 'err');
+      $('providerChip').textContent = (d.provider || '?') + ' / ' + (d.model || '?');
     } catch (e) {
       $('healthBadge').textContent = 'Offline';
       $('healthBadge').className = 'badge err';
     }
   }
 
+  /* ---------- Chat ---------- */
+  function updateWelcome(){
+    $('welcome').style.display = $('chatFeed').children.length ? 'none' : 'block';
+  }
+
   function appendChatMsg(role, text){
     const feed = $('chatFeed');
     const div = el('div', 'msg ' + role);
-    div.textContent = role.toUpperCase() + ': ' + text;
+    const meta = el('div', 'meta');
+    const who = role === 'user' ? 'You' : (role === 'error' ? 'Error' : 'Chimera');
+    meta.appendChild(el('span', '', who + ' · ' + new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})));
+    if (role === 'assistant') {
+      const cb = el('button', 'secondary small', 'Copy');
+      cb.type = 'button';
+      cb.addEventListener('click', () => copyText(text));
+      meta.appendChild(cb);
+    }
+    div.appendChild(meta);
+    if (role === 'assistant') {
+      renderMarkdown(div, text);
+    } else {
+      div.appendChild(document.createTextNode(text));
+    }
     feed.appendChild(div);
-    feed.scrollTop = feed.scrollHeight;
+    updateWelcome();
+    const sc = $('chatScroll');
+    sc.scrollTop = sc.scrollHeight;
   }
 
   async function refreshChatHistory(){
     const r = await apiJson('/api/chat/history');
-    const feed = $('chatFeed');
-    feed.textContent = '';
+    $('chatFeed').textContent = '';
     ((r.data && r.data.messages) || []).forEach((m) => {
       appendChatMsg(m.role || 'assistant', m.content || '');
     });
+    updateWelcome();
   }
 
-  function appendEventItem(ev){
-    const feed = $('eventsFeed');
-    const box = el('div', 'item');
-    const meta = el('div', 'meta', '#' + (ev.id || '-') + ' ' + (ev.type || 'event') + ' @ ' + (ev.timestamp || ''));
-    const body = el('div', '', JSON.stringify(ev));
-    box.appendChild(meta);
-    box.appendChild(body);
-    feed.appendChild(box);
-    feed.scrollTop = feed.scrollHeight;
-  }
-
-  async function refreshEventsHistory(){
-    const r = await apiJson('/api/events/history');
-    const feed = $('eventsFeed');
-    feed.textContent = '';
-    ((r.data && r.data.events) || []).forEach(appendEventItem);
-  }
-
-  function renderChecklist(steps){
-    const box = $('checklistBox');
-    box.textContent = '';
-    if (!steps || !steps.length){
-      box.appendChild(el('div', 'item', 'No checklist steps recorded yet.'));
-      return;
+  function setLive(text){
+    const box = $('liveActivity');
+    if (text) {
+      $('liveText').textContent = text;
+      box.classList.add('on');
+    } else {
+      box.classList.remove('on');
     }
-    steps.forEach((s) => {
-      const row = el('div', 'item');
-      const pill = el('span', 'status-pill status-' + (s.status || 'pending'), s.status || 'pending');
-      const title = el('span', '', ' ' + (s.title || ''));
-      row.appendChild(pill);
-      row.appendChild(title);
-      box.appendChild(row);
-    });
   }
 
-  async function refreshChecklist(){
-    const r = await apiJson('/api/checklist');
-    renderChecklist((r.data && r.data.steps) || []);
+  function autoGrow(){
+    const ta = $('chatPrompt');
+    ta.style.height = 'auto';
+    ta.style.height = Math.min(ta.scrollHeight, 160) + 'px';
   }
 
-  async function refreshVault(){
-    const [arts, evs] = await Promise.all([apiJson('/api/artifacts'), apiJson('/api/evidence')]);
-    const aBox = $('artifactsList');
-    aBox.textContent = '';
-    ((arts.data && arts.data.artifacts) || []).forEach((a) => {
-      const btn = el('button', 'secondary', a.name + ' (' + a.bytes + ' B)');
-      btn.type = 'button';
-      btn.style.display = 'block';
-      btn.style.width = '100%';
-      btn.style.marginBottom = '6px';
-      btn.addEventListener('click', async () => {
-        const d = await apiJson('/api/artifacts/' + encodeURIComponent(a.name));
-        $('vaultViewer').textContent = JSON.stringify(d.data, null, 2);
-      });
-      aBox.appendChild(btn);
-    });
-    const eBox = $('evidenceList');
-    eBox.textContent = '';
-    ((evs.data && evs.data.evidence) || []).forEach((ev) => {
-      const btn = el('button', 'secondary', (ev.operation || 'ev') + ': ' + String(ev.evidence_id || '').slice(0, 18) + '...');
-      btn.type = 'button';
-      btn.style.display = 'block';
-      btn.style.width = '100%';
-      btn.style.marginBottom = '6px';
-      btn.addEventListener('click', async () => {
-        const d = await apiJson('/api/evidence/' + encodeURIComponent(ev.evidence_id));
-        $('vaultViewer').textContent = JSON.stringify(d.data, null, 2);
-      });
-      eBox.appendChild(btn);
-    });
-  }
-
-  async function refreshProviders(){
-    const r = await apiJson('/api/providers');
-    const d = r.data || {};
-    const sel = $('providerSelect');
-    sel.textContent = '';
-    (d.supported_providers || []).forEach((p) => {
-      const opt = el('option', '', p);
-      opt.value = p;
-      if (p === d.active_provider) opt.selected = true;
-      sel.appendChild(opt);
-    });
-    $('routeModeSelect').value = d.route_mode || 'heuristic';
-    $('modelInput').value = d.active_model || '';
-    $('baseUrlInput').value = d.active_base_url || '';
-    $('providerStatus').textContent = (d.active_provider || '') + ' / ' + (d.active_model || '');
-  }
-
-  $('sendBtn').addEventListener('click', async () => {
-    const promptEl = $('chatPrompt');
-    const text = promptEl.value.trim();
-    if (!text) return;
+  async function sendPrompt(text){
+    if (busy) return;
+    const clean = String(text || '').trim();
+    if (!clean) return;
+    busy = true;
     $('sendBtn').disabled = true;
-    appendChatMsg('user', text);
-    promptEl.value = '';
+    appendChatMsg('user', clean);
+    $('chatPrompt').value = '';
+    autoGrow();
+    setLive('Thinking...');
     try {
       const r = await apiJson('/api/chat', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({prompt: text})
+        body: JSON.stringify({prompt: clean})
       });
       const d = r.data || {};
       if (d.ok) {
@@ -451,8 +587,229 @@ pre.viewer{background:#090c10;border:1px solid var(--border);border-radius:8px;p
     } catch (e) {
       appendChatMsg('error', String(e));
     } finally {
+      busy = false;
       $('sendBtn').disabled = false;
+      setLive('');
     }
+  }
+
+  $('sendBtn').addEventListener('click', () => sendPrompt($('chatPrompt').value));
+  $('chatPrompt').addEventListener('input', autoGrow);
+  $('chatPrompt').addEventListener('keydown', (e) => {
+    const coarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey || (!e.shiftKey && !coarse))) {
+      e.preventDefault();
+      sendPrompt($('chatPrompt').value);
+    }
+  });
+  document.querySelectorAll('.chip').forEach((c) => {
+    c.addEventListener('click', () => sendPrompt(c.dataset.prompt || ''));
+  });
+
+  /* ---------- Live steps ---------- */
+  function eventCategory(ev){
+    const t = ev.type || '';
+    if (t === 'chat_error' || (t === 'tool_result' && ev.ok === false)) return 'errors';
+    if (t === 'tool_call' || t === 'tool_result') return 'tools';
+    if (t === 'capabilities_selected' || t === 'capabilities_hot_mounted' || t === 'turn_start' || t === 'promise_intercepted' || t === 'provider_changed') return 'router';
+    return 'other';
+  }
+
+  function eventSummary(ev){
+    const t = ev.type || 'event';
+    const n = (a) => (Array.isArray(a) ? a.length : 0);
+    if (t === 'capabilities_selected') return 'Router picked ' + n(ev.selected_tools) + ' tools, ' + n(ev.selected_skills) + ' skills, ' + n(ev.selected_mcp) + ' MCP (' + (ev.execution_mode || 'solo') + ')';
+    if (t === 'capabilities_hot_mounted') return 'Hot-mounted +' + n(ev.tools) + ' tools, +' + n(ev.skills) + ' skills, +' + n(ev.mcp) + ' MCP';
+    if (t === 'turn_start') return 'Turn ' + (ev.step || '?') + '/' + (ev.max_turns || '?') + ' on ' + (ev.provider || '') + '/' + (ev.model || '');
+    if (t === 'tool_call') return 'Calling ' + (ev.tool || '?');
+    if (t === 'tool_result') return (ev.tool || '?') + (ev.ok === false ? ' failed' : ' finished');
+    if (t === 'steps_updated') return 'Checklist updated (' + n(ev.steps) + ' steps)';
+    if (t === 'final_answer') return 'Final answer ready';
+    if (t === 'chat_error') return 'Error: ' + (ev.error || 'unknown');
+    if (t === 'promise_intercepted') return 'Forced tool execution (unfulfilled promise)';
+    if (t === 'provider_changed') return 'Provider -> ' + (ev.provider || '') + ' / ' + (ev.model || '');
+    return t;
+  }
+
+  function buildEventItem(ev){
+    const box = el('div', 'item');
+    const meta = el('div', 'meta');
+    const cat = eventCategory(ev);
+    let tagCls = 'tag';
+    if (cat === 'router') tagCls += ' router';
+    if (cat === 'tools') tagCls += ' tool';
+    if (cat === 'errors') tagCls += ' err';
+    meta.appendChild(el('span', tagCls, ev.type || 'event'));
+    meta.appendChild(el('span', '', '#' + (ev.id || '-') + ' · ' + (ev.timestamp || '')));
+    box.appendChild(meta);
+    box.appendChild(el('div', '', eventSummary(ev)));
+    const det = el('details');
+    det.appendChild(el('summary', '', 'Raw data'));
+    det.appendChild(el('pre', '', JSON.stringify(ev, null, 2)));
+    box.appendChild(det);
+    return box;
+  }
+
+  function renderEvents(){
+    const feed = $('eventsFeed');
+    feed.textContent = '';
+    const shown = allEvents.filter((ev) => eventFilter === 'all' || eventCategory(ev) === eventFilter);
+    if (!shown.length) {
+      feed.appendChild(el('div', 'empty', 'No events yet. Send a chat message to see live router and tool steps.'));
+    }
+    shown.slice(-300).forEach((ev) => feed.appendChild(buildEventItem(ev)));
+    feed.scrollTop = feed.scrollHeight;
+    $('stepsCount').textContent = String(allEvents.length);
+  }
+
+  function pushEvent(ev){
+    allEvents.push(ev);
+    if (allEvents.length > 500) allEvents.shift();
+    renderEvents();
+  }
+
+  async function refreshEventsHistory(){
+    const r = await apiJson('/api/events/history');
+    allEvents = (r.data && r.data.events) || [];
+    renderEvents();
+  }
+
+  document.querySelectorAll('#eventFilters button').forEach((b) => {
+    b.addEventListener('click', () => {
+      eventFilter = b.dataset.filter || 'all';
+      document.querySelectorAll('#eventFilters button').forEach((x) => x.classList.toggle('active', x === b));
+      renderEvents();
+    });
+  });
+
+  function liveFromEvent(ev){
+    if (!busy) return;
+    const t = ev.type;
+    if (t === 'capabilities_selected') setLive('Router: ' + (ev.selected_tools || []).length + ' tools selected');
+    else if (t === 'turn_start') setLive('Step ' + ev.step + '/' + ev.max_turns + ' thinking...');
+    else if (t === 'tool_call') setLive('Running ' + ev.tool + '...');
+    else if (t === 'tool_result') setLive((ev.tool || 'tool') + (ev.ok === false ? ' failed' : ' done'));
+    else if (t === 'capabilities_hot_mounted') setLive('Mounted extra capabilities');
+  }
+
+  /* ---------- Checklist ---------- */
+  const STATUS_ICON = {done: '✓', in_progress: '→', pending: '○', skipped: '–', failed: '✗'};
+
+  function renderChecklist(steps){
+    const box = $('checklistBox');
+    box.textContent = '';
+    const list = steps || [];
+    $('checklistCount').textContent = String(list.length);
+    if (!list.length) {
+      $('checklistBar').style.width = '0%';
+      $('checklistSummary').textContent = 'No steps yet.';
+      box.appendChild(el('div', 'empty', 'No checklist steps recorded yet.'));
+      return;
+    }
+    const done = list.filter((s) => s.status === 'done').length;
+    $('checklistBar').style.width = Math.round((done / list.length) * 100) + '%';
+    $('checklistSummary').textContent = done + ' of ' + list.length + ' done';
+    list.forEach((s) => {
+      const row = el('div', 'item');
+      const st = s.status || 'pending';
+      row.appendChild(el('span', 'status-pill status-' + st, STATUS_ICON[st] || '○'));
+      row.appendChild(el('span', '', s.title || ''));
+      box.appendChild(row);
+    });
+  }
+
+  async function refreshChecklist(){
+    const r = await apiJson('/api/checklist');
+    renderChecklist((r.data && r.data.steps) || []);
+  }
+
+  /* ---------- Vault ---------- */
+  function vaultText(data){
+    if (data && typeof data.content === 'string') return data.content;
+    if (data && typeof data.payload_text === 'string') return data.payload_text;
+    return JSON.stringify(data, null, 2);
+  }
+
+  async function inspect(title, url){
+    $('vaultTitle').textContent = title;
+    $('vaultViewer').textContent = 'Loading...';
+    const d = await apiJson(url);
+    vaultCurrentText = vaultText(d.data);
+    $('vaultViewer').textContent = vaultCurrentText;
+  }
+
+  async function openEvidence(id){
+    switchTab('artifacts');
+    await inspect('Evidence ' + id.slice(0, 18) + '...', '/api/evidence/' + encodeURIComponent(id));
+  }
+
+  function renderVault(){
+    const q = $('vaultSearch').value.trim().toLowerCase();
+    const aBox = $('artifactsList');
+    aBox.textContent = '';
+    const arts = artifactsData.filter((a) => !q || String(a.name || '').toLowerCase().includes(q));
+    if (!arts.length) aBox.appendChild(el('div', 'empty', 'No artifacts'));
+    arts.forEach((a) => {
+      const btn = el('button', 'secondary vaultbtn', a.name + ' (' + a.bytes + ' B)');
+      btn.type = 'button';
+      btn.addEventListener('click', () => inspect(a.name, '/api/artifacts/' + encodeURIComponent(a.name)));
+      aBox.appendChild(btn);
+    });
+    const eBox = $('evidenceList');
+    eBox.textContent = '';
+    const evs = evidenceData.filter((ev) => !q || (String(ev.operation || '') + ' ' + String(ev.evidence_id || '')).toLowerCase().includes(q));
+    if (!evs.length) eBox.appendChild(el('div', 'empty', 'No evidence'));
+    evs.forEach((ev) => {
+      const btn = el('button', 'secondary vaultbtn', (ev.operation || 'ev') + ': ' + String(ev.evidence_id || '').slice(0, 18) + '...');
+      btn.type = 'button';
+      btn.addEventListener('click', () => inspect('Evidence ' + String(ev.evidence_id || '').slice(0, 18) + '...', '/api/evidence/' + encodeURIComponent(ev.evidence_id)));
+      eBox.appendChild(btn);
+    });
+    $('vaultCount').textContent = String(artifactsData.length + evidenceData.length);
+  }
+
+  async function refreshVault(){
+    const [arts, evs] = await Promise.all([apiJson('/api/artifacts'), apiJson('/api/evidence')]);
+    artifactsData = (arts.data && arts.data.artifacts) || [];
+    evidenceData = (evs.data && evs.data.evidence) || [];
+    renderVault();
+  }
+
+  $('vaultSearch').addEventListener('input', renderVault);
+  $('copyVaultBtn').addEventListener('click', () => { if (vaultCurrentText) copyText(vaultCurrentText); });
+
+  /* ---------- Provider ---------- */
+  async function refreshProviders(){
+    const r = await apiJson('/api/providers');
+    const d = r.data || {};
+    providersInfo = d;
+    const sel = $('providerSelect');
+    sel.textContent = '';
+    (d.supported_providers || []).forEach((p) => {
+      const opt = el('option', '', p);
+      opt.value = p;
+      if (p === d.active_provider) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    const pills = $('providerPills');
+    pills.textContent = '';
+    const ready = d.ready_providers || [];
+    (d.supported_providers || []).filter((p) => p !== 'auto').forEach((p) => {
+      const isReady = ready.indexOf(p) !== -1;
+      pills.appendChild(el('span', 'badge ' + (isReady ? 'ok' : ''), p + (isReady ? ' · ready' : ' · no key')));
+    });
+    $('routeModeSelect').value = d.route_mode || 'heuristic';
+    $('modelInput').value = d.active_model || '';
+    $('baseUrlInput').value = d.active_base_url || '';
+    $('providerStatus').textContent = (d.active_provider || '') + ' / ' + (d.active_model || '');
+    $('providerChip').textContent = (d.active_provider || '?') + ' / ' + (d.active_model || '?');
+  }
+
+  $('providerSelect').addEventListener('change', () => {
+    const p = $('providerSelect').value;
+    const dm = (providersInfo.default_models || {})[p];
+    $('modelInput').value = dm || '';
+    $('baseUrlInput').value = '';
   });
 
   $('applyProviderBtn').addEventListener('click', async () => {
@@ -472,9 +829,11 @@ pre.viewer{background:#090c10;border:1px solid var(--border);border-radius:8px;p
     const d = r.data || {};
     if (r.status === 200 && d.ok) {
       $('providerStatus').textContent = 'Updated: ' + d.active_provider + ' / ' + d.active_model;
-      await refreshHealth();
+      toast('Provider updated');
+      await Promise.all([refreshHealth(), refreshProviders()]);
     } else {
       $('providerStatus').textContent = 'Error: ' + (d.error || r.status);
+      toast('Provider update failed');
     }
   });
 
@@ -503,7 +862,8 @@ pre.viewer{background:#090c10;border:1px solid var(--border);border-radius:8px;p
       es.addEventListener(t, (msg) => {
         try {
           const parsed = JSON.parse(msg.data);
-          appendEventItem(parsed);
+          pushEvent(parsed);
+          liveFromEvent(parsed);
           if (t === 'steps_updated' && parsed.steps) renderChecklist(parsed.steps);
           if (t === 'provider_changed') refreshProviders();
         } catch (e) {}
@@ -518,6 +878,7 @@ pre.viewer{background:#090c10;border:1px solid var(--border);border-radius:8px;p
   refreshChecklist();
   refreshVault();
   startSSE();
+  setInterval(refreshHealth, 15000);
 })();
 </script>
 </body>
