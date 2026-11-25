@@ -2009,13 +2009,17 @@ class _ChimeraRequestHandler(BaseHTTPRequestHandler):
             query = parse_qs(parsed.query)
             session = self.server.chimera_session
 
-            if raw_path == "/":
+            if raw_path in ("/", "/index.html", "/ui", "/chat"):
                 self._send_bytes(
                     200,
                     "text/html; charset=utf-8",
                     MOBILE_SPA_HTML.encode("utf-8"),
                     send_body=send_body,
                 )
+                return
+
+            if raw_path == "/favicon.ico":
+                self._send_bytes(204, "image/x-icon", b"", send_body=False)
                 return
 
             if raw_path == "/api/health":
