@@ -149,25 +149,27 @@ MOBILE_SPA_HTML: str = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0b0f14">
-<title>Chimera Mobile Console</title>
+<meta name="theme-color" content="#000000">
+<title>Chimera v2 · GrokBot Console</title>
 <style>
-:root{--bg:#0b0f14;--card:#141a22;--card2:#1a222c;--border:#2a3441;--fg:#e8eef5;--muted:#8896a6;--accent:#3b8cff;--accent2:#1f6feb;--ok:#3fb950;--warn:#e3b341;--err:#f85149;--radius:12px}
+:root{--bg:#000000;--card:#121212;--card2:#1C1C1E;--border:#2a2d32;--fg:#f2f4f7;--muted:#8e949e;--accent:#1d9bf0;--accent2:#1578be;--ok:#1CCF82;--warn:#e3b341;--err:#f85149;--radius:14px}
+body[data-theme="charcoal"]{--bg:#0b0f14;--card:#141a22;--card2:#1a222c;--border:#2a3441}
+body[data-theme="light"]{--bg:#f4f6f8;--card:#ffffff;--card2:#eef1f4;--border:#d5dbe3;--fg:#111827;--muted:#5b6472;--accent:#1d9bf0;--accent2:#0c64c1}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{height:100%}
 body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg);font-size:16px;line-height:1.5;display:flex;flex-direction:column;height:100vh;height:100dvh;overflow:hidden}
 header{flex:0 0 auto;background:var(--card);border-bottom:1px solid var(--border);padding:10px 14px;padding-top:calc(10px + env(safe-area-inset-top));display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
 header h1{margin:0;font-size:17px;font-weight:700;letter-spacing:.2px}
 .hdr-right{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
-.badge{font-size:12px;padding:4px 9px;border-radius:999px;background:var(--card2);border:1px solid var(--border);color:var(--muted);white-space:nowrap;max-width:60vw;overflow:hidden;text-overflow:ellipsis}
-.badge.ok{color:var(--ok);border-color:rgba(63,185,80,.5)}
+.badge{font-size:12px;padding:4px 10px;border-radius:999px;background:var(--card2);border:1px solid var(--border);color:var(--muted);white-space:nowrap;max-width:58vw;overflow:hidden;text-overflow:ellipsis}
+.badge.ok{color:var(--ok);border-color:rgba(28,207,130,.5)}
 .badge.err{color:var(--err);border-color:rgba(248,81,73,.5)}
-.badge.accent{color:#9ec5ff;border-color:rgba(59,140,255,.5)}
+.badge.accent{color:var(--accent);border-color:rgba(29,155,240,.5)}
 nav{flex:0 0 auto;display:flex;gap:6px;padding:8px 10px;background:var(--bg);border-bottom:1px solid var(--border);overflow-x:auto;scrollbar-width:none}
 nav::-webkit-scrollbar{display:none}
-nav button{flex:0 0 auto;min-height:44px;background:var(--card);color:var(--fg);border:1px solid var(--border);border-radius:10px;padding:8px 14px;font-size:14px;cursor:pointer;white-space:nowrap}
-nav button.active{background:var(--accent2);border-color:var(--accent);color:#fff;font-weight:600}
-nav .cnt{display:inline-block;min-width:20px;margin-left:6px;padding:0 6px;border-radius:999px;background:rgba(255,255,255,.14);font-size:11px;line-height:18px;text-align:center}
+nav button{flex:0 0 auto;min-height:44px;background:var(--card);color:var(--fg);border:1px solid var(--border);border-radius:999px;padding:8px 14px;font-size:14px;cursor:pointer;white-space:nowrap}
+nav button.active{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+nav .cnt{display:inline-block;min-width:20px;margin-left:6px;padding:0 6px;border-radius:999px;background:rgba(255,255,255,.16);font-size:11px;line-height:18px;text-align:center}
 main{flex:1 1 auto;min-height:0;width:100%;max-width:980px;margin:0 auto;padding:10px;display:flex;flex-direction:column}
 section.panel{display:none;flex:1 1 auto;min-height:0;background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:12px;flex-direction:column;overflow:hidden}
 section.panel.active{display:flex}
@@ -176,73 +178,74 @@ section.panel.active{display:flex}
 .col{display:flex;flex-direction:column;gap:5px;flex:1 1 200px}
 .grow{flex:1}
 label{font-size:12px;color:var(--muted)}
-input,select,textarea{width:100%;min-height:44px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:10px;padding:10px 12px;font-size:16px;font-family:inherit}
+input,select,textarea{width:100%;min-height:44px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:12px;padding:10px 12px;font-size:16px;font-family:inherit}
 input:focus,select:focus,textarea:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 textarea{resize:none;line-height:1.4;max-height:160px}
-button.primary{min-height:44px;background:var(--accent2);color:#fff;border:0;border-radius:10px;padding:10px 18px;font-weight:600;font-size:15px;cursor:pointer}
-button.secondary{min-height:44px;background:var(--card2);color:var(--fg);border:1px solid var(--border);border-radius:10px;padding:8px 14px;font-size:14px;cursor:pointer}
-button.small{min-height:32px;padding:4px 10px;font-size:12px;border-radius:8px}
+button.primary{min-height:44px;background:var(--accent);color:#fff;border:0;border-radius:999px;padding:10px 18px;font-weight:600;font-size:15px;cursor:pointer}
+button.secondary{min-height:44px;background:var(--card2);color:var(--fg);border:1px solid var(--border);border-radius:12px;padding:8px 14px;font-size:14px;cursor:pointer}
+button.small{min-height:34px;padding:4px 12px;font-size:12px;border-radius:999px}
 button:disabled{opacity:.55;cursor:not-allowed}
 .welcome{padding:16px;border:1px dashed var(--border);border-radius:var(--radius);background:var(--card2);margin-bottom:10px}
 .welcome h2{margin:0 0 6px;font-size:16px}
 .welcome p{margin:0 0 10px;color:var(--muted);font-size:14px}
 .chips{display:flex;gap:8px;flex-wrap:wrap}
 .chip{min-height:40px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:999px;padding:8px 14px;font-size:13px;cursor:pointer}
-.chip:active{background:var(--accent2)}
+.chip:active{background:var(--accent);color:#fff}
 .feed{display:flex;flex-direction:column;gap:10px;padding:2px 2px 8px}
-.msg{max-width:92%;padding:10px 12px;border-radius:14px;border:1px solid var(--border);background:var(--bg);word-break:break-word;font-size:15px}
+.msg{max-width:92%;padding:10px 13px;border-radius:16px;border:1px solid var(--border);background:var(--bg);word-break:break-word;font-size:15px}
 .msg.user{align-self:flex-end;background:var(--accent2);border-color:var(--accent);color:#fff;border-bottom-right-radius:4px;white-space:pre-wrap}
 .msg.assistant{align-self:flex-start;border-bottom-left-radius:4px}
 .msg.error{align-self:stretch;max-width:100%;border-color:rgba(248,81,73,.6);color:#ffb4ae}
 .msg .meta{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11px;color:var(--muted);margin-bottom:4px}
-.msg.user .meta{color:#cfe2ff}
+.msg.user .meta{color:#d8eeff}
 .msg p{margin:0 0 8px}
 .msg p:last-child{margin-bottom:0}
 .msg ul{margin:0 0 8px;padding-left:20px}
-.msg code.inline{background:#0a0e13;border:1px solid var(--border);border-radius:5px;padding:1px 5px;font-size:13px;font-family:ui-monospace,Menlo,Consolas,monospace}
+.msg code.inline{background:var(--card2);border:1px solid var(--border);border-radius:6px;padding:1px 5px;font-size:13px;font-family:ui-monospace,Menlo,Consolas,monospace}
 .codeblock{position:relative;margin:0 0 8px}
-.codeblock pre{margin:0;background:#080b10;border:1px solid var(--border);border-radius:10px;padding:10px;overflow-x:auto;font-size:12.5px;font-family:ui-monospace,Menlo,Consolas,monospace;white-space:pre}
+.codeblock pre{margin:0;background:#07090c;color:#e8eef5;border:1px solid var(--border);border-radius:10px;padding:10px;overflow-x:auto;font-size:12.5px;font-family:ui-monospace,Menlo,Consolas,monospace;white-space:pre}
 .codeblock button{position:absolute;top:6px;right:6px}
-.evchip{display:inline-block;min-height:28px;background:rgba(59,140,255,.15);color:#9ec5ff;border:1px solid rgba(59,140,255,.5);border-radius:8px;padding:2px 8px;font-size:12px;font-family:ui-monospace,Menlo,Consolas,monospace;cursor:pointer}
-.live{display:none;align-items:center;gap:8px;margin:6px 0;padding:8px 12px;border-radius:10px;background:rgba(227,179,65,.1);border:1px solid rgba(227,179,65,.45);color:var(--warn);font-size:13px}
+.evchip{display:inline-block;min-height:28px;background:rgba(29,155,240,.15);color:var(--accent);border:1px solid rgba(29,155,240,.5);border-radius:999px;padding:2px 9px;font-size:12px;font-family:ui-monospace,Menlo,Consolas,monospace;cursor:pointer}
+.live{display:none;align-items:center;gap:8px;margin:6px 0;padding:8px 12px;border-radius:999px;background:rgba(227,179,65,.12);border:1px solid rgba(227,179,65,.45);color:var(--warn);font-size:13px}
 .live.on{display:flex}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--warn);animation:pulse 1s infinite}
 @keyframes pulse{50%{opacity:.25}}
 .composer{flex:0 0 auto;display:flex;gap:8px;align-items:flex-end;padding-top:8px;padding-bottom:env(safe-area-inset-bottom)}
-.composer textarea{flex:1}
-.item{padding:9px 11px;border:1px solid var(--border);border-radius:10px;background:var(--bg);margin-bottom:8px;font-size:14px}
+.composer textarea{flex:1;border-radius:20px}
+.item{padding:9px 11px;border:1px solid var(--border);border-radius:12px;background:var(--bg);margin-bottom:8px;font-size:14px}
 .item .meta{font-size:11px;color:var(--muted);margin-bottom:3px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .tag{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--border);color:var(--muted)}
-.tag.router{color:#9ec5ff;border-color:rgba(59,140,255,.5)}
+.tag.router{color:var(--accent);border-color:rgba(29,155,240,.5)}
 .tag.tool{color:var(--warn);border-color:rgba(227,179,65,.5)}
-.tag.ok{color:var(--ok);border-color:rgba(63,185,80,.5)}
+.tag.ok{color:var(--ok);border-color:rgba(28,207,130,.5)}
 .tag.err{color:var(--err);border-color:rgba(248,81,73,.5)}
 .item details{margin-top:6px}
 .item summary{cursor:pointer;color:var(--muted);font-size:12px;min-height:28px}
 .item pre{margin:6px 0 0;font-size:11.5px;white-space:pre-wrap;word-break:break-word;color:var(--muted)}
 .filters{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
 .filters button{min-height:36px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:999px;padding:4px 14px;font-size:13px;cursor:pointer}
-.filters button.active{background:var(--accent2);border-color:var(--accent);color:#fff}
+.filters button.active{background:var(--accent);border-color:var(--accent);color:#fff}
 .progress{height:10px;border-radius:999px;background:var(--bg);border:1px solid var(--border);overflow:hidden;margin-bottom:6px}
 .progress div{height:100%;width:0;background:var(--ok);transition:width .3s}
 .status-pill{display:inline-block;min-width:28px;text-align:center;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:700;border:1px solid var(--border);margin-right:6px}
 .status-pending{color:var(--muted)}
 .status-in_progress{color:var(--warn);border-color:rgba(227,179,65,.5)}
-.status-done{color:var(--ok);border-color:rgba(63,185,80,.5)}
+.status-done{color:var(--ok);border-color:rgba(28,207,130,.5)}
 .status-skipped{color:#a5d6ff}
 .status-failed{color:var(--err);border-color:rgba(248,81,73,.5)}
 .vaultbtn{display:block;width:100%;text-align:left;margin-bottom:6px}
-pre.viewer{margin:0;background:#080b10;border:1px solid var(--border);border-radius:10px;padding:10px;overflow:auto;font-size:12.5px;max-height:34vh;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Menlo,Consolas,monospace}
+pre.viewer{margin:0;background:#07090c;color:#e8eef5;border:1px solid var(--border);border-radius:12px;padding:10px;overflow:auto;font-size:12.5px;max-height:28vh;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Menlo,Consolas,monospace}
 .pills{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
-.empty{color:var(--muted);font-size:14px;padding:10px;text-align:center}
-#toast{position:fixed;left:50%;bottom:calc(20px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(20px);background:#233044;color:#fff;border:1px solid var(--border);border-radius:999px;padding:10px 18px;font-size:14px;opacity:0;pointer-events:none;transition:all .25s;z-index:50;max-width:90vw}
+.subsec{margin-top:12px;padding-top:10px;border-top:1px solid var(--border)}
+.empty{color:var(--muted);font-size:14px;padding:8px;text-align:center}
+#toast{position:fixed;left:50%;bottom:calc(20px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(20px);background:#1d9bf0;color:#fff;border-radius:999px;padding:10px 18px;font-size:14px;font-weight:600;opacity:0;pointer-events:none;transition:all .25s;z-index:50;max-width:90vw}
 #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 @media (min-width:700px){main{padding:14px}.msg{max-width:80%}}
 </style>
 </head>
-<body>
+<body data-theme="oled">
 <header>
-  <h1>Chimera Mobile Console</h1>
+  <h1>Chimera v2 · GrokBot</h1>
   <div class="hdr-right">
     <span id="providerChip" class="badge accent">provider: ...</span>
     <span id="healthBadge" class="badge">Connecting...</span>
@@ -254,18 +257,18 @@ pre.viewer{margin:0;background:#080b10;border:1px solid var(--border);border-rad
   <button type="button" data-tab="steps">Live Steps<span id="stepsCount" class="cnt">0</span></button>
   <button type="button" data-tab="checklist">Checklist<span id="checklistCount" class="cnt">0</span></button>
   <button type="button" data-tab="artifacts">Vault<span id="vaultCount" class="cnt">0</span></button>
-  <button type="button" data-tab="provider">Provider</button>
+  <button type="button" data-tab="provider">Settings</button>
 </nav>
 <main>
   <section id="panel-chat" class="panel active">
     <div class="scroll" id="chatScroll">
       <div id="welcome" class="welcome">
-        <h2>Welcome to Chimera</h2>
-        <p>Tap a starter below or type your own task. Chimera picks the tools it needs automatically.</p>
+        <h2>Chimera Autonomous Console</h2>
+        <p>GrokBot OLED UI + Chimera 7-Layer Harness. Tap a starter or type any task.</p>
         <div class="chips">
           <button type="button" class="chip" data-prompt="List the files in the workspace and summarize the project.">Inspect workspace</button>
-          <button type="button" class="chip" data-prompt="Show which tools, skills and MCP capabilities you can use for security analysis.">What can you do?</button>
-          <button type="button" class="chip" data-prompt="Inspect the binary hardening of /data/data/com.termux/files/usr/bin/bc with REA and summarize the result.">Inspect a binary</button>
+          <button type="button" class="chip" data-prompt="Show which tools, skills and MCP capabilities you can use.">Capabilities</button>
+          <button type="button" class="chip" data-prompt="Inspect the binary hardening of /data/data/com.termux/files/usr/bin/bc with REA and summarize the result.">Inspect binary</button>
           <button type="button" class="chip" data-prompt="List my scheduled tasks and explain when they will run.">My schedules</button>
         </div>
       </div>
@@ -273,10 +276,11 @@ pre.viewer{margin:0;background:#080b10;border:1px solid var(--border);border-rad
     </div>
     <div id="liveActivity" class="live"><span class="dot"></span><span id="liveText">Working...</span></div>
     <div class="composer">
-      <textarea id="chatPrompt" rows="1" placeholder="Ask Chimera anything... (Ctrl+Enter to send)"></textarea>
+      <textarea id="chatPrompt" rows="1" placeholder="Ask Chimera anything..."></textarea>
       <button id="sendBtn" type="button" class="primary">Send</button>
     </div>
     <div class="row" style="margin:8px 0 0">
+      <button id="newChatBtn" type="button" class="secondary small">New Chat</button>
       <button id="refreshChatBtn" type="button" class="secondary small">Reload history</button>
     </div>
   </section>
@@ -307,7 +311,7 @@ pre.viewer{margin:0;background:#080b10;border:1px solid var(--border);border-rad
 
   <section id="panel-artifacts" class="panel">
     <div class="row">
-      <input id="vaultSearch" type="search" placeholder="Search artifacts and evidence..." class="grow">
+      <input id="vaultSearch" type="search" placeholder="Search artifacts &amp; evidence..." class="grow">
       <button id="refreshVaultBtn" type="button" class="secondary small">Refresh</button>
     </div>
     <div class="scroll">
@@ -315,6 +319,24 @@ pre.viewer{margin:0;background:#080b10;border:1px solid var(--border);border-rad
       <div id="artifactsList"></div>
       <label>Evidence bundles</label>
       <div id="evidenceList"></div>
+      <div class="subsec">
+        <div class="row"><strong class="grow">Memory Facts</strong></div>
+        <div class="row">
+          <input id="memKey" type="text" placeholder="Fact key" class="grow">
+          <input id="memVal" type="text" placeholder="Fact value" class="grow">
+          <button id="addMemBtn" type="button" class="secondary small">Save</button>
+        </div>
+        <div id="memoryList"></div>
+      </div>
+      <div class="subsec">
+        <div class="row"><strong class="grow">Scheduled Automations</strong></div>
+        <div class="row">
+          <input id="schedCron" type="text" placeholder="Cron (e.g. 0 9 * * *)" style="flex:1 1 130px">
+          <input id="schedPrompt" type="text" placeholder="Task prompt" style="flex:2 1 180px">
+          <button id="addSchedBtn" type="button" class="secondary small">Add</button>
+        </div>
+        <div id="schedulesList"></div>
+      </div>
     </div>
     <div class="row" style="margin:8px 0 6px">
       <strong id="vaultTitle" class="grow">Inspector</strong>
@@ -339,6 +361,14 @@ pre.viewer{margin:0;background:#080b10;border:1px solid var(--border);border-rad
             <option value="off">off (all tools)</option>
           </select>
         </div>
+        <div class="col">
+          <label for="themeSelect">Appearance</label>
+          <select id="themeSelect">
+            <option value="oled">OLED Black (GrokBot)</option>
+            <option value="charcoal">Charcoal</option>
+            <option value="light">Light</option>
+          </select>
+        </div>
       </div>
       <div class="row">
         <div class="col">
@@ -353,6 +383,20 @@ pre.viewer{margin:0;background:#080b10;border:1px solid var(--border);border-rad
       <div class="row">
         <button id="applyProviderBtn" type="button" class="primary">Apply settings</button>
         <span id="providerStatus" class="badge"></span>
+      </div>
+      <div class="subsec">
+        <label for="instructionsInput">Custom Bot Instructions</label>
+        <textarea id="instructionsInput" rows="2" placeholder="Optional extra system instructions for Chimera..."></textarea>
+        <div class="row" style="margin-top:6px">
+          <button id="saveInstructionsBtn" type="button" class="secondary small">Save Instructions</button>
+        </div>
+      </div>
+      <div class="subsec">
+        <div class="row">
+          <strong class="grow">Capabilities Shelf (Tools, Skills &amp; 255 REA MCP)</strong>
+          <input id="capSearch" type="search" placeholder="Filter capabilities..." style="flex:1 1 180px">
+        </div>
+        <div id="capList"></div>
       </div>
     </div>
   </section>
@@ -384,6 +428,18 @@ pre.viewer{margin:0;background:#080b10;border:1px solid var(--border);border-rad
     clearTimeout(toast._h);
     toast._h = setTimeout(() => t.classList.remove('show'), 1800);
   }
+
+  function applyTheme(theme){
+    const t = theme || 'oled';
+    document.body.setAttribute('data-theme', t);
+    $('themeSelect').value = t;
+    try { localStorage.setItem('chimera_theme', t); } catch (e) {}
+  }
+  try { applyTheme(localStorage.getItem('chimera_theme') || 'oled'); } catch (e) { applyTheme('oled'); }
+  $('themeSelect').addEventListener('change', () => {
+    applyTheme($('themeSelect').value);
+    toast('Theme: ' + $('themeSelect').value);
+  });
 
   async function copyText(text){
     try {
@@ -593,6 +649,15 @@ pre.viewer{margin:0;background:#080b10;border:1px solid var(--border);border-rad
     }
   }
 
+  $('newChatBtn').addEventListener('click', async () => {
+    if (busy) return;
+    await apiJson('/api/chat/reset', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+    $('chatFeed').textContent = '';
+    updateWelcome();
+    renderChecklist([]);
+    toast('New chat started');
+  });
+
   $('sendBtn').addEventListener('click', () => sendPrompt($('chatPrompt').value));
   $('chatPrompt').addEventListener('input', autoGrow);
   $('chatPrompt').addEventListener('keydown', (e) => {
@@ -723,7 +788,7 @@ pre.viewer{margin:0;background:#080b10;border:1px solid var(--border);border-rad
     renderChecklist((r.data && r.data.steps) || []);
   }
 
-  /* ---------- Vault ---------- */
+  /* ---------- Vault, Memory & Schedules ---------- */
   function vaultText(data){
     if (data && typeof data.content === 'string') return data.content;
     if (data && typeof data.payload_text === 'string') return data.payload_text;
@@ -768,17 +833,98 @@ pre.viewer{margin:0;background:#080b10;border:1px solid var(--border);border-rad
     $('vaultCount').textContent = String(artifactsData.length + evidenceData.length);
   }
 
+  async function refreshMemory(){
+    const r = await apiJson('/api/memory');
+    const box = $('memoryList');
+    box.textContent = '';
+    const facts = (r.data && r.data.facts) || [];
+    if (!facts.length) { box.appendChild(el('div', 'empty', 'No memory facts')); return; }
+    facts.slice(0, 20).forEach((f) => {
+      const it = el('div', 'item');
+      it.appendChild(el('strong', '', f.key + ': '));
+      it.appendChild(document.createTextNode(String(f.value || '')));
+      box.appendChild(it);
+    });
+  }
+
+  async function refreshSchedules(){
+    const r = await apiJson('/api/schedules');
+    const box = $('schedulesList');
+    box.textContent = '';
+    const list = (r.data && r.data.schedules) || [];
+    if (!list.length) { box.appendChild(el('div', 'empty', 'No schedules')); return; }
+    list.forEach((s) => {
+      const it = el('div', 'item');
+      const row = el('div', 'row');
+      row.style.marginBottom = '0';
+      row.appendChild(el('span', 'tag ' + (s.status === 'ACTIVE' ? 'ok' : ''), s.status || 'ACTIVE'));
+      row.appendChild(el('span', 'grow', (s.cron || (s.delay_seconds + 's')) + ' · ' + (s.prompt || '')));
+      if (s.status === 'ACTIVE') {
+        const cb = el('button', 'secondary small', 'Cancel');
+        cb.type = 'button';
+        cb.addEventListener('click', async () => {
+          await apiJson('/api/schedules', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({action: 'cancel', schedule_id: s.schedule_id})
+          });
+          refreshSchedules();
+          toast('Schedule cancelled');
+        });
+        row.appendChild(cb);
+      }
+      it.appendChild(row);
+      box.appendChild(it);
+    });
+  }
+
   async function refreshVault(){
     const [arts, evs] = await Promise.all([apiJson('/api/artifacts'), apiJson('/api/evidence')]);
     artifactsData = (arts.data && arts.data.artifacts) || [];
     evidenceData = (evs.data && evs.data.evidence) || [];
     renderVault();
+    refreshMemory();
+    refreshSchedules();
   }
+
+  $('addMemBtn').addEventListener('click', async () => {
+    const k = $('memKey').value.trim();
+    const v = $('memVal').value.trim();
+    if (!k || !v) return;
+    await apiJson('/api/memory', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({key: k, value: v})
+    });
+    $('memKey').value = '';
+    $('memVal').value = '';
+    refreshMemory();
+    toast('Fact saved');
+  });
+
+  $('addSchedBtn').addEventListener('click', async () => {
+    const cron = $('schedCron').value.trim();
+    const prompt = $('schedPrompt').value.trim();
+    if (!cron || !prompt) return;
+    const r = await apiJson('/api/schedules', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action: 'create', cron: cron, prompt: prompt})
+    });
+    if (r.status === 200 && r.data.ok) {
+      $('schedCron').value = '';
+      $('schedPrompt').value = '';
+      refreshSchedules();
+      toast('Schedule added');
+    } else {
+      toast('Error: ' + ((r.data && r.data.error) || r.status));
+    }
+  });
 
   $('vaultSearch').addEventListener('input', renderVault);
   $('copyVaultBtn').addEventListener('click', () => { if (vaultCurrentText) copyText(vaultCurrentText); });
 
-  /* ---------- Provider ---------- */
+  /* ---------- Provider, Instructions & Capabilities ---------- */
   async function refreshProviders(){
     const r = await apiJson('/api/providers');
     const d = r.data || {};
@@ -804,6 +950,51 @@ pre.viewer{margin:0;background:#080b10;border:1px solid var(--border);border-rad
     $('providerStatus').textContent = (d.active_provider || '') + ' / ' + (d.active_model || '');
     $('providerChip').textContent = (d.active_provider || '?') + ' / ' + (d.active_model || '?');
   }
+
+  async function refreshInstructions(){
+    const r = await apiJson('/api/instructions');
+    if (r.data && typeof r.data.instructions === 'string') {
+      $('instructionsInput').value = r.data.instructions;
+    }
+  }
+
+  async function refreshCapabilities(){
+    const q = $('capSearch').value.trim();
+    const r = await apiJson('/api/capabilities?q=' + encodeURIComponent(q));
+    const d = r.data || {};
+    const box = $('capList');
+    box.textContent = '';
+    const cnt = d.counts || {};
+    box.appendChild(el('div', 'item', 'Catalog: ' + (cnt.tools || 0) + ' tools · ' + (cnt.skills || 0) + ' skills · ' + (cnt.mcp || 0) + ' REA MCP'));
+    (d.tools || []).slice(0, 12).forEach((t) => {
+      const it = el('div', 'item');
+      it.appendChild(el('span', 'tag router', 'tool'));
+      it.appendChild(document.createTextNode(' ' + t.name + ' — ' + t.description));
+      box.appendChild(it);
+    });
+    (d.skills || []).slice(0, 8).forEach((s) => {
+      const it = el('div', 'item');
+      it.appendChild(el('span', 'tag ok', 'skill'));
+      it.appendChild(document.createTextNode(' ' + s.name + ' — ' + s.description));
+      box.appendChild(it);
+    });
+    (d.mcp || []).slice(0, 10).forEach((m) => {
+      const it = el('div', 'item');
+      it.appendChild(el('span', 'tag tool', 'mcp'));
+      it.appendChild(document.createTextNode(' ' + m.name + ' — ' + m.description));
+      box.appendChild(it);
+    });
+  }
+
+  $('capSearch').addEventListener('input', refreshCapabilities);
+  $('saveInstructionsBtn').addEventListener('click', async () => {
+    const r = await apiJson('/api/instructions', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({instructions: $('instructionsInput').value})
+    });
+    toast(r.status === 200 ? 'Instructions saved' : 'Save failed');
+  });
 
   $('providerSelect').addEventListener('change', () => {
     const p = $('providerSelect').value;
@@ -873,6 +1064,8 @@ pre.viewer{margin:0;background:#080b10;border:1px solid var(--border);border-rad
 
   refreshHealth();
   refreshProviders();
+  refreshInstructions();
+  refreshCapabilities();
   refreshChatHistory();
   refreshEventsHistory();
   refreshChecklist();
@@ -1284,6 +1477,98 @@ class ChimeraWebSession:
             except OSError:
                 pass
         self.sse_hub.publish(ev_type, event)
+
+    def reset_chat(self) -> dict[str, Any]:
+        with self._chat_lock:
+            self.loop.reset()
+            with self._meta_lock:
+                self._turns.clear()
+            try:
+                self._persist_checklist([])
+            except OSError:
+                pass
+        self.sse_hub.publish("chat_reset", {"messages": []})
+        return {"ok": True, "messages": []}
+
+    def get_capabilities_payload(self, *, query: str = "") -> dict[str, Any]:
+        q = (query or "").strip().lower()
+        idx = self.loop.router.index
+        tools = [
+            {"name": e.name, "description": e.description[:140]}
+            for e in sorted(idx.tools.values(), key=lambda x: x.name)
+            if not q or q in e.name.lower() or q in e.description.lower()
+        ]
+        skills = [
+            {"name": e.name, "description": e.description[:140]}
+            for e in sorted(idx.skills.values(), key=lambda x: x.name)
+            if not q or q in e.name.lower() or q in e.description.lower()
+        ]
+        mcp = [
+            {"name": e.name, "description": e.description[:140]}
+            for e in sorted(idx.mcp_tools.values(), key=lambda x: x.name)
+            if not q or q in e.name.lower() or q in e.description.lower()
+        ]
+        return {
+            "ok": True,
+            "query": query,
+            "counts": idx.counts(),
+            "tools": tools[:60],
+            "skills": skills[:60],
+            "mcp": mcp[:80],
+        }
+
+    def list_memory_facts(self) -> dict[str, Any]:
+        facts = self.harness.fact_extractor.list_facts()
+        return {"ok": True, "count": len(facts), "facts": facts}
+
+    def save_memory_fact(self, payload: Any) -> tuple[int, dict[str, Any]]:
+        if not isinstance(payload, Mapping):
+            return 400, {"ok": False, "error": "JSON body must be an object"}
+        key = str(payload.get("key") or "").strip()
+        val = str(payload.get("value") or "").strip()
+        if not key or not val:
+            return 400, {"ok": False, "error": "key and value are required"}
+        res = self.harness.fact_extractor.ingest_fact(key, val, provenance="user_direct")
+        return 200, {"ok": bool(res.get("stored", True)), **res}
+
+    def list_schedules_payload(self) -> dict[str, Any]:
+        return self.loop.schedules.list_all()
+
+    def mutate_schedule(self, payload: Any) -> tuple[int, dict[str, Any]]:
+        if not isinstance(payload, Mapping):
+            return 400, {"ok": False, "error": "JSON body must be an object"}
+        act = str(payload.get("action") or "create").strip().lower()
+        try:
+            if act == "create":
+                res = self.loop.schedules.create(
+                    str(payload.get("prompt") or ""),
+                    cron=payload.get("cron"),
+                    delay_seconds=payload.get("delay_seconds"),
+                )
+                return 200, res
+            if act == "cancel":
+                sid = str(payload.get("schedule_id") or "").strip()
+                if not sid:
+                    return 400, {"ok": False, "error": "schedule_id is required"}
+                res = self.loop.schedules.cancel(sid)
+                return (200 if res.get("ok") else 404), res
+        except ValueError as exc:
+            return 400, {"ok": False, "error": str(exc)}
+        return 400, {"ok": False, "error": f"Unknown schedule action: {act!r}"}
+
+    def get_instructions_payload(self) -> dict[str, Any]:
+        with self._meta_lock:
+            return {"ok": True, "instructions": self.loop.system_prompt_extra or ""}
+
+    def update_instructions(self, payload: Any) -> tuple[int, dict[str, Any]]:
+        if not isinstance(payload, Mapping) or "instructions" not in payload:
+            return 400, {"ok": False, "error": "instructions field is required"}
+        raw = str(payload.get("instructions") or "").strip()
+        if len(raw) > 4000:
+            raw = raw[:4000]
+        with self._meta_lock:
+            self.loop.system_prompt_extra = raw or None
+        return 200, {"ok": True, "instructions": raw}
 
     def get_health_payload(self, *, host: str, port: int) -> tuple[int, dict[str, Any]]:
         live_rss = get_current_rss_mb()
@@ -1964,6 +2249,37 @@ class _ChimeraRequestHandler(BaseHTTPRequestHandler):
             self._send_json(status, payload)
             return
 
+        if method == "POST" and raw_path == "/api/chat/reset":
+            self._send_json(200, self.server.chimera_session.reset_chat())
+            return
+
+        if method == "POST" and raw_path == "/api/memory":
+            body, err = self._read_json_body()
+            if err is not None:
+                self._send_json(err[0], {"ok": False, "error": err[1]})
+                return
+            st, pl = self.server.chimera_session.save_memory_fact(body)
+            self._send_json(st, pl)
+            return
+
+        if method == "POST" and raw_path == "/api/schedules":
+            body, err = self._read_json_body()
+            if err is not None:
+                self._send_json(err[0], {"ok": False, "error": err[1]})
+                return
+            st, pl = self.server.chimera_session.mutate_schedule(body)
+            self._send_json(st, pl)
+            return
+
+        if method == "POST" and raw_path == "/api/instructions":
+            body, err = self._read_json_body()
+            if err is not None:
+                self._send_json(err[0], {"ok": False, "error": err[1]})
+                return
+            st, pl = self.server.chimera_session.update_instructions(body)
+            self._send_json(st, pl)
+            return
+
         allowed = self._known_allowed_methods(raw_path)
         if allowed is not None:
             self._send_method_not_allowed(raw_path, allowed)
@@ -2098,6 +2414,23 @@ class _ChimeraRequestHandler(BaseHTTPRequestHandler):
 
             if raw_path == "/api/evidence":
                 self._send_json(200, session.list_evidence(), send_body=send_body)
+                return
+
+            if raw_path == "/api/capabilities":
+                q_val = (query.get("q") or [""])[0]
+                self._send_json(200, session.get_capabilities_payload(query=q_val), send_body=send_body)
+                return
+
+            if raw_path == "/api/memory":
+                self._send_json(200, session.list_memory_facts(), send_body=send_body)
+                return
+
+            if raw_path == "/api/schedules":
+                self._send_json(200, session.list_schedules_payload(), send_body=send_body)
+                return
+
+            if raw_path == "/api/instructions":
+                self._send_json(200, session.get_instructions_payload(), send_body=send_body)
                 return
 
             if raw_path.startswith("/api/evidence/"):
