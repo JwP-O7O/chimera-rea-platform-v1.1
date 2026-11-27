@@ -20,6 +20,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import warnings
+import xml.etree.ElementTree as ET
 
 from chimera.agent_tools_ext import ArtifactStore, ScheduleRegistry
 from chimera.llm_client import (
@@ -46,6 +48,7 @@ from chimera.web_server import (
     ChimeraWebSession,
     MOBILE_SPA_HTML,
     SSEEventHub,
+    _resolve_static_asset_path,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -1062,6 +1065,159 @@ class TestM12BHttpSseAndConcurrency(_M12WebServeBase):
         self.assertIn("text/event-stream", ev_hdrs.get("content-type", ""))
         self.assertEqual(ev_body, b"")
 
+    def test_static_font_assets_headers_and_traversal_rejection(self) -> None:
+        mock = self.start_mock()
+        env = self.make_env(mock_url=mock.base_url)
+        srv = self._start_web(env)
+
+        expected_fonts = {
+            "assets/fonts/xvf_regular.ttf": "0cf20089544db491fceac863f91e20590e25303602bfaf57b87d2b224eea1c0e",
+            "assets/fonts/xvf_medium.ttf": "874e0787a699f7a0473e98708bdbf18f4610281e826d2a132313a36b9e9bae0d",
+            "assets/fonts/xvf_semibold.ttf": "caaa045fff77c282abcb58336ae8e90bccf38729edc4ab567be3ad229e1d993a",
+            "assets/fonts/xvf_bold.ttf": "be4519fdd8d9cacd4afc24343b676fbe9ac9856ce8a8a9c6a4f9817f584960ed",
+            "assets/fonts/xvf_italic.ttf": "997e1f897685ef4ea03abb097fd058b867bb8ee68fa425686450c3174b181f6f",
+            "assets/fonts/xvf_semibold_italic.ttf": "691f618f5bd15c8a14d31b3789110032591cabc62dbad72d41bf550c48133ee5",
+            "assets/fonts/xvf_mono_regular.ttf": "e6d8a99b296c0f5175b4f0b7c7326cf012c41ff36bdafca419fdcd76ee40d49f",
+            "assets/fonts/xvf_mono_semibold.ttf": "30aa845c57fa6c59f8307434f3d9e6a855616214dd729b70a068fab145dc70e0",
+        }
+
+        def _req_raw(method: str, path: str) -> tuple[int, dict[str, str], bytes]:
+            conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5.0)
+            try:
+                conn.request(method, path)
+                resp = conn.getresponse()
+                body = resp.read()
+                hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                return resp.status, hdrs, body
+            finally:
+                conn.close()
+
+        # Verify X-Content-Type-Options: nosniff on / and /api/health
+        for route in ("/", "/api/health"):
+            st_r, hdrs_r, _ = _req_raw("GET", route)
+            self.assertEqual(st_r, 200)
+            self.assertEqual(hdrs_r.get("x-content-type-options", "").lower(), "nosniff")
+            self.assertIn("no-store", hdrs_r.get("cache-control", ""))
+
+        # Verify all 8 bundled fonts (GET + HEAD parity, SFNT tables, headers, SHA-256)
+        for rel_path, expected_sha in expected_fonts.items():
+            url_path = "/" + rel_path
+            st_g, hdrs_g, body_g = _req_raw("GET", url_path)
+            st_h, hdrs_h, body_h = _req_raw("HEAD", url_path)
+            self.assertEqual(st_g, 200, url_path)
+            self.assertEqual(st_h, 200, url_path)
+            self.assertEqual(body_h, b"")
+            self.assertEqual(hdrs_g.get("content-type"), "font/ttf")
+            self.assertEqual(hdrs_h.get("content-type"), "font/ttf")
+            self.assertEqual(int(hdrs_h.get("content-length", "0")), len(body_g))
+            self.assertEqual(
+                hdrs_g.get("cache-control"),
+                "public, max-age=31536000, immutable",
+            )
+            self.assertEqual(hdrs_g.get("x-content-type-options", "").lower(), "nosniff")
+            self.assertEqual(hashlib.sha256(body_g).hexdigest(), expected_sha)
+            # Validate SFNT header & required TrueType tables
+            self.assertGreaterEqual(len(body_g), 12)
+            sfnt_ver, num_tables = struct.unpack(">IH", body_g[:6])
+            self.assertIn(sfnt_ver, (0x00010000, 0x4F54544F))
+            tables = {
+                body_g[12 + i * 16 : 16 + i * 16].decode("ascii", errors="replace")
+                for i in range(num_tables)
+            }
+            for tbl in ("cmap", "head", "maxp", "name"):
+                self.assertIn(tbl, tables, f"Missing {tbl} in {rel_path}")
+
+        # Verify appicon_dark.svg static serving
+        st_svg, hdrs_svg, body_svg = _req_raw("GET", "/assets/appicon_dark.svg")
+        self.assertEqual(st_svg, 200)
+        self.assertEqual(hdrs_svg.get("content-type"), "image/svg+xml")
+        self.assertEqual(hdrs_svg.get("x-content-type-options", "").lower(), "nosniff")
+        self.assertEqual(
+            hashlib.sha256(body_svg).hexdigest(),
+            "3a7c2d0b47f01b1d5519fad62132cdec6c748f08eaee886d5f6df18787d1ea51",
+        )
+
+        # Missing assets return 404 JSON
+        for missing in ("/assets/", "/assets/fonts/missing.ttf", "/assets/missing.svg"):
+            st_m, hdrs_m, raw_m = _req_raw("GET", missing)
+            self.assertEqual(st_m, 404, missing)
+            self.assertIn("application/json", hdrs_m.get("content-type", ""))
+            self.assertFalse(json.loads(raw_m.decode("utf-8"))["ok"])
+
+        # Traversal, NUL, encoding, hidden dot, backslash, and unlisted extensions rejected
+        for bad_path in (
+            "/assets/../../etc/passwd",
+            "/assets/%2e%2e/secret.ttf",
+            "/assets/%2e%2e%2fsecret",
+            "/assets/fonts/%2e%2e/xvf_regular.ttf",
+            "/assets/%00",
+            "/assets/.hidden.ttf",
+            "/assets/fonts/.hidden",
+            "/assets/fonts\\xvf_regular.ttf",
+            "/assets/fonts/xvf_regular.ttf/",
+            "/assets/%252e%252e/xvf_regular.ttf",
+        ):
+            st_b, hdrs_b, raw_b = _req_raw("GET", bad_path)
+            self.assertIn(st_b, (400, 403), f"Expected 400/403 for {bad_path}, got {st_b}")
+            self.assertIn("application/json", hdrs_b.get("content-type", ""))
+            self.assertFalse(json.loads(raw_b.decode("utf-8"))["ok"])
+
+        # Symlink escape inside an assets root is rejected with 403
+        sym_assets_root = self.tmp_root / "mock_assets_root"
+        sym_assets_root.mkdir(parents=True, exist_ok=True)
+        outside_file = self.tmp_root / "outside_secret.ttf"
+        outside_file.write_bytes(b"SECRET_TTF_BYTES")
+        sym_target = sym_assets_root / "escape.ttf"
+        sym_target.symlink_to(outside_file)
+        resolved, err = _resolve_static_asset_path("escape.ttf", assets_root=sym_assets_root)
+        self.assertIsNone(resolved)
+        self.assertEqual(err, (403, "Symlink asset path not allowed"))
+
+    def test_known_allowed_methods_405_and_allow_headers(self) -> None:
+        mock = self.start_mock()
+        env = self.make_env(mock_url=mock.base_url)
+        srv = self._start_web(env)
+
+        expectations = [
+            ("/", ("POST", "PUT", "DELETE", "PATCH"), {"GET", "HEAD"}),
+            ("/index.html", ("POST", "DELETE"), {"GET", "HEAD"}),
+            ("/ui", ("POST", "PUT"), {"GET", "HEAD"}),
+            ("/chat", ("POST", "DELETE"), {"GET", "HEAD"}),
+            ("/favicon.ico", ("POST", "DELETE"), {"GET", "HEAD"}),
+            ("/assets/fonts/xvf_regular.ttf", ("POST", "PUT", "DELETE"), {"GET", "HEAD"}),
+            ("/api/health", ("POST", "PUT", "DELETE"), {"GET", "HEAD"}),
+            ("/api/capabilities", ("POST", "DELETE"), {"GET", "HEAD"}),
+            ("/api/chat", ("GET", "HEAD", "PUT", "DELETE"), {"POST"}),
+            ("/api/provider", ("GET", "PUT", "DELETE"), {"POST"}),
+            ("/api/chat/reset", ("GET", "HEAD", "PUT", "DELETE"), {"POST"}),
+            ("/api/memory", ("PUT", "DELETE", "PATCH"), {"GET", "HEAD", "POST"}),
+            ("/api/schedules", ("PUT", "DELETE", "PATCH"), {"GET", "HEAD", "POST"}),
+            ("/api/instructions", ("PUT", "DELETE", "PATCH"), {"GET", "HEAD", "POST"}),
+        ]
+        for path, bad_methods, expected_allow in expectations:
+            for method in bad_methods:
+                conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5.0)
+                try:
+                    headers = {"Content-Length": "2"} if method in ("POST", "PUT", "PATCH") else {}
+                    conn.request(method, path, body=b"{}" if headers else None, headers=headers)
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                finally:
+                    conn.close()
+                self.assertEqual(resp.status, 405, f"{method} {path} returned {resp.status}")
+                self.assertIn("application/json", hdrs.get("content-type", ""))
+                allow_tokens = {
+                    tok.strip().upper()
+                    for tok in hdrs.get("allow", "").split(",")
+                    if tok.strip()
+                }
+                self.assertEqual(allow_tokens, expected_allow, f"{method} {path} Allow={hdrs.get('allow')!r}")
+                if method == "HEAD":
+                    self.assertEqual(raw, b"")
+                else:
+                    self.assertFalse(json.loads(raw.decode("utf-8"))["ok"])
+
     def test_http_server_connection_cap_and_sse_non_starvation(self) -> None:
         mock = self.start_mock(script=[{"kind": "text", "content": "Chat OK under 32 SSE"}])
         env = self.make_env(mock_url=mock.base_url)
@@ -1486,6 +1642,571 @@ class TestM12BTier5Adversarial(_M12WebServeBase):
             expected_sse.issubset(found_sse),
             f"Missing SSE event subscriptions: {expected_sse - found_sse}",
         )
+
+    def test_m2_spa_font_face_sandpalette_tokens_and_svg_assets(self) -> None:
+        style_match = re.search(r"<style>(.*?)</style>", MOBILE_SPA_HTML, flags=re.S)
+        self.assertIsNotNone(style_match)
+        assert style_match is not None
+        css = style_match.group(1)
+
+        # @font-face declarations use relative URLs without leading /
+        ff_urls = re.findall(r"@font-face\{([^}]+)\}", css)
+        self.assertEqual(len(ff_urls), 8)
+        for block in ff_urls:
+            urls = re.findall(r"url\(['\"]([^'\"]+)['\"]\)", block)
+            self.assertEqual(len(urls), 1)
+            self.assertFalse(urls[0].startswith("/"), urls[0])
+            self.assertTrue((REPO_ROOT / "chimera" / urls[0]).is_file(), urls[0])
+        self.assertIn("font-family:'XVF'", css)
+        self.assertIn("font-family:'XVF Mono'", css)
+
+        # SandPalette, SandTheme.pairs, SandType, SandRadius, SandMetrics & theme tokens
+        for token in (
+            "--sand-bg-editor:#141414",
+            "--sand-bg-elevated:#1F1F1F",
+            "--sand-bg-card-opaque:#202020",
+            "--sand-chrome-rgb:30, 30, 30",
+            "--sand-grouped-card-rgb:44, 44, 46",
+            "--sand-glass-fill:#2C2C2E",
+            "--sand-bubble-user:#5c5c5c",
+            "--sand-bubble-user-blue:#006ceb",
+            "--sand-scrim:#00000047",
+            "--radius-xs:8px",
+            "--radius-md:12px",
+            "--radius-lg:16px",
+            "--radius-xl:20px",
+            "--radius-xxl:30px",
+            "--radius-full:9999px",
+            "--sand-message-col-max:640px",
+            "--sand-type-large-title-size:40px",
+            "--sand-type-footnote-lh:16px",
+            "max-width:640px",
+        ):
+            self.assertIn(token, css, f"Missing CSS token: {token}")
+
+        self.assertIn('body[data-theme="charcoal"],body[data-theme="dark"]', css)
+        self.assertIn("--bg:#fcfcfc;--fg:#000000;", css)
+        self.assertIn("--bg:#141414;--fg:#ffffff;", css)
+        self.assertIn("--bg:#000000;--fg:#ffffff;", css)
+
+        # Validate inline SVGs (5 tab icons + 1 mascot SVG inside #welcome)
+        svgs = re.findall(r"<svg\b[^>]*>.*?</svg>", MOBILE_SPA_HTML, flags=re.S)
+        self.assertGreaterEqual(len(svgs), 6)
+        for svg in svgs:
+            root = ET.fromstring(svg)
+            self.assertTrue(root.tag.endswith("svg"))
+            paths = [el for el in root.iter() if el.tag.endswith("path") and el.attrib.get("d")]
+            self.assertGreaterEqual(len(paths), 1)
+        welcome_match = re.search(r'<div id="welcome"[^>]*>(.*?)<div id="chatFeed"', MOBILE_SPA_HTML, flags=re.S)
+        self.assertIsNotNone(welcome_match)
+        assert welcome_match is not None
+        self.assertIn("<svg", welcome_match.group(1))
+        self.assertIn("baby-grok-welcome", welcome_match.group(1))
+
+    def test_m3_grokbot_ui_parity_components_icons_and_vm_behavior(self) -> None:
+        style_match = re.search(r"<style>(.*?)</style>", MOBILE_SPA_HTML, flags=re.S)
+        self.assertIsNotNone(style_match)
+        assert style_match is not None
+        css = style_match.group(1)
+
+        # 1. Exact Grokbot component selectors, geometry & absence of @media .msg overwrite
+        self.assertRegex(css, r"header\{[^}]*min-height:44px")
+        self.assertNotRegex(css, r"@media[^{]*\{(?:[^{}]|\{[^{}]*\})*\.msg\s*\{[^}]*max-width:80%")
+        self.assertRegex(css, r"\.msg\{[^}]*max-width:90%")
+        self.assertRegex(css, r"\.msg\{[^}]*padding:9px 14px")
+        self.assertRegex(css, r"\.msg\{[^}]*border-radius:20px")
+        self.assertRegex(css, r"\.msg\.user\{[^}]*border-bottom-right-radius:8px")
+        self.assertRegex(css, r"\.msg\.assistant\{[^}]*border-bottom-left-radius:8px")
+        self.assertRegex(css, r"\.composer-shell textarea\{[^}]*max-height:240px")
+        self.assertRegex(css, r"#sendBtn\{[^}]*width:40px;height:40px;min-height:40px")
+
+        for cls_token in (
+            "agent-title-pill",
+            "title-presence-dot",
+            "unread-jump-pill",
+            "composer-shell",
+            "tool-group",
+            "tools-disclosure",
+            "approval-card",
+            "card-inset-group",
+            "inset-group",
+            "bottom-sheet",
+            "sheet-modal",
+            "theme-tiles",
+            "accent-swatch",
+            "tuck-first",
+            "tuck-middle",
+            "tuck-last",
+        ):
+            self.assertIn(cls_token, MOBILE_SPA_HTML, f"Missing M3 token/class: {cls_token}")
+
+        # 2. Unique mascot <radialGradient> IDs + CursorIcons path registry inside <script>
+        self.assertIn('id="baby-grok-header"', MOBILE_SPA_HTML)
+        self.assertIn('id="baby-grok-welcome"', MOBILE_SPA_HTML)
+        self.assertEqual(MOBILE_SPA_HTML.count('id="baby-grok-header"'), 1)
+        self.assertEqual(MOBILE_SPA_HTML.count('id="baby-grok-welcome"'), 1)
+
+        script_match = re.search(r"<script>(.*?)</script>", MOBILE_SPA_HTML, flags=re.S)
+        self.assertIsNotNone(script_match)
+        assert script_match is not None
+        js = script_match.group(1)
+        self.assertNotIn("innerHTML", MOBILE_SPA_HTML)
+        for icon_name in (
+            "arrow-up",
+            "stop-circle-filled",
+            "pencil-square",
+            "arrows-ccw",
+            "copy",
+            "chevron-down",
+            "check-circle",
+            "x-circle",
+            "color-mode",
+            "sun",
+            "moon",
+            "wrench",
+            "terminal",
+            "globe",
+            "brain",
+            "sparkles",
+        ):
+            self.assertIn(f"'{icon_name}':", js, f"Missing CursorIcon path: {icon_name}")
+
+        # 3. Alpha-composited WCAG 2.1 AA contrast & layout polish checks across all 4 themes & 10 BotHues
+        self.assertIn("--err:var(--sand-red-text)", css)
+        self.assertIn("--accent2:var(--sand-bubble-user-blue)", css)
+        self.assertRegex(css, r"\bbody\{[^}]*background:var\(--bg\)")
+        self.assertRegex(css, r"\.chat-col\{[^}]*min-height:100%;display:flex;flex-direction:column")
+        self.assertNotRegex(css, r"\.msg \.meta\{[^}]*opacity:0\.85")
+
+        def _parse_css_rules(src: str) -> list[tuple[str, dict[str, str]]]:
+            cleaned = re.sub(r"@font-face\{[^}]*\}", "", src)
+            cleaned = re.sub(r"@keyframes[^{]*\{(?:[^{}]|\{[^{}]*\})*\}", "", cleaned)
+            cleaned = re.sub(r"@media[^{]*\{(?:[^{}]|\{[^{}]*\})*\}", "", cleaned)
+            rules: list[tuple[str, dict[str, str]]] = []
+            for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", cleaned):
+                props: dict[str, str] = {}
+                for decl in body.split(";"):
+                    if ":" in decl:
+                        k, v = decl.split(":", 1)
+                        props[k.strip()] = v.strip()
+                for part in sel.split(","):
+                    rules.append((part.strip(), props))
+            return rules
+
+        css_rules = _parse_css_rules(css)
+
+        def _vars_for(theme: str, hue: str = "", tint: str = "accent") -> dict[str, str]:
+            out: dict[str, str] = {}
+            for sel, props in css_rules:
+                match = False
+                if sel in (":root", 'body[data-theme="oled"]') and theme == "oled":
+                    match = True
+                elif sel == ":root":
+                    match = True
+                elif sel == f'body[data-theme="{theme}"]':
+                    match = True
+                elif hue and sel == f'body[data-hue="{hue}"]':
+                    match = True
+                elif hue and tint == "bot" and sel == f'body[data-tint="bot"][data-hue="{hue}"]':
+                    match = True
+                elif (
+                    hue
+                    and theme == "light"
+                    and tint == "bot"
+                    and sel == f'body[data-theme="light"][data-tint="bot"][data-hue="{hue}"]'
+                ):
+                    match = True
+                if match:
+                    for k, v in props.items():
+                        if k.startswith("--"):
+                            out[k] = v
+            return out
+
+        def _resolve_val(val: str, vars_map: dict[str, str], depth: int = 0) -> str:
+            if depth > 8:
+                return val
+            cur = val.strip()
+            for _ in range(16):
+                idx = cur.find("var(")
+                if idx == -1:
+                    break
+                pos = idx + 4
+                pdepth = 1
+                comma = -1
+                while pos < len(cur) and pdepth > 0:
+                    ch = cur[pos]
+                    if ch == "(":
+                        pdepth += 1
+                    elif ch == ")":
+                        pdepth -= 1
+                        if pdepth == 0:
+                            break
+                    elif ch == "," and pdepth == 1 and comma == -1:
+                        comma = pos
+                    pos += 1
+                if pdepth != 0:
+                    break
+                if comma != -1:
+                    name = cur[idx + 4 : comma].strip()
+                    fb = cur[comma + 1 : pos].strip()
+                else:
+                    name = cur[idx + 4 : pos].strip()
+                    fb = ""
+                rep = _resolve_val(vars_map[name], vars_map, depth + 1) if name in vars_map else _resolve_val(fb, vars_map, depth + 1)
+                cur = cur[:idx] + rep + cur[pos + 1 :]
+            return cur
+
+        def _parse_rgba(s: str) -> tuple[float, float, float, float]:
+            s = s.strip()
+            if s.startswith("#"):
+                h = s[1:]
+                if len(h) == 3:
+                    return (int(h[0] * 2, 16), int(h[1] * 2, 16), int(h[2] * 2, 16), 1.0)
+                if len(h) == 6:
+                    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), 1.0)
+                if len(h) == 8:
+                    return (
+                        int(h[0:2], 16),
+                        int(h[2:4], 16),
+                        int(h[4:6], 16),
+                        int(h[6:8], 16) / 255.0,
+                    )
+            m_rgba = re.match(r"rgba\(\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^)]+)\)", s)
+            if m_rgba:
+                return (
+                    float(m_rgba.group(1)),
+                    float(m_rgba.group(2)),
+                    float(m_rgba.group(3)),
+                    float(m_rgba.group(4)),
+                )
+            m_rgb = re.match(r"rgb\(\s*([^,]+),\s*([^,]+),\s*([^)]+)\)", s)
+            if m_rgb:
+                return (float(m_rgb.group(1)), float(m_rgb.group(2)), float(m_rgb.group(3)), 1.0)
+            raise AssertionError(f"Unparsed color: {s!r}")
+
+        def _over(
+            fg: tuple[float, float, float, float], bg: tuple[float, float, float, float]
+        ) -> tuple[float, float, float, float]:
+            a = fg[3]
+            return (
+                fg[0] * a + bg[0] * (1.0 - a),
+                fg[1] * a + bg[1] * (1.0 - a),
+                fg[2] * a + bg[2] * (1.0 - a),
+                1.0,
+            )
+
+        def _rel_lum(rgba: tuple[float, float, float, float]) -> float:
+            lin = [
+                (v / 255.0) / 12.92
+                if (v / 255.0) <= 0.03928
+                else (((v / 255.0) + 0.055) / 1.055) ** 2.4
+                for v in rgba[:3]
+            ]
+            return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+        def _contrast(
+            fg: tuple[float, float, float, float], bg: tuple[float, float, float, float]
+        ) -> float:
+            fg_c = _over(fg, bg) if fg[3] < 1.0 else fg
+            l1, l2 = _rel_lum(fg_c), _rel_lum(bg)
+            return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+
+        def _rule_props(target_sel: str, theme: str, vars_map: dict[str, str]) -> dict[str, str]:
+            merged: dict[str, str] = {}
+            for sel, props in css_rules:
+                if sel == target_sel or (
+                    theme == "light" and sel == f'body[data-theme="light"] {target_sel}'
+                ):
+                    for k, v in props.items():
+                        merged[k] = _resolve_val(v, vars_map)
+            return merged
+
+        for theme in ("oled", "charcoal", "dark", "light"):
+            vm_css = _vars_for(theme)
+            editor_bg = _parse_rgba(_resolve_val("var(--sand-bg-editor)", vm_css))
+            card_bg = _over(_parse_rgba(_resolve_val("var(--sand-bg-card)", vm_css)), editor_bg)
+            grouped_bg = _parse_rgba(_resolve_val("var(--sand-grouped-card)", vm_css))
+            chrome_bg = _parse_rgba(_resolve_val("var(--sand-chrome)", vm_css))
+
+            checks: list[tuple[str, str, tuple[float, float, float, float]]] = [
+                (".badge.ok", ".badge.ok", chrome_bg),
+                (".badge.err", ".badge.err", chrome_bg),
+                (".status-done (inset)", ".status-done", grouped_bg),
+                (".status-done (card)", ".status-done", card_bg),
+                (".status-failed (card)", ".status-failed", card_bg),
+                (".status-pending (inset)", ".status-pending", grouped_bg),
+                (".status-skipped (card)", ".status-skipped", card_bg),
+                (".status-in_progress (card)", ".status-in_progress", card_bg),
+                (".tag.router (inset)", ".tag.router", grouped_bg),
+                (".tag.tool (inset)", ".tag.tool", grouped_bg),
+                (".tag.ok (inset)", ".tag.ok", grouped_bg),
+                (".tag.err (inset)", ".tag.err", grouped_bg),
+                (".msg.error", ".msg.error", editor_bg),
+            ]
+            for label, sel, parent_bg in checks:
+                rp = _rule_props(sel, theme, vm_css)
+                bg_c = _over(_parse_rgba(rp["background"]), parent_bg)
+                fg_c = _parse_rgba(rp["color"])
+                ratio = _contrast(fg_c, bg_c)
+                self.assertGreaterEqual(ratio, 4.5, f"{theme} {label} contrast {ratio:.2f} < 4.5")
+
+            meta_base = _rule_props(".msg .meta", theme, vm_css)
+            self.assertEqual(meta_base.get("opacity"), "1")
+            asst_meta = _rule_props(".msg.assistant .meta", theme, vm_css)
+            asst_fg = _parse_rgba(asst_meta["color"])
+            self.assertGreaterEqual(_contrast(asst_fg, card_bg), 4.5, f"{theme} .msg.assistant .meta < 4.5")
+            err_meta = _rule_props(".msg.error .meta", theme, vm_css)
+            err_bg = _over(_parse_rgba(_rule_props(".msg.error", theme, vm_css)["background"]), editor_bg)
+            self.assertGreaterEqual(_contrast(_parse_rgba(err_meta["color"]), err_bg), 4.5, f"{theme} .msg.error .meta < 4.5")
+
+        all_hues = ("gray", "blue", "red", "orange", "yellow", "green", "cyan", "purple", "magenta", "brown")
+        for hue in all_hues:
+            for theme in ("oled", "light"):
+                vm_hue = _vars_for(theme, hue=hue, tint="bot")
+                u_props = _rule_props(".msg.user", theme, vm_hue)
+                um_props = _rule_props(".msg.user .meta", theme, vm_hue)
+                u_bg = _parse_rgba(u_props["background"])
+                u_fg = _parse_rgba(u_props["color"])
+                um_fg = _parse_rgba(um_props["color"])
+                self.assertGreaterEqual(_contrast(u_fg, u_bg), 4.5, f"{theme}/{hue} user bubble < 4.5")
+                self.assertGreaterEqual(_contrast(um_fg, u_bg), 4.5, f"{theme}/{hue} user .meta < 4.5")
+                asst_bg = _parse_rgba(_resolve_val("var(--asst-bubble-bg)", vm_hue))
+                am_fg = _parse_rgba(_rule_props(".msg.assistant .meta", theme, vm_hue)["color"])
+                self.assertGreaterEqual(_contrast(am_fg, asst_bg), 4.5, f"{theme}/{hue} asst .meta < 4.5")
+
+        self.assertGreaterEqual(_contrast((255.0, 255.0, 255.0, 1.0), (0.0, 108.0, 235.0, 1.0)), 4.5)
+
+        # 4. Node vm interactive behavior verification
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not installed")
+
+        class _VmSeedParser(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self.elements: list[dict[str, Any]] = []
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+                ad = dict(attrs)
+                cls_str = ad.get("class") or ""
+                data = {k[5:]: v or "" for k, v in attrs if k.startswith("data-")}
+                if ad.get("id") or data or (tag == "meta" and ad.get("name") == "theme-color") or any(
+                    c in cls_str for c in ("chip", "theme-tile", "accent-swatch", "panel")
+                ):
+                    self.elements.append(
+                        {
+                            "tag": tag,
+                            "id": ad.get("id") or "",
+                            "name": ad.get("name") or "",
+                            "content": ad.get("content") or "",
+                            "classes": cls_str.split(),
+                            "data": data,
+                        }
+                    )
+
+        seed_parser = _VmSeedParser()
+        seed_parser.feed(MOBILE_SPA_HTML)
+        seed_path = self.tmp_root / "m3_seed.json"
+        js_path = self.tmp_root / "m3_spa.js"
+        runner_path = self.tmp_root / "m3_runner.js"
+        seed_path.write_text(json.dumps(seed_parser.elements), encoding="utf-8")
+        js_path.write_text(js, encoding="utf-8")
+        runner_path.write_text(
+            r"""
+const vm = require('vm');
+const fs = require('fs');
+const seed = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const src = fs.readFileSync(process.argv[3], 'utf8');
+class MockClassList {
+  constructor(el) { this.el = el; this._set = new Set(el._classes || []); }
+  add(...xs) { xs.forEach(x => x && this._set.add(x)); }
+  remove(...xs) { xs.forEach(x => this._set.delete(x)); }
+  toggle(x, f) {
+    if (f === undefined) { if (this._set.has(x)) { this._set.delete(x); return false; } this._set.add(x); return true; }
+    if (f) { this._set.add(x); return true; }
+    this._set.delete(x); return false;
+  }
+  contains(x) { return this._set.has(x); }
+}
+class MockEl {
+  constructor(tag, id, classes, data, name, content) {
+    this.tagName = String(tag || 'div').toUpperCase();
+    this.id = id || '';
+    this._classes = Array.isArray(classes) ? classes.slice() : [];
+    this.classList = new MockClassList(this);
+    this.dataset = Object.assign({}, data || {});
+    this.attributes = {};
+    if (name) this.attributes.name = name;
+    if (content) this.attributes.content = content;
+    this.children = [];
+    this.listeners = {};
+    this.style = {};
+    this._text = '';
+    this.value = '';
+    this.disabled = false;
+    this.scrollHeight = 44;
+    this.scrollTop = 0;
+  }
+  get className() { return Array.from(this.classList._set).join(' '); }
+  set className(v) { this.classList._set = new Set(String(v || '').split(/\s+/).filter(Boolean)); }
+  get textContent() { return this.children.length ? this._text + this.children.map(c => c.textContent).join('') : this._text; }
+  set textContent(v) { this._text = String(v === undefined ? '' : v); this.children = []; }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; }
+  appendChild(c) { this.children.push(c); return c; }
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+  async trigger(ev, obj) { for (const fn of (this.listeners[ev] || [])) await fn(obj || {}); }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (n) => {
+      if (sel === 'section.panel') { if (n.tagName === 'SECTION' && n.classList.contains('panel')) out.push(n); }
+      else if (sel === '#tabs button') { if (n.tagName === 'BUTTON' && Object.prototype.hasOwnProperty.call(n.dataset, 'tab')) out.push(n); }
+      else if (sel === '#eventFilters button') { if (n.tagName === 'BUTTON' && Object.prototype.hasOwnProperty.call(n.dataset, 'filter')) out.push(n); }
+      else if (sel === 'meta[name="theme-color"]') { if (n.tagName === 'META' && n.attributes.name === 'theme-color') out.push(n); }
+      else if (sel.startsWith('.')) { if (n.classList.contains(sel.slice(1))) out.push(n); }
+      else if (n.tagName.toLowerCase() === sel.toLowerCase()) { out.push(n); }
+      for (const c of n.children) walk(c);
+    };
+    walk(this);
+    return out;
+  }
+}
+const body = new MockEl('body', '', [], {});
+const byId = new Map();
+for (const item of seed) {
+  const el = new MockEl(item.tag, item.id, item.classes, item.data, item.name, item.content);
+  if (item.id && !byId.has(item.id)) byId.set(item.id, el);
+  body.children.push(el);
+}
+const store = new Map();
+const sandbox = {
+  console, Math, Date, JSON, String, Number, Boolean, Array, Object, RegExp, Promise, Error,
+  encodeURIComponent, decodeURIComponent,
+  setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
+  localStorage: { getItem: k => store.get(k) || null, setItem: (k, v) => store.set(k, String(v)) },
+  navigator: { clipboard: { writeText: async () => {} } },
+  document: {
+    body,
+    getElementById: id => byId.get(id) || null,
+    createElement: tag => new MockEl(tag, '', [], {}),
+    createTextNode: txt => { const n = new MockEl('#text', '', [], {}); n._text = String(txt || ''); return n; },
+    querySelectorAll: sel => body.querySelectorAll(sel),
+    querySelector: sel => body.querySelectorAll(sel)[0] || null,
+    execCommand: () => true,
+  },
+  fetch: async (url) => {
+    if (url === '/api/chat/history') {
+      return {
+        status: 200,
+        json: async () => ({
+          ok: true,
+          messages: [
+            { role: 'user', content: 'u1' },
+            { role: 'user', content: 'u2' },
+            { role: 'user', content: 'u3' },
+            { role: 'assistant', content: '> quote\n---\n1. item one\n```py\nx=1\n```\n<img src=x>' },
+            { role: 'user', content: 'u_before_err' },
+            { role: 'error', content: 'err_mid' },
+            { role: 'user', content: 'u_after_err' }
+          ]
+        })
+      };
+    }
+    if (url === '/api/checklist') return { status: 200, json: async () => ({ ok: true, steps: [{ title: 'Step 1', status: 'done' }] }) };
+    if (url === '/api/events/history') return { status: 200, json: async () => ({ ok: true, events: [{ id: 1, type: 'tool_call', tool: 'read_file' }] }) };
+    return { status: 200, json: async () => ({ ok: true, artifacts: [], evidence: [], facts: [], schedules: [], counts: {} }) };
+  },
+  EventSource: function() { this.addEventListener = () => {}; },
+};
+sandbox.window = sandbox;
+(async () => {
+  vm.runInContext(src, vm.createContext(sandbox));
+  await new Promise(r => setImmediate(r));
+  const ta = byId.get('chatPrompt');
+  ta.scrollHeight = 800;
+  await ta.trigger('input');
+  const feed = byId.get('chatFeed');
+  const tucks = feed.children.map(c => Array.from(c.classList._set).filter(x => x.startsWith('tuck-') || x === 'turn-break'));
+  await byId.get('themeQuickBtn').trigger('click');
+  const themeAfterQuick = body.getAttribute('data-theme');
+  const sel = byId.get('themeSelect');
+  sel.value = 'dark';
+  await sel.trigger('change');
+  const themeAfterDark = body.getAttribute('data-theme');
+  const selectAfterDark = sel.value;
+  const metaAfterDark = body.querySelectorAll('meta[name="theme-color"]')[0].getAttribute('content');
+  sel.value = 'bogus_theme';
+  await sel.trigger('change');
+  const themeAfterBogus = body.getAttribute('data-theme');
+  const selectAfterBogus = sel.value;
+  const metaAfterBogus = body.querySelectorAll('meta[name="theme-color"]')[0].getAttribute('content');
+  const blueSwatch = body.querySelectorAll('.accent-swatch').find(b => b.dataset.hue === 'blue');
+  await blueSwatch.trigger('click');
+  const hueAfter = body.getAttribute('data-hue');
+  await byId.get('expandVaultBtn').trigger('click');
+  const sheetExpanded = byId.get('inspectorSheet').classList.contains('expanded');
+  console.log(JSON.stringify({
+    autogrow: ta.style.height,
+    tucks,
+    quotes: feed.querySelectorAll('.md-quote').length,
+    hrs: feed.querySelectorAll('.md-hr').length,
+    ols: feed.querySelectorAll('ol').length,
+    codeblocks: feed.querySelectorAll('.codeblock').length,
+    xssImgs: feed.querySelectorAll('img').length,
+    themeAfterQuick,
+    themeAfterDark,
+    selectAfterDark,
+    metaAfterDark,
+    themeAfterBogus,
+    selectAfterBogus,
+    metaAfterBogus,
+    hueAfter,
+    sheetExpanded,
+    checklistCards: byId.get('checklistBox').querySelectorAll('.approval-card').length,
+    stepGroups: byId.get('eventsFeed').querySelectorAll('.tool-group').length,
+  }));
+})();
+""",
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [node_bin, str(runner_path), str(seed_path), str(js_path)],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout.strip())
+        self.assertEqual(data["autogrow"], "240px")
+        self.assertEqual(
+            data["tucks"],
+            [
+                ["tuck-first"],
+                ["tuck-middle"],
+                ["tuck-last"],
+                ["turn-break"],
+                ["turn-break"],
+                ["turn-break"],
+                ["turn-break"],
+            ],
+        )
+        self.assertEqual(data["quotes"], 1)
+        self.assertEqual(data["hrs"], 1)
+        self.assertEqual(data["ols"], 1)
+        self.assertEqual(data["codeblocks"], 1)
+        self.assertEqual(data["xssImgs"], 0)
+        self.assertEqual(data["themeAfterQuick"], "charcoal")
+        self.assertEqual(data["themeAfterDark"], "charcoal")
+        self.assertEqual(data["selectAfterDark"], "charcoal")
+        self.assertEqual(data["metaAfterDark"], "#141414")
+        self.assertEqual(data["themeAfterBogus"], "oled")
+        self.assertEqual(data["selectAfterBogus"], "oled")
+        self.assertEqual(data["metaAfterBogus"], "#000000")
+        self.assertEqual(data["hueAfter"], "blue")
+        self.assertTrue(data["sheetExpanded"])
+        self.assertGreaterEqual(data["checklistCards"], 1)
+        self.assertGreaterEqual(data["stepGroups"], 1)
 
     def test_wrapper_direct_invocation_live_rss_and_max_workers(self) -> None:
         wrapper = Path(os.environ.get("HOME", "")) / ".local" / "bin" / "chimera-harness"
