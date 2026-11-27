@@ -30,6 +30,7 @@ from .gates import QualityGateController
 from .layer2_context import (
     DEFAULT_REA_MCP_DIR,
     STANDALONE_REA_STATIC_TOOLS,
+    resolve_default_rea_mcp_dir,
     truncate_tool_output,
 )
 from .layer4_verification import EvidenceStore, ObligationLedger
@@ -57,6 +58,8 @@ __all__ = [
     "is_symlink_path",
     "resolve_and_check_rea_path",
     "canonicalize_rea_arguments",
+    "resolve_rea_bin",
+    "resolve_rea_mcp_command",
     "load_rea_mcp_schemas",
     "StdioMCPClient",
     "InProcessTransport",
@@ -123,11 +126,41 @@ NON_HOST_TOOL_FIELDS: frozenset[tuple[str, str]] = frozenset(
     }
 )
 
-_DEFAULT_REA_MCP_COMMAND: tuple[str, ...] = (
-    "node",
-    "/data/data/com.termux/files/usr/bin/rea",
-    "mcp",
-)
+_UNSET: Any = object()
+
+
+def resolve_rea_bin() -> str:
+    """Resolve the REA CLI executable path via CHIMERA_REA_BIN, PATH, or 'rea'."""
+    override = os.environ.get("CHIMERA_REA_BIN", "").strip()
+    if override:
+        return override
+    found = shutil.which("rea")
+    return found if found else "rea"
+
+
+def resolve_rea_mcp_command(rea_bin: Optional[str] = None) -> tuple[str, ...]:
+    """Resolve the stdio MCP launch command for REA dynamically across platforms."""
+    raw_rea = rea_bin.strip() if isinstance(rea_bin, str) and rea_bin.strip() else resolve_rea_bin()
+    rea_path = shutil.which(raw_rea) or raw_rea
+    node_bin = shutil.which("node")
+    if node_bin and os.path.isfile(rea_path):
+        try:
+            with open(rea_path, "rb") as fh:
+                head = fh.read(160)
+            first_line = head.splitlines()[0] if head else b""
+            if head.startswith(b"\x7fELF"):
+                return (rea_path, "mcp")
+            if head.startswith(b"#!") and b"node" not in first_line.lower():
+                return (rea_path, "mcp")
+            return (node_bin, rea_path, "mcp")
+        except OSError:
+            pass
+    if node_bin and shutil.which(raw_rea):
+        return (node_bin, rea_path, "mcp")
+    return (rea_path, "mcp")
+
+
+_DEFAULT_REA_MCP_COMMAND: tuple[str, ...] = resolve_rea_mcp_command()
 
 _FENCED_CODE_RE: re.Pattern[str] = re.compile(
     r"(```[^\n]*\n[\s\S]*?```|~~~[^\n]*\n[\s\S]*?~~~)", re.MULTILINE
@@ -1203,12 +1236,16 @@ class ProcessIsolatedToolRunner:
 
 
 def load_rea_mcp_schemas(
-    schema_dir: Union[str, os.PathLike[str]] = DEFAULT_REA_MCP_DIR,
+    schema_dir: Optional[Union[str, os.PathLike[str]]] = None,
+    *,
+    strict: bool = False,
 ) -> dict[str, ToolSpec]:
     """Load and normalize all REA MCP JSON schemas from schema_dir into ToolSpec records."""
-    sdir = Path(schema_dir)
+    sdir = Path(resolve_default_rea_mcp_dir() if schema_dir is None else schema_dir)
     if not sdir.is_dir():
-        raise FileNotFoundError(f"REA MCP schema directory not found: {sdir}")
+        if strict:
+            raise FileNotFoundError(f"REA MCP schema directory not found: {sdir}")
+        return {}
     specs: dict[str, ToolSpec] = {}
     for json_file in sorted(sdir.glob("*.json")):
         raw = json_file.read_text(encoding="utf-8")
@@ -1228,15 +1265,16 @@ class StdioMCPClient:
 
     def __init__(
         self,
-        command: Sequence[str] = _DEFAULT_REA_MCP_COMMAND,
+        command: Sequence[str] = _UNSET,
         *,
         cwd: Optional[Union[str, os.PathLike[str]]] = None,
         env: Optional[Mapping[str, str]] = None,
         default_timeout_sec: float = 60.0,
     ) -> None:
-        if not command or any(not isinstance(c, str) or not c for c in command):
+        resolved_command = resolve_rea_mcp_command() if command is _UNSET else command
+        if not resolved_command or any(not isinstance(c, str) or not c for c in resolved_command):
             raise ValueError("command must be a non-empty sequence of non-empty strings")
-        self._command = tuple(command)
+        self._command = tuple(resolved_command)
         self._cwd = str(cwd) if cwd is not None else None
         self._env = dict(env) if env is not None else None
         self._default_timeout = _require_positive_finite_float(
@@ -1815,7 +1853,7 @@ class MCPRouter:
 
     def register_rea_schemas(
         self,
-        schema_dir: Union[str, os.PathLike[str]] = DEFAULT_REA_MCP_DIR,
+        schema_dir: Optional[Union[str, os.PathLike[str]]] = None,
         transport: Optional[Any] = None,
     ) -> int:
         specs = load_rea_mcp_schemas(schema_dir)
@@ -1988,26 +2026,37 @@ class REAToolBridge:
         self,
         runner: ProcessIsolatedToolRunner,
         evidence_store: EvidenceStore,
-        schema_dir: Union[str, os.PathLike[str]] = DEFAULT_REA_MCP_DIR,
+        schema_dir: Optional[Union[str, os.PathLike[str]]] = None,
         *,
         obligation_ledger: Optional[ObligationLedger] = None,
         gate_controller: Optional[QualityGateController] = None,
         mcp_client: Optional[StdioMCPClient] = None,
-        rea_bin: str = "rea",
-        mcp_command: Sequence[str] = _DEFAULT_REA_MCP_COMMAND,
+        rea_bin: Optional[str] = None,
+        mcp_command: Optional[Sequence[str]] = None,
     ) -> None:
         self.runner = runner
         self.evidence_store = evidence_store
-        self.schema_dir = Path(schema_dir)
+        self.schema_dir = Path(
+            resolve_default_rea_mcp_dir() if schema_dir is None else schema_dir
+        )
         self.obligation_ledger = obligation_ledger
         self.gate_controller = (
             gate_controller if gate_controller is not None else QualityGateController()
         )
         self._external_mcp_client = mcp_client
         self._owned_mcp_client: Optional[StdioMCPClient] = None
-        self._rea_bin = rea_bin
-        self._mcp_command = tuple(mcp_command)
+        self._rea_bin = (
+            rea_bin.strip()
+            if isinstance(rea_bin, str) and rea_bin.strip()
+            else resolve_rea_bin()
+        )
+        self._mcp_command = (
+            tuple(mcp_command)
+            if mcp_command is not None
+            else resolve_rea_mcp_command(self._rea_bin)
+        )
         self.schemas: dict[str, ToolSpec] = load_rea_mcp_schemas(self.schema_dir)
+        self.schemas_available: bool = bool(self.schemas)
 
     def __enter__(self) -> "REAToolBridge":
         return self
@@ -2090,7 +2139,26 @@ class REAToolBridge:
         op_kebab = op_snake.replace("_", "-")
         spec = self.schemas.get(op_snake)
         if spec is None:
-            raise REABridgeError(f"Unknown REA operation: {operation!r}")
+            if op_kebab in STANDALONE_REA_STATIC_TOOLS:
+                spec = ToolSpec(
+                    name=op_snake,
+                    description=f"Standalone REA static tool {op_kebab}",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "input_path": {"type": "string"},
+                        },
+                        "additionalProperties": True,
+                    },
+                    source="rea_cli",
+                    transport="cli",
+                    timeout_sec=60.0,
+                )
+            else:
+                raise REABridgeError(
+                    f"Unknown REA operation: {operation!r} (no schema loaded from {self.schema_dir})"
+                )
 
         if obligation_id is not None:
             if not isinstance(obligation_id, str) or not OBLIGATION_ID_RE.match(

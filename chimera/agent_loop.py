@@ -54,10 +54,16 @@ __all__ = [
     "AutonomousAgentLoop",
 ]
 
-_PROTECTED_HOST_DIRS: tuple[Path, ...] = (
-    Path("/data/data/com.termux/files/home/.gemini/antigravity-cli/builtin").resolve(),
-    Path("/data/data/com.termux/files/home/.agents/skills").resolve(),
-)
+def _get_protected_host_dirs() -> tuple[Path, ...]:
+    home = Path.home()
+    return (
+        (home / ".gemini" / "antigravity-cli" / "builtin").resolve(),
+        (home / ".agents" / "skills").resolve(),
+        (home / ".hermes" / "skills").resolve(),
+    )
+
+
+_PROTECTED_HOST_DIRS: tuple[Path, ...] = _get_protected_host_dirs()
 
 _READ_ONLY_BLOCKED_TOOLS: frozenset[str] = frozenset(
     {
@@ -256,7 +262,7 @@ def _is_protected_host_path(path: Path) -> bool:
         resolved = path.resolve()
     except OSError:
         resolved = path
-    for root in _PROTECTED_HOST_DIRS:
+    for root in _get_protected_host_dirs():
         if resolved == root or root in resolved.parents:
             return True
     return False

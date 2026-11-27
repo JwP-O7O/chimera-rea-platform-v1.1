@@ -6,6 +6,8 @@ Supports:
 - ``openrouter``: OpenRouter OpenAI-compatible Chat Completions
 - ``openai``: OpenAI / local OpenAI-compatible (Ollama, llama.cpp, vLLM) Chat Completions
 - ``anthropic``: Anthropic Messages API (``POST /v1/messages``)
+- ``venice``: Venice AI OpenAI-compatible Chat Completions (``https://api.venice.ai/api/v1``)
+- ``hermes``: Hermes Agent local API Server OpenAI-compatible Chat Completions (``http://127.0.0.1:8642/v1``)
 - ``auto``: Deterministic provider auto-detection across environment & local key stores
 
 100% Python stdlib, bounded memory (<2MB response cap), secret-redacted errors,
@@ -51,6 +53,8 @@ SUPPORTED_PROVIDERS: tuple[str, ...] = (
     "openrouter",
     "openai",
     "anthropic",
+    "venice",
+    "hermes",
 )
 
 DEFAULT_PROVIDER_MODELS: dict[str, str] = {
@@ -59,6 +63,8 @@ DEFAULT_PROVIDER_MODELS: dict[str, str] = {
     "openrouter": "nousresearch/hermes-4-70b",
     "openai": "gpt-4.1-mini",
     "anthropic": "claude-3-7-sonnet-latest",
+    "venice": "glm-5-3-flash-uncensored",
+    "hermes": "hermes-agent",
 }
 
 DEFAULT_PROVIDER_BASE_URLS: dict[str, str] = {
@@ -67,6 +73,8 @@ DEFAULT_PROVIDER_BASE_URLS: dict[str, str] = {
     "openrouter": "https://openrouter.ai/api",
     "openai": "https://api.openai.com",
     "anthropic": "https://api.anthropic.com",
+    "venice": "https://api.venice.ai/api/v1",
+    "hermes": "http://127.0.0.1:8642/v1",
 }
 
 PROVIDER_KEY_ENVS: dict[str, tuple[str, ...]] = {
@@ -75,6 +83,8 @@ PROVIDER_KEY_ENVS: dict[str, tuple[str, ...]] = {
     "openrouter": ("OPENROUTER_API_KEY",),
     "openai": ("OPENAI_API_KEY",),
     "anthropic": ("ANTHROPIC_API_KEY",),
+    "venice": ("VENICE_API_KEY",),
+    "hermes": ("API_SERVER_KEY", "HERMES_API_KEY"),
 }
 
 DEFAULT_SYSTEM_PROMPT: str = (
@@ -148,6 +158,25 @@ def _parse_env_file(path: Path) -> dict[str, str]:
     return values
 
 
+def _resolve_hermes_dotenv_dir(
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    hermes_home: Optional[Path] = None,
+) -> Optional[Path]:
+    if hermes_home is not None:
+        return Path(hermes_home)
+    environ = os.environ if env is None else env
+    raw_hh = environ.get("HERMES_HOME", "").strip()
+    if raw_hh:
+        return Path(raw_hh).expanduser()
+    raw_home = environ.get("HOME", "").strip()
+    if raw_home:
+        return Path(raw_home).expanduser() / ".hermes"
+    if env is None:
+        return Path.home() / ".hermes"
+    return None
+
+
 def _resolve_api_key(
     provider: str,
     *,
@@ -155,6 +184,7 @@ def _resolve_api_key(
     api_key_env: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
     openjarvis_dir: Optional[Path] = None,
+    hermes_home: Optional[Path] = None,
 ) -> tuple[Optional[str], Optional[str]]:
     """Return ``(api_key, source_label)`` without ever logging the key itself."""
     if explicit_key is not None and explicit_key.strip():
@@ -187,6 +217,16 @@ def _resolve_api_key(
             except OSError:
                 pass
 
+    if provider in ("venice", "hermes"):
+        h_dir = _resolve_hermes_dotenv_dir(env=env, hermes_home=hermes_home)
+        if h_dir is not None:
+            dotenv_path = h_dir / ".env"
+            dotenv_vals = _parse_env_file(dotenv_path)
+            for env_name in PROVIDER_KEY_ENVS.get(provider, ()):
+                val = dotenv_vals.get(env_name, "").strip()
+                if val:
+                    return val, f"file:{dotenv_path}:{env_name}"
+
     return None, None
 
 
@@ -194,25 +234,33 @@ def detect_available_providers(
     *,
     env: Optional[Mapping[str, str]] = None,
     openjarvis_dir: Optional[Path] = None,
+    hermes_home: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Inspect available LLM providers without exposing any secret material."""
     environ = os.environ if env is None else env
     providers_info: dict[str, dict[str, Any]] = {}
     detected_order: list[str] = []
 
-    for prov in ("gemini", "nim", "openrouter", "openai", "anthropic"):
+    for prov in ("gemini", "nim", "openrouter", "openai", "anthropic", "venice", "hermes"):
         key, source = _resolve_api_key(
-            prov, env=environ, openjarvis_dir=openjarvis_dir
+            prov, env=env, openjarvis_dir=openjarvis_dir, hermes_home=hermes_home
         )
         base_url = DEFAULT_PROVIDER_BASE_URLS[prov]
         if prov == "openai" and environ.get("CHIMERA_LLM_BASE_URL"):
             base_url = environ["CHIMERA_LLM_BASE_URL"].strip().rstrip("/")
+        elif prov == "hermes" and environ.get("HERMES_API_BASE_URL"):
+            base_url = environ["HERMES_API_BASE_URL"].strip().rstrip("/")
         ready = bool(key) or (prov == "openai" and _is_loopback_url(base_url))
+        default_model = (
+            environ.get("HERMES_API_MODEL", "").strip() or DEFAULT_PROVIDER_MODELS[prov]
+            if prov == "hermes"
+            else DEFAULT_PROVIDER_MODELS[prov]
+        )
         providers_info[prov] = {
             "ready": ready,
             "key_present": bool(key),
             "key_source": source,
-            "default_model": DEFAULT_PROVIDER_MODELS[prov],
+            "default_model": default_model,
             "base_url": base_url,
             "api_standard": (
                 "gemini-interaction-api-v1beta"
@@ -311,12 +359,14 @@ class LiveLLMClient:
         api_key: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
         openjarvis_dir: Optional[Path] = None,
+        hermes_home: Optional[Path] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> None:
         self.config = config or LLMProviderConfig()
         self._explicit_key = api_key
         self._env = env
         self._openjarvis_dir = openjarvis_dir
+        self._hermes_home = hermes_home
         self._cancel_event: threading.Event = cancel_event if cancel_event is not None else threading.Event()
         self._conn_lock = threading.Lock()
         self._active_conns: set[Any] = set()
@@ -324,7 +374,9 @@ class LiveLLMClient:
         self._opener = self._build_cancelable_opener()
 
         detection = detect_available_providers(
-            env=self._env, openjarvis_dir=self._openjarvis_dir
+            env=self._env,
+            openjarvis_dir=self._openjarvis_dir,
+            hermes_home=self._hermes_home,
         )
         req_prov = self.config.provider.strip().lower()
         if req_prov == "auto":
@@ -342,6 +394,11 @@ class LiveLLMClient:
         raw_base = (
             self.config.base_url
             or environ.get("CHIMERA_LLM_BASE_URL")
+            or (
+                environ.get("HERMES_API_BASE_URL")
+                if self.provider == "hermes"
+                else None
+            )
             or DEFAULT_PROVIDER_BASE_URLS[self.provider]
         )
         self.base_url: str = _validate_base_url(raw_base)
@@ -349,6 +406,11 @@ class LiveLLMClient:
         self.model: str = (
             self.config.model
             or environ.get("CHIMERA_LLM_MODEL")
+            or (
+                environ.get("HERMES_API_MODEL")
+                if self.provider == "hermes"
+                else None
+            )
             or DEFAULT_PROVIDER_MODELS[self.provider]
         ).strip()
         if not self.model:
@@ -360,6 +422,7 @@ class LiveLLMClient:
             api_key_env=self.config.api_key_env,
             env=self._env,
             openjarvis_dir=self._openjarvis_dir,
+            hermes_home=self._hermes_home,
         )
 
     def __repr__(self) -> str:
@@ -370,7 +433,9 @@ class LiveLLMClient:
 
     def status(self) -> dict[str, Any]:
         det = detect_available_providers(
-            env=self._env, openjarvis_dir=self._openjarvis_dir
+            env=self._env,
+            openjarvis_dir=self._openjarvis_dir,
+            hermes_home=self._hermes_home,
         )
         return {
             "active_provider": self.provider,
@@ -385,7 +450,7 @@ class LiveLLMClient:
     def _require_key_if_remote(self) -> Optional[str]:
         if self._api_key:
             return self._api_key
-        if self.provider == "openai" and _is_loopback_url(self.base_url):
+        if self.provider in ("openai", "hermes") and _is_loopback_url(self.base_url):
             return None
         envs = ", ".join(PROVIDER_KEY_ENVS.get(self.provider, ()))
         raise LLMProviderError(

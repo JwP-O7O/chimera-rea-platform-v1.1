@@ -6,7 +6,9 @@ from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import threading
@@ -144,7 +146,11 @@ class TestM11CapabilityRouter(unittest.TestCase):
                                 {
                                     "tool_name": "inspect_binary_hardening",
                                     "arguments": {
-                                        "path": "/data/data/com.termux/files/usr/bin/bunzip2"
+                                        "path": os.path.realpath(
+                                            shutil.which("bunzip2")
+                                            or shutil.which("bzip2")
+                                            or sys.executable
+                                        )
                                     },
                                     "transport": "cli",
                                 }

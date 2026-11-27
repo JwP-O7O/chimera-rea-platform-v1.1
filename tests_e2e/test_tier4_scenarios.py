@@ -23,6 +23,7 @@ from tests_e2e.harness_client import (
     PROJECT_ROOT,
     RESILIENT_TOOL_ARGS_PRELUDE,
     TERMUX_USR_BIN,
+    ensure_symlink_binary,
     extract_briefing_path,
     extract_coverage,
     extract_rea_resolved_path,
@@ -31,6 +32,7 @@ from tests_e2e.harness_client import (
     extract_traceback_diag,
     extract_winner_text,
     pick,
+    resolve_host_bin,
     sha256_file,
 )
 
@@ -167,22 +169,24 @@ class Tier4RealWorldScenarioTests(E2ETestCase):
         self.assert_strict_bool(cov0["complete"], False)
         self.assertEqual(self.assert_strict_int(cov0["pending"]), 2)
 
-        # 4. Run live REA static parsers on both symlinked Termux binaries
+        # 4. Run live REA static parsers on both symlinked binaries
+        bz_sym = ensure_symlink_binary(self.fixtures_dir, "bunzip2")
+        py_sym = ensure_symlink_binary(self.fixtures_dir, "python3")
         r_bz = self.assert_ok_json(
             self.client.invoke(
                 "rea",
                 "--operation",
                 "inspect-binary-hardening",
                 "--path",
-                str(TERMUX_USR_BIN / "bunzip2"),
+                str(bz_sym),
                 "--transport",
                 "cli",
                 "--obligation-id",
                 obl_1,
             )
         )
-        self.assert_strict_bool(extract_rea_was_symlink(r_bz, TERMUX_USR_BIN / "bunzip2"), True)
-        self.assertEqual(extract_rea_resolved_path(r_bz), os.path.realpath(TERMUX_USR_BIN / "bunzip2"))
+        self.assert_strict_bool(extract_rea_was_symlink(r_bz, bz_sym), True)
+        self.assertEqual(extract_rea_resolved_path(r_bz), os.path.realpath(bz_sym))
         ev_1 = self.assert_evidence_id(pick(r_bz, "evidence_id", "evidence.evidence_id"))
         self.assertEqual(pick(r_bz, "obligation_status", "obligation.status", "status"), "VERIFIED")
 
@@ -192,15 +196,15 @@ class Tier4RealWorldScenarioTests(E2ETestCase):
                 "--operation",
                 "inspect-elf-notes",
                 "--path",
-                str(TERMUX_USR_BIN / "python3"),
+                str(py_sym),
                 "--transport",
                 "cli",
                 "--obligation-id",
                 obl_2,
             )
         )
-        self.assert_strict_bool(extract_rea_was_symlink(r_py, TERMUX_USR_BIN / "python3"), True)
-        self.assertEqual(extract_rea_resolved_path(r_py), os.path.realpath(TERMUX_USR_BIN / "python3"))
+        self.assert_strict_bool(extract_rea_was_symlink(r_py, py_sym), True)
+        self.assertEqual(extract_rea_resolved_path(r_py), os.path.realpath(py_sym))
         ev_2 = self.assert_evidence_id(pick(r_py, "evidence_id", "evidence.evidence_id"))
         self.assertEqual(pick(r_py, "obligation_status", "obligation.status", "status"), "VERIFIED")
         self.assertNotEqual(ev_1, ev_2)
@@ -258,7 +262,7 @@ class Tier4RealWorldScenarioTests(E2ETestCase):
                 "--prompt",
                 "Deliver security hardening audit summary for bunzip2",
                 "--target-binary",
-                str(TERMUX_USR_BIN / "bunzip2"),
+                str(bz_sym),
                 "--mode",
                 "solo",
             )
@@ -289,6 +293,8 @@ class Tier4RealWorldScenarioTests(E2ETestCase):
     def test_t4_scen_02_hermes_live_cow_skill_and_tool_lifecycle(self) -> None:
         chimera_md = GLOBAL_AGENTS_SKILLS_DIR / "chimera" / "SKILL.md"
         rea_td_md = GLOBAL_AGENTS_SKILLS_DIR / "rea-tool-design" / "SKILL.md"
+        if not (chimera_md.is_file() and rea_td_md.is_file() and BUILTIN_CHECKSUM_FILE.is_file()):
+            self.skipTest("Requires host skills and builtin checksum on disk")
         pre_chimera_sha = sha256_file(chimera_md)
         pre_rea_td_sha = sha256_file(rea_td_md)
         sha0 = self.assert_sha256(
@@ -381,7 +387,7 @@ class Tier4RealWorldScenarioTests(E2ETestCase):
         self.assert_ok_json(self.client.invoke("skills", "--action", "reload"))
         self.assert_ok_json(self.client.invoke("tools", "--action", "reload"))
 
-        bzip2_real = os.path.realpath(TERMUX_USR_BIN / "bzip2")
+        bzip2_real = os.path.realpath(resolve_host_bin("bzip2"))
         s_v1 = self.assert_ok_json(
             self.client.invoke(
                 "skills",
@@ -1399,7 +1405,11 @@ class Tier4RealWorldScenarioTests(E2ETestCase):
             mirror_dir = Path(parts[1]).resolve()
         else:
             primary_dir = PROJECT_ROOT.resolve()
-            mirror_dir = DEFAULT_AI_HARNESS_CORE.resolve()
+            mirror_dir = (
+                DEFAULT_AI_HARNESS_CORE.resolve()
+                if DEFAULT_AI_HARNESS_CORE.is_dir()
+                else primary_dir
+            )
 
         wb_resp = self.assert_ok_json(
             self.client.invoke(

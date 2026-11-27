@@ -385,7 +385,7 @@ class TestM7Tier5Hardening(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         bridge.invoke(
                             "inspect_binary_hardening",
-                            {"path": "/data/data/com.termux/files/usr/bin/bunzip2"},
+                            {"path": os.path.realpath(shutil.which("bunzip2") or shutil.which("bzip2") or sys.executable)},
                             transport="cli",
                             timeout=bad_to,  # type: ignore[arg-type]
                         )
@@ -678,9 +678,12 @@ class TestM7Tier5Hardening(unittest.TestCase):
                 harness.run("Inspect plain text", target_binary=plain_txt)
 
             # Same state_dir must NOT be poisoned by a failed REA run
+            sample_bin = os.path.realpath(
+                shutil.which("bunzip2") or shutil.which("bzip2") or sys.executable
+            )
             res_ok = harness.run(
-                "Inspect bunzip2",
-                target_binary="/data/data/com.termux/files/usr/bin/bunzip2",
+                "Inspect binary",
+                target_binary=sample_bin,
             )
             self.assertEqual(res_ok["status"], "verified")
             self.assertTrue(res_ok["coverage"]["complete"])
@@ -701,10 +704,13 @@ class TestM7Tier5Hardening(unittest.TestCase):
 
         state_dir = self.tmp_dir / "h7_state"
         managed_dir = self.tmp_dir / "h7_managed"
+        sample_bin = os.path.realpath(
+            shutil.which("bunzip2") or shutil.which("bzip2") or sys.executable
+        )
         with ChimeraHarness(state_dir, managed_dir) as harness:
             ok = harness.run(
-                "Inspect bunzip2",
-                target_binary="/data/data/com.termux/files/usr/bin/bunzip2",
+                "Inspect binary",
+                target_binary=sample_bin,
             )
             self.assertEqual(ok["status"], "verified")
 
@@ -717,8 +723,8 @@ class TestM7Tier5Hardening(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 harness.run(
-                    "Inspect bunzip2",
-                    target_binary="/data/data/com.termux/files/usr/bin/bunzip2",
+                    "Inspect binary",
+                    target_binary=sample_bin,
                     mode="bogus_mode",
                 )
 

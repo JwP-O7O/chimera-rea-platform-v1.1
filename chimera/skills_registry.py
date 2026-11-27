@@ -21,6 +21,7 @@ from .layer2_context import (
     DEFAULT_SKILL_ROOTS,
     DynamicSuffixBuilder,
     FrozenPrefixBuilder,
+    resolve_default_skill_roots,
 )
 from .layer4_verification import EvidenceStore
 from .layer5_tools import GateRejectedError, ProcessIsolatedToolRunner
@@ -31,6 +32,9 @@ __all__ = [
     "DEFAULT_CUSTOM_SKILL_ROOTS",
     "DEFAULT_BUILTIN_SKILL_ROOT",
     "DEFAULT_PROTECTED_HOST_ROOTS",
+    "resolve_default_custom_skill_roots",
+    "resolve_default_builtin_skill_root",
+    "resolve_protected_host_roots",
     "SkillRegistryError",
     "SkillNotFoundError",
     "ToolNotFoundError",
@@ -44,16 +48,38 @@ __all__ = [
     "ChimeraSkillAndToolRegistry",
 ]
 
-DEFAULT_CUSTOM_SKILL_ROOTS: tuple[Path, ...] = DEFAULT_SKILL_ROOTS[:3]
-DEFAULT_BUILTIN_SKILL_ROOT: Path = DEFAULT_SKILL_ROOTS[3]
+_UNSET: Any = object()
 
-DEFAULT_PROTECTED_HOST_ROOTS: tuple[Path, ...] = (
-    Path("/data/data/com.termux/files/home/.gemini/antigravity-cli/builtin"),
-    Path("/data/data/com.termux/files/home/.gemini/antigravity-cli/mcp"),
-    Path("/data/data/com.termux/files/home/.agents/skills"),
-    Path("/data/data/com.termux/files/home/.gemini/antigravity-cli/skills"),
-    Path("/data/data/com.termux/files/home/.gemini/config/skills"),
-)
+
+def resolve_default_builtin_skill_root() -> Path:
+    return Path.home() / ".gemini" / "antigravity-cli" / "builtin" / "skills"
+
+
+def resolve_default_custom_skill_roots() -> tuple[Path, ...]:
+    builtin_root = resolve_default_builtin_skill_root()
+    return tuple(r for r in resolve_default_skill_roots() if r != builtin_root)
+
+
+def resolve_protected_host_roots() -> tuple[Path, ...]:
+    home = Path.home()
+    roots = [
+        home / ".gemini" / "antigravity-cli" / "builtin",
+        home / ".gemini" / "antigravity-cli" / "mcp",
+        home / ".agents" / "skills",
+        home / ".hermes" / "skills",
+        home / ".gemini" / "antigravity-cli" / "skills",
+        home / ".gemini" / "config" / "skills",
+    ]
+    for extra in resolve_default_skill_roots():
+        if extra not in roots:
+            roots.append(extra)
+    return tuple(roots)
+
+
+DEFAULT_CUSTOM_SKILL_ROOTS: tuple[Path, ...] = DEFAULT_SKILL_ROOTS[:-1]
+DEFAULT_BUILTIN_SKILL_ROOT: Path = DEFAULT_SKILL_ROOTS[-1]
+
+DEFAULT_PROTECTED_HOST_ROOTS: tuple[Path, ...] = resolve_protected_host_roots()
 
 _SLUG_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _REV_DIR_RE: re.Pattern[str] = re.compile(r"^rev_(\d{4,})\Z")
@@ -355,7 +381,7 @@ class ChimeraSkillAndToolRegistry:
         *,
         workspace_root: Optional[Union[str, os.PathLike[str]]] = None,
         global_skill_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
-        builtin_skill_root: Optional[Union[str, os.PathLike[str]]] = DEFAULT_BUILTIN_SKILL_ROOT,
+        builtin_skill_root: Optional[Union[str, os.PathLike[str]]] = _UNSET,
         extra_skill_roots: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
         gate_controller: Optional[QualityGateController] = None,
     ) -> None:
@@ -370,11 +396,14 @@ class ChimeraSkillAndToolRegistry:
         self._global_roots: tuple[Path, ...] = (
             tuple(Path(r) for r in global_skill_roots)
             if global_skill_roots is not None
-            else DEFAULT_CUSTOM_SKILL_ROOTS
+            else resolve_default_custom_skill_roots()
         )
-        self._builtin_root: Optional[Path] = (
-            Path(builtin_skill_root) if builtin_skill_root is not None else None
-        )
+        if builtin_skill_root is _UNSET:
+            self._builtin_root: Optional[Path] = resolve_default_builtin_skill_root()
+        else:
+            self._builtin_root = (
+                Path(builtin_skill_root) if builtin_skill_root is not None else None
+            )
         self._extra_roots: tuple[Path, ...] = tuple(
             Path(r) for r in (extra_skill_roots or ())
         )
@@ -399,7 +428,7 @@ class ChimeraSkillAndToolRegistry:
 
     def _assert_safe_managed_root(self) -> None:
         managed_real = os.path.realpath(self._managed_root)
-        protected: list[Path] = list(DEFAULT_PROTECTED_HOST_ROOTS)
+        protected: list[Path] = list(resolve_protected_host_roots())
         protected.extend(self._global_roots)
         if self._builtin_root is not None:
             protected.append(self._builtin_root)

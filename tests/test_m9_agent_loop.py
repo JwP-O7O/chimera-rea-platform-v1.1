@@ -6,7 +6,9 @@ from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import threading
@@ -209,7 +211,25 @@ class TestM9AutonomousAgentLoop(unittest.TestCase):
             # Turn 5: Attempt writing to protected host builtin dir -> refused!
             {
                 "role": "assistant",
-                "content": '<chimera_tool>{"name": "write_file", "arguments": {"path": "/data/data/com.termux/files/home/.gemini/antigravity-cli/builtin/evil.txt", "content": "x"}}</chimera_tool>',
+                "content": (
+                    "<chimera_tool>"
+                    + json.dumps(
+                        {
+                            "name": "write_file",
+                            "arguments": {
+                                "path": str(
+                                    Path.home()
+                                    / ".gemini"
+                                    / "antigravity-cli"
+                                    / "builtin"
+                                    / "evil.txt"
+                                ),
+                                "content": "x",
+                            },
+                        }
+                    )
+                    + "</chimera_tool>"
+                ),
             },
             # Turn 6: Final answer
             {"role": "assistant", "content": "Verified note.txt contains SECRET_MARKER_42."},
@@ -239,10 +259,25 @@ class TestM9AutonomousAgentLoop(unittest.TestCase):
         big_file = self.workspace / "big.log"
         big_file.write_text("\n".join(f"LOG_LINE_{i:04d} payload" for i in range(900)), encoding="utf-8")
 
+        sample_bin = os.path.realpath(
+            shutil.which("bunzip2") or shutil.which("bzip2") or sys.executable
+        )
         script = [
             {
                 "role": "assistant",
-                "content": '<chimera_tool>{"name": "rea_inspect", "arguments": {"operation": "inspect-binary-hardening", "path": "/data/data/com.termux/files/usr/bin/bunzip2"}}</chimera_tool>',
+                "content": (
+                    "<chimera_tool>"
+                    + json.dumps(
+                        {
+                            "name": "rea_inspect",
+                            "arguments": {
+                                "operation": "inspect-binary-hardening",
+                                "path": sample_bin,
+                            },
+                        }
+                    )
+                    + "</chimera_tool>"
+                ),
             },
             {
                 "role": "assistant",

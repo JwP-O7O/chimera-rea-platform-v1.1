@@ -5,12 +5,17 @@ from __future__ import annotations
 from contextlib import ExitStack
 import os
 from pathlib import Path
+import shutil
 import sys
 from typing import Any, Optional, Sequence, Union
 
 from chimera.gates import QualityGateController
 from chimera.layer1_ingress import IngressGateway, TastemakerTextSanitizer
-from chimera.layer2_context import FrozenPrefixBuilder, TokenDeficitCompactor
+from chimera.layer2_context import (
+    FrozenPrefixBuilder,
+    TokenDeficitCompactor,
+    resolve_default_rea_mcp_dir,
+)
 from chimera.layer3_execution import DualModeExecutionEngine
 from chimera.layer4_verification import (
     AuditChainLogger,
@@ -46,7 +51,7 @@ class ChimeraHarness:
         allow_override: bool = False,
         max_workers: int = 4,
         max_pending: int = 8,
-        rea_schema_dir: Union[str, os.PathLike[str]] = DEFAULT_REA_MCP_DIR,
+        rea_schema_dir: Optional[Union[str, os.PathLike[str]]] = None,
         llm_client: Optional[LiveLLMClient] = None,
     ) -> None:
         self.state_dir = Path(state_dir).resolve()
@@ -108,7 +113,11 @@ class ChimeraHarness:
                 REAToolBridge(
                     self.runner,
                     self.evidence_store,
-                    schema_dir=rea_schema_dir,
+                    schema_dir=(
+                        resolve_default_rea_mcp_dir()
+                        if rea_schema_dir is None
+                        else rea_schema_dir
+                    ),
                     obligation_ledger=self.obligation_ledger,
                     gate_controller=self.gate_controller,
                 )
@@ -164,9 +173,9 @@ class ChimeraHarness:
             if cand and os.path.exists(cand):
                 return cand
 
-        default_bunzip2 = "/data/data/com.termux/files/usr/bin/bunzip2"
-        if os.path.exists(default_bunzip2):
-            return default_bunzip2
+        default_bin = shutil.which("bunzip2") or shutil.which("bzip2")
+        if default_bin and os.path.exists(default_bin):
+            return default_bin
         return sys.executable
 
     def run(

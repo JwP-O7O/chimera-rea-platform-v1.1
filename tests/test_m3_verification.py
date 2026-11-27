@@ -1335,7 +1335,8 @@ class TestM3Layer4Verification(unittest.TestCase):
     def test_real_termux_symlinked_binary_sh_realpath_verification_flow(
         self,
     ) -> None:
-        sh_path = Path("/data/data/com.termux/files/usr/bin/sh")
+        raw_sh = shutil.which("sh") or "/bin/sh"
+        sh_path = Path(raw_sh)
         resolved_sh = Path(os.path.realpath(str(sh_path), strict=True))
         self.assertTrue(sh_path.exists())
         self.assertTrue(resolved_sh.is_file())
@@ -3300,7 +3301,7 @@ class TestM3Layer4Verification(unittest.TestCase):
             retarget_elf = root / "retarget_v2.elf"
             sym = root / "sym.elf"
             sym_retarget = root / "sym_retarget.elf"
-            sh_real = os.path.realpath("/data/data/com.termux/files/usr/bin/sh")
+            sh_real = os.path.realpath(shutil.which("sh") or "/bin/sh")
             shutil.copyfile(sh_real, elf)
             other_elf.write_bytes(b"\x7fELF-different-binary")
             retarget_elf.write_bytes(b"\x7fELF-retargeted-v2-binary")

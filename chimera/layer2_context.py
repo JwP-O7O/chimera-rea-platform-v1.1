@@ -47,6 +47,9 @@ from chimera.types import (
 __all__ = [
     "PromptCacheSegment",
     "PromptSection",
+    "resolve_default_soul_path",
+    "resolve_default_skill_roots",
+    "resolve_default_rea_mcp_dir",
     "FrozenPrefixBuilder",
     "DynamicSuffixBuilder",
     "truncate_tool_output",
@@ -65,17 +68,60 @@ __all__ = [
 ]
 
 PromptCacheSegment = Literal["frozen_prefix", "dynamic_suffix"]
+_UNSET: Any = object()
 
-DEFAULT_SOUL_PATH: Path = Path("/data/data/com.termux/files/home/AGENTS.md")
-DEFAULT_SKILL_ROOTS: tuple[Path, ...] = (
-    Path("/data/data/com.termux/files/home/.agents/skills"),
-    Path("/data/data/com.termux/files/home/.gemini/antigravity-cli/skills"),
-    Path("/data/data/com.termux/files/home/.gemini/config/skills"),
-    Path("/data/data/com.termux/files/home/.gemini/antigravity-cli/builtin/skills"),
-)
-DEFAULT_REA_MCP_DIR: Path = Path(
-    "/data/data/com.termux/files/home/.gemini/antigravity-cli/mcp/rea"
-)
+
+def resolve_default_soul_path() -> Path:
+    """Resolve AGENTS.md / SOUL.md dynamically via env override, cwd, and HOME."""
+    env_soul = os.environ.get("CHIMERA_SOUL_PATH", "").strip()
+    if env_soul:
+        return Path(env_soul).expanduser()
+    home = Path.home()
+    for candidate in (
+        Path.cwd() / "AGENTS.md",
+        home / "AGENTS.md",
+        home / ".hermes" / "SOUL.md",
+    ):
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return home / "AGENTS.md"
+
+
+def resolve_default_skill_roots() -> tuple[Path, ...]:
+    """Resolve skill search directories dynamically via CHIMERA_SKILL_ROOTS or HOME."""
+    env_roots = os.environ.get("CHIMERA_SKILL_ROOTS", "").strip()
+    if env_roots:
+        parsed = [
+            Path(entry.strip()).expanduser()
+            for entry in env_roots.split(os.pathsep)
+            if entry.strip()
+        ]
+        if parsed:
+            return tuple(parsed)
+    home = Path.home()
+    return (
+        home / ".agents" / "skills",
+        home / ".hermes" / "skills",
+        home / ".gemini" / "antigravity-cli" / "skills",
+        home / ".gemini" / "config" / "skills",
+        home / ".gemini" / "antigravity-cli" / "builtin" / "skills",
+    )
+
+
+def resolve_default_rea_mcp_dir() -> Path:
+    """Resolve REA MCP schema directory dynamically via CHIMERA_REA_MCP_DIR or HOME."""
+    env_dir = os.environ.get("CHIMERA_REA_MCP_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / ".gemini" / "antigravity-cli" / "mcp" / "rea"
+
+
+DEFAULT_SOUL_PATH: Path = resolve_default_soul_path()
+DEFAULT_SKILL_ROOTS: tuple[Path, ...] = resolve_default_skill_roots()
+DEFAULT_REA_MCP_DIR: Path = resolve_default_rea_mcp_dir()
 
 STANDALONE_REA_STATIC_TOOLS: tuple[str, ...] = (
     "inspect-binary-hardening",
@@ -459,12 +505,16 @@ class FrozenPrefixBuilder:
     def __init__(
         self,
         *,
-        soul_path: Optional[Union[Path, str]] = DEFAULT_SOUL_PATH,
+        soul_path: Optional[Union[Path, str]] = _UNSET,
         skill_roots: Optional[Sequence[Union[Path, str]]] = None,
-        rea_mcp_dir: Optional[Union[Path, str]] = DEFAULT_REA_MCP_DIR,
+        rea_mcp_dir: Optional[Union[Path, str]] = _UNSET,
         extra_tools: Optional[Sequence[Union[ToolSpec, Mapping[str, Any], str]]] = None,
         agent_role: str = "Chimera Autonomous AI Harness",
     ) -> None:
+        if soul_path is _UNSET:
+            soul_path = resolve_default_soul_path()
+        if rea_mcp_dir is _UNSET:
+            rea_mcp_dir = resolve_default_rea_mcp_dir()
         if not isinstance(agent_role, str):
             raise ValueError("agent_role must be a non-empty string")
         norm_role = _normalize_utf8_str(agent_role).strip()
@@ -488,7 +538,7 @@ class FrozenPrefixBuilder:
 
         resolved_roots: list[Path] = []
         if skill_roots is None:
-            resolved_roots = list(DEFAULT_SKILL_ROOTS)
+            resolved_roots = list(resolve_default_skill_roots())
         else:
             raw_roots = _require_non_str_sequence(skill_roots, "skill_roots")
             for r in raw_roots:

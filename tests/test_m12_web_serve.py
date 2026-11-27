@@ -331,9 +331,16 @@ class _M12WebServeBase(unittest.TestCase):
             "OPENROUTER_API_KEY",
             "OPENAI_API_KEY",
             "ANTHROPIC_API_KEY",
+            "VENICE_API_KEY",
+            "API_SERVER_KEY",
+            "HERMES_API_KEY",
+            "HERMES_API_BASE_URL",
+            "HERMES_API_MODEL",
+            "HERMES_HOME",
             "CHIMERA_LLM_PROVIDER",
             "CHIMERA_LLM_BASE_URL",
             "CHIMERA_LLM_MODEL",
+            "CHIMERA_WEB_TOKEN",
         ):
             env.pop(k, None)
         env["HOME"] = str(self.tmp_root / "home")
@@ -487,6 +494,7 @@ class TestM12BCliServeAndCaps(_M12WebServeBase):
 
     def test_cli_serve_cap_and_range_rejections(self) -> None:
         env = self.make_env()
+        env["TERMUX_VERSION"] = "0.118"
         cases = (
             (["--json", "serve", "--max-workers", "5"], "worker"),
             (["--json", "serve", "--max-workers", "0"], "worker"),
@@ -499,6 +507,7 @@ class TestM12BCliServeAndCaps(_M12WebServeBase):
             (["--json", "serve", "--max-turns", "0"], "max-turns"),
             (["--json", "serve", "--max-turns", "31"], "max-turns"),
             (["--json", "serve", "--host", ""], "host"),
+            (["--json", "serve", "--host", "0.0.0.0"], "token"),
         )
         for args, token in cases:
             res = self._run_cli(["--state-dir", str(self.state_dir)] + args, env)

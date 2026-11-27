@@ -15,7 +15,11 @@ from typing import Any, Mapping, Optional, Sequence
 from chimera import __version__
 from chimera.agent_loop import AGENT_TOOL_SCHEMAS, AutonomousAgentLoop
 from chimera.capability_router import CapabilityRouter, VALID_ROUTE_MODES
-from chimera.gates import QualityGateController, get_current_rss_mb
+from chimera.gates import (
+    QualityGateController,
+    get_current_rss_mb,
+    is_termux_environment,
+)
 from chimera.layer1_ingress import IngressGateway, TastemakerTextSanitizer
 from chimera.layer2_context import (
     FrozenPrefixBuilder,
@@ -66,7 +70,7 @@ from chimera.llm_client import (
 from chimera.persona import build_capabilities_manifest
 from chimera.runtime import ChimeraHarness
 from chimera.scheduler import DaemonRunner
-from chimera.web_server import ChimeraWebServer
+from chimera.web_server import ChimeraWebServer, _is_loopback_bind_host
 from chimera.schemas import (
     validate_ipc_message,
     validate_json_schema,
@@ -1669,20 +1673,25 @@ def _handle_chat(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
 
 def _handle_daemon(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    termux_mode = is_termux_environment()
+    worker_cap = 4 if termux_mode else 32
+    rss_cap = 250.0 if termux_mode else 16384.0
+    cap_label = " (Termux cap)" if termux_mode else ""
+
     poll_interval = float(args.poll_interval)
     if not math.isfinite(poll_interval) or poll_interval <= 0.0:
         raise _CLIValidationError(f"--poll-interval must be > 0, got {args.poll_interval!r}")
 
     max_workers = int(args.max_workers)
-    if max_workers < 1 or max_workers > 4:
+    if max_workers < 1 or max_workers > worker_cap:
         raise _CLIValidationError(
-            f"--max-workers must be in 1..4 (Termux cap), got {args.max_workers!r}"
+            f"--max-workers must be in 1..{worker_cap}{cap_label}, got {args.max_workers!r}"
         )
 
     max_rss_mb = float(args.max_rss_mb)
-    if not math.isfinite(max_rss_mb) or max_rss_mb <= 0.0 or max_rss_mb > 250.0:
+    if not math.isfinite(max_rss_mb) or max_rss_mb <= 0.0 or max_rss_mb > rss_cap:
         raise _CLIValidationError(
-            f"--max-rss-mb must be in (0, 250] (Termux cap), got {args.max_rss_mb!r}"
+            f"--max-rss-mb must be in (0, {rss_cap:g}]{cap_label}, got {args.max_rss_mb!r}"
         )
 
     max_ticks = args.max_ticks
@@ -1710,11 +1719,15 @@ def _handle_daemon(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             f"--workspace is not a directory: {args.workspace}"
         )
 
-    max_rss_int = max(1, min(250, math.ceil(max_rss_mb)))
+    max_rss_int = (
+        max(1, min(250, math.ceil(max_rss_mb)))
+        if termux_mode
+        else max(1, math.ceil(max_rss_mb))
+    )
     ok_cfg, reasons = QualityGateController(
         max_workers=max_workers,
         max_rss_mb=max_rss_int,
-        is_termux=True,
+        is_termux=termux_mode,
     ).validate_termux_deployment_config()
     if not ok_cfg:
         raise _CLIValidationError("; ".join(reasons))
@@ -1745,6 +1758,7 @@ def _handle_daemon(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         max_tokens=max_tokens,
         route_mode=args.route_mode,
         use_native_tools=not bool(args.no_native_tools),
+        is_termux=termux_mode,
     )
 
     def _emit_started(active_runner: DaemonRunner) -> None:
@@ -1773,24 +1787,35 @@ def _handle_daemon(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
 
 def _handle_serve(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    termux_mode = is_termux_environment()
+    worker_cap = 4 if termux_mode else 32
+    rss_cap = 250.0 if termux_mode else 16384.0
+    cap_label = " (Termux cap)" if termux_mode else ""
+
     host = str(args.host or "").strip()
     if not host:
         raise _CLIValidationError(f"--host must be non-empty, got {args.host!r}")
+
+    web_token = os.environ.get("CHIMERA_WEB_TOKEN", "").strip() or None
+    if not _is_loopback_bind_host(host) and not web_token:
+        raise _CLIValidationError(
+            f"Refusing to bind non-loopback host {host!r} without CHIMERA_WEB_TOKEN set"
+        )
 
     port = int(args.port)
     if port < 0 or port > 65535:
         raise _CLIValidationError(f"--port must be in 0..65535, got {args.port!r}")
 
     max_workers = int(args.max_workers)
-    if max_workers < 1 or max_workers > 4:
+    if max_workers < 1 or max_workers > worker_cap:
         raise _CLIValidationError(
-            f"--max-workers must be in 1..4 (Termux cap), got {args.max_workers!r}"
+            f"--max-workers must be in 1..{worker_cap}{cap_label}, got {args.max_workers!r}"
         )
 
     max_rss_mb = float(args.max_rss_mb)
-    if not math.isfinite(max_rss_mb) or max_rss_mb <= 0.0 or max_rss_mb > 250.0:
+    if not math.isfinite(max_rss_mb) or max_rss_mb <= 0.0 or max_rss_mb > rss_cap:
         raise _CLIValidationError(
-            f"--max-rss-mb must be in (0, 250] (Termux cap), got {args.max_rss_mb!r}"
+            f"--max-rss-mb must be in (0, {rss_cap:g}]{cap_label}, got {args.max_rss_mb!r}"
         )
 
     max_turns = int(args.max_turns)
@@ -1810,11 +1835,15 @@ def _handle_serve(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             f"--workspace is not a directory: {args.workspace}"
         )
 
-    max_rss_int = max(1, min(250, math.ceil(max_rss_mb)))
+    max_rss_int = (
+        max(1, min(250, math.ceil(max_rss_mb)))
+        if termux_mode
+        else max(1, math.ceil(max_rss_mb))
+    )
     ok_cfg, reasons = QualityGateController(
         max_workers=max_workers,
         max_rss_mb=max_rss_int,
-        is_termux=True,
+        is_termux=termux_mode,
     ).validate_termux_deployment_config()
     if not ok_cfg:
         raise _CLIValidationError("; ".join(reasons))
@@ -1845,6 +1874,8 @@ def _handle_serve(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         use_native_tools=not bool(args.no_native_tools),
         max_workers=max_workers,
         max_rss_mb=max_rss_mb,
+        auth_token=web_token,
+        is_termux=termux_mode,
     )
 
     def _emit_started(active_server: ChimeraWebServer) -> None:

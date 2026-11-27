@@ -12,21 +12,38 @@ import os
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
+from chimera.layer2_context import resolve_default_soul_path
 from chimera.llm_client import SUPPORTED_PROVIDERS, detect_available_providers
 from chimera.types import utc_now_iso
 
 __all__ = [
     "DEFAULT_AGENTS_MD",
     "DEFAULT_CHIMERA_SKILL_MD",
+    "resolve_default_chimera_skill_md",
     "load_exported_soul",
     "build_exported_system_prompt",
     "build_capabilities_manifest",
 ]
 
-DEFAULT_AGENTS_MD = Path("/data/data/com.termux/files/home/AGENTS.md")
-DEFAULT_CHIMERA_SKILL_MD = Path(
-    "/data/data/com.termux/files/home/.gemini/antigravity-cli/skills/chimera/SKILL.md"
-)
+
+def resolve_default_chimera_skill_md() -> Path:
+    """Resolve the Chimera SKILL.md path dynamically across agents/hermes/antigravity."""
+    home = Path.home()
+    for candidate in (
+        home / ".agents" / "skills" / "chimera" / "SKILL.md",
+        home / ".gemini" / "antigravity-cli" / "skills" / "chimera" / "SKILL.md",
+        home / ".hermes" / "skills" / "chimera" / "SKILL.md",
+    ):
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return home / ".gemini" / "antigravity-cli" / "skills" / "chimera" / "SKILL.md"
+
+
+DEFAULT_AGENTS_MD = resolve_default_soul_path()
+DEFAULT_CHIMERA_SKILL_MD = resolve_default_chimera_skill_md()
 
 
 def _read_bounded_text(path: Path, max_chars: int = 3500) -> str:
@@ -43,18 +60,26 @@ def _read_bounded_text(path: Path, max_chars: int = 3500) -> str:
 
 def load_exported_soul(
     *,
-    agents_md: Path = DEFAULT_AGENTS_MD,
-    chimera_skill_md: Path = DEFAULT_CHIMERA_SKILL_MD,
+    agents_md: Optional[Path] = None,
+    chimera_skill_md: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Load the live Chimera Soul directives from AGENTS.md and chimera-core/SKILL.md."""
-    agents_text = _read_bounded_text(agents_md, max_chars=3000)
-    skill_text = _read_bounded_text(chimera_skill_md, max_chars=3000)
+    resolved_agents = (
+        Path(agents_md) if agents_md is not None else resolve_default_soul_path()
+    )
+    resolved_skill = (
+        Path(chimera_skill_md)
+        if chimera_skill_md is not None
+        else resolve_default_chimera_skill_md()
+    )
+    agents_text = _read_bounded_text(resolved_agents, max_chars=3000)
+    skill_text = _read_bounded_text(resolved_skill, max_chars=3000)
     combined = "\n\n".join(part for part in (agents_text, skill_text) if part)
     digest = hashlib.sha256(combined.encode("utf-8")).hexdigest()
     return {
-        "agents_md_path": str(agents_md),
+        "agents_md_path": str(resolved_agents),
         "agents_md_loaded": bool(agents_text),
-        "chimera_skill_path": str(chimera_skill_md),
+        "chimera_skill_path": str(resolved_skill),
         "chimera_skill_loaded": bool(skill_text),
         "soul_sha256": digest,
         "agents_md_text": agents_text,

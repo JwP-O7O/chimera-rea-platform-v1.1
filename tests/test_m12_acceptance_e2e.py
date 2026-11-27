@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import shutil
 import signal
 import socket
 import sqlite3
@@ -40,7 +41,9 @@ from typing import Any, Callable, Optional
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CHIMERA_HARNESS_PY = REPO_ROOT / "chimera_harness.py"
 WRAPPER_BIN = Path.home() / ".local" / "bin" / "chimera-harness"
-SYSTEM_BZIP2 = Path("/data/data/com.termux/files/usr/bin/bzip2")
+SYSTEM_BZIP2 = Path(
+    shutil.which("bzip2") or shutil.which("bunzip2") or "/usr/bin/bzip2"
+)
 
 READONLY_BASELINE_SHA256: dict[str, str] = {
     "ARCHITECTURE_DESIGN.md": "b239a612fc04ce9ef18d793dd5a425ba3ebfc611fb74f6a04649c9d39493e34d",
@@ -74,9 +77,16 @@ AMBIENT_LLM_ENV_KEYS: tuple[str, ...] = (
     "OPENROUTER_API_KEY",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
+    "VENICE_API_KEY",
+    "API_SERVER_KEY",
+    "HERMES_API_KEY",
+    "HERMES_API_BASE_URL",
+    "HERMES_API_MODEL",
+    "HERMES_HOME",
     "CHIMERA_LLM_PROVIDER",
     "CHIMERA_LLM_BASE_URL",
     "CHIMERA_LLM_MODEL",
+    "CHIMERA_WEB_TOKEN",
 )
 
 EVIDENCE_ID_RE = re.compile(r"^ev_[0-9a-f]{64}$")
@@ -1650,6 +1660,7 @@ class TestM12Tier2BoundaryAndNegative(_OpaqueAcceptanceBase):
 
     def test_t2_cap_rejection_serve_and_daemon(self) -> None:
         env = self.make_env()
+        env["TERMUX_VERSION"] = "0.118"
         invalid_cases: list[tuple[list[str], tuple[str, ...]]] = [
             (["--json", "daemon", "--max-workers", "5"], ("max-workers", "max_workers", "worker")),
             (["--json", "daemon", "--max-workers", "0"], ("max-workers", "max_workers", "worker")),

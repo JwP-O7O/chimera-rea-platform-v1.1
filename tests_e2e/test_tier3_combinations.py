@@ -21,6 +21,7 @@ from tests_e2e.harness_client import (
     E2ETestCase,
     MICRO_COMMIT_RE,
     TERMUX_USR_BIN,
+    ensure_symlink_binary,
     extract_briefing_path,
     extract_coverage,
     extract_rea_resolved_path,
@@ -30,6 +31,7 @@ from tests_e2e.harness_client import (
     extract_traceback_diag,
     extract_winner_text,
     pick,
+    resolve_host_bin,
     sha256_file,
 )
 
@@ -171,7 +173,7 @@ class Tier3PairwiseCombinationTests(E2ETestCase):
     def test_t3_pair_03_fa6_fa4_rea_symlink_verify_drift_invalidate_and_reverify(self) -> None:
         target_elf = self.fixtures_dir / "copied_bzip2.elf"
         sym_elf = self.fixtures_dir / "sym_bzip2.elf"
-        shutil.copyfile(os.path.realpath(TERMUX_USR_BIN / "bzip2"), target_elf)
+        shutil.copyfile(os.path.realpath(resolve_host_bin("bzip2")), target_elf)
         sym_elf.symlink_to(target_elf)
 
         obl = self.assert_ok_json(
@@ -291,7 +293,7 @@ class Tier3PairwiseCombinationTests(E2ETestCase):
                 "--operation",
                 "inspect-binary-hardening",
                 "--path",
-                str(TERMUX_USR_BIN / "bunzip2"),
+                str(resolve_host_bin("bunzip2")),
                 "--transport",
                 "cli",
             )
@@ -342,6 +344,8 @@ class Tier3PairwiseCombinationTests(E2ETestCase):
             )
         )
         builtin_md = BUILTIN_ROOT / "skills" / "native_swarm" / "SKILL.md"
+        if not (builtin_md.is_file() and BUILTIN_CHECKSUM_FILE.is_file()):
+            self.skipTest("Requires host builtin skills on disk")
         orig_md_sha = sha256_file(builtin_md)
 
         insp = self.assert_ok_json(
@@ -575,7 +579,7 @@ class Tier3PairwiseCombinationTests(E2ETestCase):
                         {
                             "id": "tc_1",
                             "name": "inspect_elf_notes",
-                            "arguments": {"path": str(TERMUX_USR_BIN / "bzip2")},
+                            "arguments": {"path": str(resolve_host_bin("bzip2"))},
                         }
                     ]
                 ),
@@ -886,9 +890,10 @@ class Tier3PairwiseCombinationTests(E2ETestCase):
             self.client.invoke("tools", "--action", "inspect", "--name", "inspect_elf_notes")
         )
         schema_file = self.write_fixture_json("pair12_schema.json", pick(insp, "parameters"))
+        cat_sym = ensure_symlink_binary(self.fixtures_dir, "cat")
         bad_in = self.write_fixture_json(
             "pair12_bad.json",
-            {"path": str(TERMUX_USR_BIN / "cat"), "max_entries": True},
+            {"path": str(cat_sym), "max_entries": True},
         )
         self.assert_graceful_error(
             self.client.invoke(
@@ -905,7 +910,6 @@ class Tier3PairwiseCombinationTests(E2ETestCase):
             expected_exit=2,
         )
 
-        cat_sym = TERMUX_USR_BIN / "cat"
         rea_ok = self.assert_ok_json(
             self.client.invoke(
                 "rea",
@@ -1376,7 +1380,7 @@ class Tier3PairwiseCombinationTests(E2ETestCase):
                 "--operation",
                 "inspect-byte-entropy",
                 "--path",
-                str(TERMUX_USR_BIN / "bunzip2"),
+                str(resolve_host_bin("bunzip2")),
                 "--transport",
                 "cli",
             )
@@ -1546,12 +1550,12 @@ class Tier3PairwiseCombinationTests(E2ETestCase):
         summary="FA1 + FA6 + FA10: Full run on NL prompt + symlinked cat binary verifies G0..G4 and 100% coverage",
     )
     def test_t3_pair_20_fa1_fa6_fa10_full_run_symlink_cat_and_persisted_coverage(self) -> None:
-        cat_sym = TERMUX_USR_BIN / "cat"
+        cat_sym = ensure_symlink_binary(self.fixtures_dir, "cat")
         run_res = self.assert_ok_json(
             self.client.invoke(
                 "run",
                 "--prompt",
-                "Natuurlijk! Audit binary hardening on /data/data/com.termux/files/usr/bin/cat",
+                f"Natuurlijk! Audit binary hardening on {cat_sym}",
                 "--target-binary",
                 str(cat_sym),
                 "--mode",

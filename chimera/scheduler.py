@@ -21,7 +21,11 @@ import uuid
 from chimera.agent_loop import AutonomousAgentLoop
 from chimera.agent_tools_ext import ScheduleRegistry
 from chimera.capability_router import VALID_ROUTE_MODES
-from chimera.gates import QualityGateController, get_current_rss_mb
+from chimera.gates import (
+    QualityGateController,
+    get_current_rss_mb,
+    is_termux_environment,
+)
 from chimera.llm_client import LLMProviderConfig, LiveLLMClient
 from chimera.runtime import ChimeraHarness
 from chimera.types import TERMUX_DEFAULT_MAX_RSS_MB, TERMUX_MAX_WORKERS, utc_now_iso
@@ -479,26 +483,36 @@ class DaemonRunner:
         use_native_tools: bool = True,
         check_live_rss: bool = True,
         env: Optional[Mapping[str, str]] = None,
+        is_termux: Optional[bool] = None,
         task_executor: Optional[Callable[[dict[str, Any]], dict[str, Any]]] = None,
         on_tick: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> None:
+        termux_mode = (
+            is_termux_environment(env=env)
+            if is_termux is None
+            else bool(is_termux)
+        )
+        worker_cap = TERMUX_MAX_WORKERS if termux_mode else 32
+        rss_cap = float(TERMUX_DEFAULT_MAX_RSS_MB) if termux_mode else 16384.0
+        cap_label = " (Termux cap)" if termux_mode else ""
+
         if (
             isinstance(max_workers, bool)
             or not isinstance(max_workers, int)
-            or not (1 <= max_workers <= TERMUX_MAX_WORKERS)
+            or not (1 <= max_workers <= worker_cap)
         ):
             raise ValueError(
-                f"max_workers must be an integer in 1..{TERMUX_MAX_WORKERS}, got {max_workers!r}"
+                f"max_workers must be an integer in 1..{worker_cap}{cap_label}, got {max_workers!r}"
             )
         if (
             isinstance(max_rss_mb, bool)
             or not isinstance(max_rss_mb, (int, float))
             or not math.isfinite(float(max_rss_mb))
             or float(max_rss_mb) <= 0.0
-            or float(max_rss_mb) > float(TERMUX_DEFAULT_MAX_RSS_MB)
+            or float(max_rss_mb) > rss_cap
         ):
             raise ValueError(
-                f"max_rss_mb must be in (0, {TERMUX_DEFAULT_MAX_RSS_MB}], got {max_rss_mb!r}"
+                f"max_rss_mb must be in (0, {rss_cap:g}]{cap_label}, got {max_rss_mb!r}"
             )
         if (
             isinstance(poll_interval, bool)
@@ -531,14 +545,16 @@ class DaemonRunner:
         ):
             raise ValueError(f"max_tokens must be in 1..32768, got {max_tokens!r}")
 
-        max_rss_int = max(
-            1, min(TERMUX_DEFAULT_MAX_RSS_MB, math.ceil(float(max_rss_mb)))
+        max_rss_int = (
+            max(1, min(TERMUX_DEFAULT_MAX_RSS_MB, math.ceil(float(max_rss_mb))))
+            if termux_mode
+            else max(1, math.ceil(float(max_rss_mb)))
         )
         live_rss = get_current_rss_mb() if check_live_rss else 0.0
         ok_cfg, reasons = QualityGateController(
             max_workers=max_workers,
             max_rss_mb=max_rss_int,
-            is_termux=True,
+            is_termux=termux_mode,
         ).validate_termux_deployment_config(current_rss_mb=live_rss)
         if not ok_cfg:
             raise ValueError("; ".join(reasons))
@@ -546,6 +562,8 @@ class DaemonRunner:
             raise ValueError(
                 f"Live process RSS ({live_rss:.2f} MB) exceeds max_rss_mb budget ({float(max_rss_mb)} MB)"
             )
+
+        self.is_termux = termux_mode
 
         self.state_dir = Path(state_dir).resolve()
         self.state_dir.mkdir(parents=True, exist_ok=True)

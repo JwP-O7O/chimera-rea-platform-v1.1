@@ -563,11 +563,11 @@ class TestM12DaemonScheduler(unittest.TestCase):
 
     def test_termux_caps_validation_and_live_rss_guard(self) -> None:
         with self.assertRaises(ValueError):
-            DaemonRunner(self.state_dir, max_workers=5)
+            DaemonRunner(self.state_dir, max_workers=5, is_termux=True)
         with self.assertRaises(ValueError):
-            DaemonRunner(self.state_dir, max_workers=0)
+            DaemonRunner(self.state_dir, max_workers=0, is_termux=True)
         with self.assertRaises(ValueError):
-            DaemonRunner(self.state_dir, max_rss_mb=250.5)
+            DaemonRunner(self.state_dir, max_rss_mb=250.5, is_termux=True)
         with self.assertRaises(ValueError):
             DaemonRunner(self.state_dir, max_rss_mb=0)
         with self.assertRaises(ValueError):
@@ -575,24 +575,36 @@ class TestM12DaemonScheduler(unittest.TestCase):
         with self.assertRaises(ValueError):
             DaemonRunner(self.state_dir, route_mode="invalid_mode")
 
-        # CLI validation exits cleanly with code 2 and JSON error
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            rc_w = cli_main(
-                ["--json", "--state-dir", str(self.state_dir), "daemon", "--max-workers", "5", "--once"]
-            )
-        self.assertEqual(rc_w, 2)
-        err_w = json.loads(buf.getvalue())
-        self.assertEqual(err_w["exit_code"], 2)
+        # Non-Termux Linux mode permits >4 workers and >250 MB RSS
+        linux_runner = DaemonRunner(
+            self.state_dir,
+            self.managed_dir,
+            max_workers=8,
+            max_rss_mb=512.0,
+            is_termux=False,
+        )
+        self.assertEqual(linux_runner.max_workers, 8)
+        self.assertEqual(linux_runner.max_rss_mb, 512.0)
 
-        buf2 = io.StringIO()
-        with redirect_stdout(buf2):
-            rc_r = cli_main(
-                ["--json", "--state-dir", str(self.state_dir), "daemon", "--max-rss-mb", "300", "--once"]
-            )
-        self.assertEqual(rc_r, 2)
-        err_r = json.loads(buf2.getvalue())
-        self.assertEqual(err_r["exit_code"], 2)
+        # CLI Termux-cap validation exits cleanly with code 2 and JSON error
+        with patch.dict(os.environ, {"TERMUX_VERSION": "0.118"}):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_w = cli_main(
+                    ["--json", "--state-dir", str(self.state_dir), "daemon", "--max-workers", "5", "--once"]
+                )
+            self.assertEqual(rc_w, 2)
+            err_w = json.loads(buf.getvalue())
+            self.assertEqual(err_w["exit_code"], 2)
+
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc_r = cli_main(
+                    ["--json", "--state-dir", str(self.state_dir), "daemon", "--max-rss-mb", "300", "--once"]
+                )
+            self.assertEqual(rc_r, 2)
+            err_r = json.loads(buf2.getvalue())
+            self.assertEqual(err_r["exit_code"], 2)
 
         # Live RSS exceedance skips dispatch cleanly
         reg = ScheduleRegistry(self.state_dir)

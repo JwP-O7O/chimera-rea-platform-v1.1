@@ -9,6 +9,7 @@ import http.server
 import json
 import os
 import pathlib
+import shutil
 import signal
 import subprocess
 import sys
@@ -56,12 +57,24 @@ from chimera.types import EVIDENCE_ID_RE, MAX_TOOL_RESULT_BYTES, ProvenanceLevel
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 LAYER5_FILE = PROJECT_ROOT / "chimera" / "layer5_tools.py"
 SKILLS_REG_FILE = PROJECT_ROOT / "chimera" / "skills_registry.py"
-BUILTIN_CHECKSUM_FILE = pathlib.Path(
-    "/data/data/com.termux/files/home/.gemini/antigravity-cli/builtin/.checksum"
+BUILTIN_CHECKSUM_FILE = (
+    pathlib.Path.home() / ".gemini" / "antigravity-cli" / "builtin" / ".checksum"
 )
 BUILTIN_CHECKSUM_EXPECTED = (
     "builtin:fdc5021b67e8f54752e4f3ca4e9eaa628f5089a1f7621d466b7612b808766d1e"
 )
+
+
+def _has_255_rea_schemas() -> bool:
+    return DEFAULT_REA_MCP_DIR.is_dir() and len(list(DEFAULT_REA_MCP_DIR.glob("*.json"))) == 255
+
+
+def _has_host_skills() -> bool:
+    home = pathlib.Path.home()
+    return (
+        (home / ".agents" / "skills" / "reverse-engineer-anything" / "SKILL.md").is_file()
+        and (home / ".agents" / "skills" / "dag-workboard" / "SKILL.md").is_file()
+    )
 
 
 def _assert_pid_reaped(testcase: unittest.TestCase, pid: int) -> None:
@@ -356,6 +369,7 @@ class TestM4Layer5AndSkillsRegistry(unittest.TestCase):
     # 4. Allowlist realpath, 255 REA Schemas, MCPRouter & Live REAToolBridge (F18)
     # ------------------------------------------------------------------
 
+    @unittest.skipUnless(_has_255_rea_schemas(), "Requires 255 host REA MCP schemas")
     def test_allowlist_canonicalize_and_255_rea_schemas(self) -> None:
         specs = load_rea_mcp_schemas(DEFAULT_REA_MCP_DIR)
         self.assertEqual(len(specs), 255)
@@ -366,17 +380,18 @@ class TestM4Layer5AndSkillsRegistry(unittest.TestCase):
             ["action", "computer_id"],
         )
 
-        # Host string path is canonicalized (Termux python3 -> python3.14)
-        canon_bin, rmap_bin = canonicalize_rea_arguments(
-            "inspect_binary_hardening",
-            {"path": "/data/data/com.termux/files/usr/bin/python3"},
-        )
-        self.assertEqual(
-            canon_bin["path"], "/data/data/com.termux/files/usr/bin/python3.14"
-        )
-        self.assertEqual(
-            rmap_bin["path"], "/data/data/com.termux/files/usr/bin/python3.14"
-        )
+        # Host string path is canonicalized (symlink -> realpath)
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            real_py = os.path.realpath(sys.executable)
+            sym_py = tdp / "python3_link"
+            sym_py.symlink_to(real_py)
+            canon_bin, rmap_bin = canonicalize_rea_arguments(
+                "inspect_binary_hardening",
+                {"path": str(sym_py)},
+            )
+            self.assertEqual(canon_bin["path"], real_py)
+            self.assertEqual(rmap_bin["path"], real_py)
 
         # Array / non-host fields are strictly preserved
         canon_abc, rmap_abc = canonicalize_rea_arguments(
@@ -390,10 +405,11 @@ class TestM4Layer5AndSkillsRegistry(unittest.TestCase):
         self.assertEqual(canon_abc["path"], [[10, 20], [30, 40]])
         self.assertEqual(rmap_abc, {})
 
+        bin_dir = str(pathlib.Path(sys.executable).parent)
         canon_nonhost, rmap_nonhost = canonicalize_rea_arguments(
             "analyze_javascript_application",
             {
-                "input_path": "/data/data/com.termux/files/usr/bin",
+                "input_path": bin_dir,
                 "source_paths": ["app.js", "vendor/lib.js"],
             },
         )
@@ -494,6 +510,10 @@ class TestM4Layer5AndSkillsRegistry(unittest.TestCase):
             srv.server_close()
             srv_thread.join(timeout=2.0)
 
+    @unittest.skipUnless(
+        _has_255_rea_schemas() and bool(shutil.which("rea")),
+        "Requires 255 host REA MCP schemas and live rea CLI",
+    )
     def test_live_rea_tool_bridge_cli_mcp_auto_and_obligation_verification(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tdp = pathlib.Path(td)
@@ -505,21 +525,24 @@ class TestM4Layer5AndSkillsRegistry(unittest.TestCase):
                     runner, ev_store, obligation_ledger=ledger
                 ) as bridge:
                     # 1. Symlink vs realpath parity + Obligation verification
+                    real_py = os.path.realpath(sys.executable)
+                    sym_py = tdp / "py_sym"
+                    sym_py.symlink_to(real_py)
                     obl = ledger.build_obligation(
                         boundary="elf_entropy",
                         claim="Python binary entropy measured",
                         required_authority="shipped-artifact",
-                        artifact_path="/data/data/com.termux/files/usr/bin/python3.14",
+                        artifact_path=real_py,
                     )
                     r_sym = bridge.invoke(
                         "inspect-byte-entropy",
-                        {"path": "/data/data/com.termux/files/usr/bin/python3"},
+                        {"path": str(sym_py)},
                         transport="cli",
                         obligation_id=obl["obligation_id"],
                     )
                     r_real = bridge.invoke(
                         "inspect-byte-entropy",
-                        {"path": "/data/data/com.termux/files/usr/bin/python3.14"},
+                        {"path": real_py},
                         transport="cli",
                     )
                     self.assertTrue(r_sym.structured_data["was_symlink"])
@@ -549,9 +572,12 @@ class TestM4Layer5AndSkillsRegistry(unittest.TestCase):
                     self.assertRegex(r_js.evidence_id or "", EVIDENCE_ID_RE)
 
                     # 3. Live StdioMCPClient on symlinked sh + inspect_artifact on zip
+                    sh_real = os.path.realpath(shutil.which("sh") or "/bin/sh")
+                    sh_sym = tdp / "sh_sym"
+                    sh_sym.symlink_to(sh_real)
                     r_mcp = bridge.invoke(
                         "inspect-elf-notes",
-                        {"path": "/data/data/com.termux/files/usr/bin/sh"},
+                        {"path": str(sh_sym)},
                         transport="mcp",
                     )
                     self.assertEqual(r_mcp.structured_data["transport_used"], "mcp")
@@ -608,6 +634,7 @@ class TestM4Layer5AndSkillsRegistry(unittest.TestCase):
     # 5. 4-Tier 24-Skill Discovery, Isolation, Jail & Hermes CoW Lifecycle (F19, F20)
     # ------------------------------------------------------------------
 
+    @unittest.skipUnless(_has_host_skills(), "Requires host custom and builtin skills on disk")
     def test_4_tier_24_skill_discovery_aliases_jail_and_corrupt_extra_root(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tdp = pathlib.Path(td)
@@ -668,7 +695,7 @@ class TestM4Layer5AndSkillsRegistry(unittest.TestCase):
                 with self.assertRaises(PathJailViolationError):
                     reg.load_skill_markdown(
                         "reverse-engineer-anything",
-                        reference="/data/data/com.termux/files/home/AGENTS.md",
+                        reference=str(pathlib.Path.home() / "AGENTS.md"),
                     )
 
                 # Script execution & scriptless/traversal rejection
@@ -688,8 +715,14 @@ class TestM4Layer5AndSkillsRegistry(unittest.TestCase):
                 ev_store.close()
 
     def test_hermes_cow_skill_and_tool_lifecycle_and_frozen_prefix_invariance(self) -> None:
-        checksum_before = BUILTIN_CHECKSUM_FILE.read_text(encoding="utf-8").strip()
-        self.assertRegex(checksum_before, r"^builtin:[a-f0-9]{64}$")
+        has_checksum = BUILTIN_CHECKSUM_FILE.is_file()
+        checksum_before = (
+            BUILTIN_CHECKSUM_FILE.read_text(encoding="utf-8").strip()
+            if has_checksum
+            else ""
+        )
+        if has_checksum:
+            self.assertRegex(checksum_before, r"^builtin:[a-f0-9]{64}$")
         prefix_before = FrozenPrefixBuilder()
         sha_before = prefix_before.sha256
 
@@ -835,13 +868,18 @@ class TestM4Layer5AndSkillsRegistry(unittest.TestCase):
 
                 # Verify frozen prefix & builtin checksum never drifted
                 self.assertEqual(FrozenPrefixBuilder().sha256, sha_before)
-                self.assertEqual(
-                    BUILTIN_CHECKSUM_FILE.read_text(encoding="utf-8").strip(),
-                    checksum_before,
-                )
+                if has_checksum:
+                    self.assertEqual(
+                        BUILTIN_CHECKSUM_FILE.read_text(encoding="utf-8").strip(),
+                        checksum_before,
+                    )
             finally:
                 ev_store.close()
 
+    @unittest.skipUnless(
+        _has_255_rea_schemas() and bool(shutil.which("rea")),
+        "Requires 255 host REA MCP schemas and live rea CLI",
+    )
     def test_adversarial_edge_cases_stdio_list_tools_schema_bounds_and_symlink_jail(self) -> None:
         # 1. Draft 2020-12 schema enforcement via MCPRouter on act_on_build_computer
         gate = QualityGateController()
@@ -877,7 +915,7 @@ class TestM4Layer5AndSkillsRegistry(unittest.TestCase):
             tr = StdioTransport(client=client)
             res = tr.call_tool(
                 "inspect_binary_hardening",
-                {"path": "/data/data/com.termux/files/usr/bin/python3.14"},
+                {"path": os.path.realpath(sys.executable)},
             )
             self.assertTrue(res.success)
             self.assertEqual(res.provenance, ProvenanceLevel.UNTRUSTED_TAINTED)

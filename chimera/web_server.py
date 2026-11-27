@@ -5,8 +5,10 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
+import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import math
 import os
@@ -27,7 +29,11 @@ import uuid
 from chimera.agent_loop import AutonomousAgentLoop
 from chimera.agent_tools_ext import ArtifactStore
 from chimera.capability_router import VALID_ROUTE_MODES
-from chimera.gates import QualityGateController, get_current_rss_mb
+from chimera.gates import (
+    QualityGateController,
+    get_current_rss_mb,
+    is_termux_environment,
+)
 from chimera.llm_client import (
     DEFAULT_PROVIDER_BASE_URLS,
     DEFAULT_PROVIDER_MODELS,
@@ -76,6 +82,20 @@ _STATIC_ASSET_MIME_TYPES: dict[str, str] = {
 
 _STATE_DIR_LOCKS_GUARD = threading.Lock()
 _STATE_DIR_LOCKS: dict[Path, threading.RLock] = {}
+
+
+def _is_loopback_bind_host(host: str) -> bool:
+    clean = (host or "").strip().strip("[]").lower()
+    if not clean:
+        return False
+    if clean in ("localhost", "ip6-localhost"):
+        return True
+    if "%" in clean:
+        clean = clean.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(clean).is_loopback
+    except ValueError:
+        return False
 
 
 def _get_state_dir_lock(state_dir: Union[str, os.PathLike[str]]) -> threading.RLock:
@@ -484,7 +504,7 @@ pre.viewer{margin:0;background:var(--sand-bg-editor);color:var(--sand-text-prima
           <div class="chips">
             <button type="button" class="chip" data-prompt="List the files in the workspace and summarize the project.">Inspect workspace</button>
             <button type="button" class="chip" data-prompt="Show which tools, skills and MCP capabilities you can use.">Capabilities</button>
-            <button type="button" class="chip" data-prompt="Inspect the binary hardening of /data/data/com.termux/files/usr/bin/bc with REA and summarize the result.">Inspect binary</button>
+            <button type="button" class="chip" data-prompt="Inspect the binary hardening of the system python3 binary with REA and summarize the result.">Inspect binary</button>
             <button type="button" class="chip" data-prompt="List my scheduled tasks and explain when they will run.">My schedules</button>
           </div>
         </div>
@@ -658,6 +678,15 @@ pre.viewer{margin:0;background:var(--sand-bg-editor);color:var(--sand-text-prima
           </div>
         </div>
         <div>
+          <p class="section-label">Web Access Token (Optional)</p>
+          <div class="inset-group inset-group-pad">
+            <div class="row" style="margin-bottom:0">
+              <input id="webTokenInput" type="password" placeholder="CHIMERA_WEB_TOKEN (if enabled)" class="grow" autocomplete="off">
+              <button id="saveTokenBtn" type="button" class="secondary small">Save Token</button>
+            </div>
+          </div>
+        </div>
+        <div>
           <p class="section-label">Custom Bot Instructions</p>
           <div class="inset-group inset-group-pad">
             <textarea id="instructionsInput" rows="2" placeholder="Optional extra system instructions for Chimera..."></textarea>
@@ -697,6 +726,20 @@ pre.viewer{margin:0;background:var(--sand-bg-editor);color:var(--sand-text-prima
   let currentHue = 'default';
   let currentTint = 'accent';
   let sheetExpanded = false;
+  let webToken = '';
+  try {
+    if (typeof location !== 'undefined' && location && location.hash) {
+      const m = String(location.hash).match(/token=([^&]+)/);
+      if (m && m[1]) {
+        webToken = decodeURIComponent(m[1]);
+        if (typeof sessionStorage !== 'undefined' && sessionStorage) sessionStorage.setItem('chimera_web_token', webToken);
+        if (typeof history !== 'undefined' && history && history.replaceState) history.replaceState(null, '', (location.pathname || '/') + (location.search || ''));
+      }
+    }
+    if (!webToken && typeof sessionStorage !== 'undefined' && sessionStorage) {
+      webToken = sessionStorage.getItem('chimera_web_token') || '';
+    }
+  } catch (e) {}
 
   const ICONS = {
     'arrow-up': 'M144 28Q147 25 151 25.5Q155 26 158 29L252 123Q255 126 255 131Q255 136 252 139.5Q249 143 244 143Q239 143 235 140L162 66L162 263Q162 267 158.5 270.5Q155 274 150 274Q145 274 141.5 270.5Q138 267 138 263L138 66L65 140Q61 143 56 143Q51 143 48 139.5Q45 136 45 131Q45 126 48 123Z',
@@ -866,7 +909,11 @@ pre.viewer{margin:0;background:var(--sand-bg-editor);color:var(--sand-text-prima
   });
 
   async function apiJson(url, opts){
-    const res = await fetch(url, opts || {});
+    const nextOpts = Object.assign({}, opts || {});
+    const hdrs = Object.assign({}, nextOpts.headers || {});
+    if (webToken && !hdrs.Authorization) hdrs.Authorization = 'Bearer ' + webToken;
+    if (Object.keys(hdrs).length) nextOpts.headers = hdrs;
+    const res = await fetch(url, nextOpts);
     let data = {};
     try { data = await res.json(); } catch (e) { data = {error: 'Invalid server response'}; }
     return {status: res.status, data: data};
@@ -1597,9 +1644,15 @@ pre.viewer{margin:0;background:var(--sand-bg-editor);color:var(--sand-text-prima
   $('refreshChecklistBtn').addEventListener('click', refreshChecklist);
   $('refreshVaultBtn').addEventListener('click', refreshVault);
 
+  let activeES = null;
   function startSSE(){
     if (typeof EventSource === 'undefined') return;
-    const es = new EventSource('/api/events');
+    if (activeES && typeof activeES.close === 'function') {
+      try { activeES.close(); } catch (e) {}
+    }
+    const sseUrl = webToken ? ('/api/events' + '?token=' + encodeURIComponent(webToken)) : '/api/events';
+    const es = new EventSource(sseUrl);
+    activeES = es;
     es.onopen = () => {
       sseLive = true;
       $('sseBadge').textContent = 'SSE: live';
@@ -1627,6 +1680,22 @@ pre.viewer{margin:0;background:var(--sand-bg-editor);color:var(--sand-text-prima
           if (t === 'provider_changed') refreshProviders();
         } catch (e) {}
       });
+    });
+  }
+
+  if ($('webTokenInput')) $('webTokenInput').value = webToken;
+  if ($('saveTokenBtn')) {
+    $('saveTokenBtn').addEventListener('click', async () => {
+      webToken = ($('webTokenInput') ? $('webTokenInput').value : '').trim();
+      try {
+        if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+          if (webToken) sessionStorage.setItem('chimera_web_token', webToken);
+          else sessionStorage.removeItem('chimera_web_token');
+        }
+      } catch (e) {}
+      toast(webToken ? 'Token saved' : 'Token cleared');
+      startSSE();
+      await Promise.all([refreshHealth(), refreshProviders(), refreshInstructions(), refreshCapabilities(), refreshChatHistory(), refreshEventsHistory(), refreshChecklist(), refreshVault()]);
     });
   }
 
@@ -1852,20 +1921,26 @@ class ChimeraWebSession:
         use_native_tools: bool = True,
         max_workers: int = TERMUX_MAX_WORKERS,
         max_rss_mb: float = float(TERMUX_DEFAULT_MAX_RSS_MB),
+        is_termux: Optional[bool] = None,
     ) -> None:
-        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1 or max_workers > TERMUX_MAX_WORKERS:
+        termux_mode = is_termux_environment() if is_termux is None else bool(is_termux)
+        worker_cap = TERMUX_MAX_WORKERS if termux_mode else 32
+        rss_cap = float(TERMUX_DEFAULT_MAX_RSS_MB) if termux_mode else 16384.0
+        cap_label = " (Termux cap)" if termux_mode else ""
+
+        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1 or max_workers > worker_cap:
             raise ValueError(
-                f"max_workers must be in 1..{TERMUX_MAX_WORKERS} (Termux cap), got {max_workers!r}"
+                f"max_workers must be in 1..{worker_cap}{cap_label}, got {max_workers!r}"
             )
         if (
             isinstance(max_rss_mb, bool)
             or not isinstance(max_rss_mb, (int, float))
             or not math.isfinite(float(max_rss_mb))
             or float(max_rss_mb) <= 0.0
-            or float(max_rss_mb) > float(TERMUX_DEFAULT_MAX_RSS_MB)
+            or float(max_rss_mb) > rss_cap
         ):
             raise ValueError(
-                f"max_rss_mb must be in (0, {TERMUX_DEFAULT_MAX_RSS_MB}] (Termux cap), got {max_rss_mb!r}"
+                f"max_rss_mb must be in (0, {rss_cap:g}]{cap_label}, got {max_rss_mb!r}"
             )
         if isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns < 1 or max_turns > 30:
             raise ValueError(f"max_turns must be in 1..30, got {max_turns!r}")
@@ -1885,9 +1960,14 @@ class ChimeraWebSession:
         self.workspace = (
             Path(workspace).resolve() if workspace is not None else Path.cwd().resolve()
         )
+        self.is_termux = termux_mode
         self.max_workers = int(max_workers)
         self.max_rss_mb = float(max_rss_mb)
-        self.max_rss_int = max(1, min(TERMUX_DEFAULT_MAX_RSS_MB, math.ceil(self.max_rss_mb)))
+        self.max_rss_int = (
+            max(1, min(TERMUX_DEFAULT_MAX_RSS_MB, math.ceil(self.max_rss_mb)))
+            if termux_mode
+            else max(1, math.ceil(self.max_rss_mb))
+        )
         self.default_max_turns = int(max_turns)
         self.llm_timeout = float(llm_timeout)
         self.max_tokens = int(max_tokens)
@@ -1896,7 +1976,7 @@ class ChimeraWebSession:
         ok_cfg, reasons = QualityGateController(
             max_workers=self.max_workers,
             max_rss_mb=self.max_rss_int,
-            is_termux=True,
+            is_termux=termux_mode,
         ).validate_termux_deployment_config()
         if not ok_cfg:
             raise ValueError("; ".join(reasons))
@@ -2138,7 +2218,13 @@ class ChimeraWebSession:
             self.loop.system_prompt_extra = raw or None
         return 200, {"ok": True, "instructions": raw}
 
-    def get_health_payload(self, *, host: str, port: int) -> tuple[int, dict[str, Any]]:
+    def get_health_payload(
+        self,
+        *,
+        host: str,
+        port: int,
+        auth_required: Optional[bool] = None,
+    ) -> tuple[int, dict[str, Any]]:
         live_rss = get_current_rss_mb()
         exceeded = live_rss > self.max_rss_mb
         with self._meta_lock:
@@ -2157,6 +2243,8 @@ class ChimeraWebSession:
             "model": model,
             "route_mode": route_mode,
         }
+        if auth_required is not None:
+            payload["auth_required"] = bool(auth_required)
         if exceeded:
             payload["error"] = (
                 f"Live process RSS ({live_rss:.2f} MB) exceeds max_rss_mb budget ({self.max_rss_mb} MB)"
@@ -2245,7 +2333,11 @@ class ChimeraWebSession:
                 elif target_provider == "auto":
                     target_model = None
                 elif provider_changed:
-                    target_model = DEFAULT_PROVIDER_MODELS.get(target_provider)
+                    target_model = (
+                        os.environ.get("HERMES_API_MODEL", "").strip() or None
+                        if target_provider == "hermes"
+                        else DEFAULT_PROVIDER_MODELS.get(target_provider)
+                    ) or DEFAULT_PROVIDER_MODELS.get(target_provider)
                 else:
                     target_model = cur_model
 
@@ -2254,7 +2346,11 @@ class ChimeraWebSession:
                 elif target_provider == "auto":
                     target_base_url = None
                 elif provider_changed:
-                    target_base_url = DEFAULT_PROVIDER_BASE_URLS.get(target_provider)
+                    target_base_url = (
+                        os.environ.get("HERMES_API_BASE_URL", "").strip() or None
+                        if target_provider == "hermes"
+                        else DEFAULT_PROVIDER_BASE_URLS.get(target_provider)
+                    ) or DEFAULT_PROVIDER_BASE_URLS.get(target_provider)
                 else:
                     target_base_url = cur_base_url
 
@@ -2507,12 +2603,14 @@ class _ChimeraHTTPServer(ThreadingHTTPServer):
         max_connections: int = _DEFAULT_MAX_CONNECTIONS,
         request_timeout: float = _DEFAULT_REQUEST_TIMEOUT,
         sse_timeout: float = _DEFAULT_SSE_TIMEOUT,
+        auth_token: Optional[str] = None,
     ) -> None:
         self.chimera_session = session
         self.stop_event = stop_event
         self.max_connections = int(max_connections)
         self.request_timeout = float(request_timeout)
         self.sse_timeout = float(sse_timeout)
+        self.auth_token: Optional[str] = (auth_token or "").strip() or None
         self._conn_semaphore = threading.BoundedSemaphore(self.max_connections)
         self._active_lock = threading.Lock()
         self._active_requests: dict[int, tuple[socket.socket, threading.Thread]] = {}
@@ -2853,8 +2951,45 @@ class _ChimeraRequestHandler(BaseHTTPRequestHandler):
         ):
             self.close_connection = True
 
+    def _is_authorized(self, raw_path: str, query: Mapping[str, list[str]]) -> bool:
+        expected = getattr(self.server, "auth_token", None)
+        if not expected:
+            return True
+        candidate: Optional[str] = None
+        auth_hdr = self.headers.get("Authorization")
+        if isinstance(auth_hdr, str):
+            parts = auth_hdr.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "bearer":
+                candidate = parts[1].strip()
+        if not candidate:
+            x_hdr = self.headers.get("X-Chimera-Token")
+            if isinstance(x_hdr, str) and x_hdr.strip():
+                candidate = x_hdr.strip()
+        if not candidate and raw_path == "/api/events":
+            tok_vals = query.get("token")
+            if tok_vals and isinstance(tok_vals[0], str) and tok_vals[0].strip():
+                candidate = tok_vals[0].strip()
+        if not candidate:
+            return False
+        return hmac.compare_digest(
+            candidate.encode("utf-8"), expected.encode("utf-8")
+        )
+
+    def _send_unauthorized(self, *, send_body: bool = True) -> None:
+        self._send_json(
+            401,
+            {"ok": False, "error": "Unauthorized"},
+            extra_headers={"WWW-Authenticate": 'Bearer realm="chimera"'},
+            send_body=send_body,
+        )
+
     def _handle_non_get(self, method: str) -> None:
-        raw_path = urlsplit(self.path).path
+        parsed = urlsplit(self.path)
+        raw_path = parsed.path
+        query = parse_qs(parsed.query)
+        if not self._is_authorized(raw_path, query):
+            self._send_unauthorized()
+            return
         if method == "POST" and raw_path == "/api/provider":
             body, err = self._read_json_body()
             if err is not None:
@@ -3006,8 +3141,16 @@ class _ChimeraRequestHandler(BaseHTTPRequestHandler):
             if raw_path == "/api/health":
                 host = str(self.server.server_address[0])
                 port = int(self.server.server_address[1])
-                status, payload = session.get_health_payload(host=host, port=port)
+                status, payload = session.get_health_payload(
+                    host=host,
+                    port=port,
+                    auth_required=bool(getattr(self.server, "auth_token", None)),
+                )
                 self._send_json(status, payload, send_body=send_body)
+                return
+
+            if raw_path.startswith("/api/") and not self._is_authorized(raw_path, query):
+                self._send_unauthorized(send_body=send_body)
                 return
 
             if raw_path == "/api/providers":
@@ -3257,10 +3400,22 @@ class ChimeraWebServer:
         max_connections: int = _DEFAULT_MAX_CONNECTIONS,
         request_timeout: float = _DEFAULT_REQUEST_TIMEOUT,
         sse_timeout: float = _DEFAULT_SSE_TIMEOUT,
+        auth_token: Optional[str] = None,
+        is_termux: Optional[bool] = None,
     ) -> None:
         clean_host = str(host or "").strip()
         if not clean_host:
             raise ValueError("host must be non-empty")
+        raw_token = (
+            os.environ.get("CHIMERA_WEB_TOKEN", "")
+            if auth_token is None
+            else str(auth_token)
+        )
+        resolved_token: Optional[str] = raw_token.strip() or None
+        if not _is_loopback_bind_host(clean_host) and not resolved_token:
+            raise ValueError(
+                f"Refusing to bind non-loopback host {clean_host!r} without CHIMERA_WEB_TOKEN set"
+            )
         if isinstance(port, bool) or not isinstance(port, int) or port < 0 or port > 65535:
             raise ValueError(f"port must be in 0..65535, got {port!r}")
         if isinstance(max_connections, bool) or not isinstance(max_connections, int) or max_connections < 1:
@@ -3280,6 +3435,7 @@ class ChimeraWebServer:
         ):
             raise ValueError(f"sse_timeout must be > 0, got {sse_timeout!r}")
 
+        self._auth_token: Optional[str] = resolved_token
         self.stop_event = threading.Event()
         self.session = ChimeraWebSession(
             state_dir,
@@ -3295,6 +3451,7 @@ class ChimeraWebServer:
             use_native_tools=use_native_tools,
             max_workers=max_workers,
             max_rss_mb=max_rss_mb,
+            is_termux=is_termux,
         )
         try:
             self.httpd = _ChimeraHTTPServer(
@@ -3305,6 +3462,7 @@ class ChimeraWebServer:
                 max_connections=max_connections,
                 request_timeout=float(request_timeout),
                 sse_timeout=float(sse_timeout),
+                auth_token=resolved_token,
             )
         except Exception:
             self.session.close()
@@ -3390,11 +3548,12 @@ class ChimeraWebServer:
         self.stop_event.set()
         self.session.cancel_active()
         self.session.sse_hub.close()
-        try:
-            self.httpd.shutdown()
-        except Exception:
-            pass
         if self._thread is not None:
+            if self._thread.is_alive():
+                try:
+                    self.httpd.shutdown()
+                except Exception:
+                    pass
             self._thread.join(timeout=3.0)
         try:
             self.httpd.server_close()

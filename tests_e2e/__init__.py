@@ -69,8 +69,8 @@ READONLY_WORKSPACE_SHA256: dict[str, str] = {
     "sync_harness_drive.sh": "c7f3c4ac177848fcc391641dd7a3c2ee50f2381eb29a238f691bde7f7843f622",
 }
 
-_HOST_BUILTIN_CHECKSUM_PATH = Path(
-    "/data/data/com.termux/files/home/.gemini/antigravity-cli/builtin/.checksum"
+_HOST_BUILTIN_CHECKSUM_PATH = (
+    Path.home() / ".gemini" / "antigravity-cli" / "builtin" / ".checksum"
 )
 BUILTIN_CHECKSUM_EXPECTED = (
     _HOST_BUILTIN_CHECKSUM_PATH.read_text(encoding="utf-8").strip()

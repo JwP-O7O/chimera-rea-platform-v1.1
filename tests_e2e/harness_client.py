@@ -33,12 +33,33 @@ from tests_e2e import (
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_HARNESS_BIN = PROJECT_ROOT / "chimera_harness.py"
-DEFAULT_AI_HARNESS_CORE = Path("/data/data/com.termux/files/home/ai_harness_core")
-TERMUX_USR_BIN = Path("/data/data/com.termux/files/usr/bin")
-REA_MCP_SCHEMA_DIR = Path("/data/data/com.termux/files/home/.gemini/antigravity-cli/mcp/rea")
-BUILTIN_ROOT = Path("/data/data/com.termux/files/home/.gemini/antigravity-cli/builtin")
+DEFAULT_AI_HARNESS_CORE = Path.home() / "ai_harness_core"
+TERMUX_USR_BIN = Path(sys.executable).resolve().parent
+REA_MCP_SCHEMA_DIR = Path.home() / ".gemini" / "antigravity-cli" / "mcp" / "rea"
+BUILTIN_ROOT = Path.home() / ".gemini" / "antigravity-cli" / "builtin"
 BUILTIN_CHECKSUM_FILE = BUILTIN_ROOT / ".checksum"
-GLOBAL_AGENTS_SKILLS_DIR = Path("/data/data/com.termux/files/home/.agents/skills")
+GLOBAL_AGENTS_SKILLS_DIR = Path.home() / ".agents" / "skills"
+
+
+def resolve_host_bin(name: str) -> Path:
+    found = shutil.which(name)
+    if found:
+        return Path(found)
+    cand = TERMUX_USR_BIN / name
+    if cand.exists():
+        return cand
+    return Path(sys.executable)
+
+
+def ensure_symlink_binary(
+    fixtures_dir: Path, name: str, link_name: Optional[str] = None
+) -> Path:
+    target = os.path.realpath(str(resolve_host_bin(name)))
+    link = fixtures_dir / (link_name or f"{name}_sym")
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    os.symlink(target, link)
+    return link
 
 EVIDENCE_ID_RE = re.compile(r"^ev_[a-f0-9]{64}$")
 UNKNOWN_ID_RE = re.compile(r"^unk_[a-f0-9]{64}$")
