@@ -1,0 +1,15 @@
+name: chimera
+version: 0.1.0
+description: Native Chimera verification, REA inspection, evidence, routing, and workboard plugin for Hermes
+kind: standalone
+entry: __init__:register
+provides_tools:
+  - chimera_verify
+  - chimera_rea_inspect
+  - chimera_read_evidence
+  - chimera_route
+  - chimera_workboard
+provides_hooks:
+  - pre_tool_call
+  - post_tool_call
+  - pre_verify
